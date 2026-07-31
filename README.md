@@ -1,0 +1,32 @@
+# QQ Bot Manager
+
+基于 NoneBot 和 Milky 适配器的 QQ 群管理插件，提供管理召唤、消息归档、事件处置、
+成员扫描、安全清理、分析导出和审计查询。
+
+管理套件的使用说明见
+[plugins/manager_suite/README.md](plugins/manager_suite/README.md)，公开发布与服务器部署
+说明见 [DEPLOYMENT.md](DEPLOYMENT.md)。
+
+## 本地启动
+
+安装锁定依赖：
+
+```bash
+uv sync --frozen
+```
+
+复制 `.env.example` 并替换全部占位符，再根据当前 Milky 适配器文档补充连接配置。
+真实 `.env`、Token、QQ 号和数据库不得提交到 Git。
+
+```bash
+cp .env.example .env
+uv run python bot.py
+```
+
+## 验证
+
+```bash
+uv run python -m compileall -q plugins tests
+uv run python -m unittest -v
+git diff --check
+```

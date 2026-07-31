@@ -1,0 +1,23 @@
+[project]
+name = "qqbot_manager"
+version = "0.1.0"
+description = "qqbot_manager"
+readme = "README.md"
+requires-python = ">=3.10, <4.0"
+dependencies = [
+    "nonebot2[aiohttp,httpx,websockets]>=2.5.0",
+    "nonebot-adapter-milky>=1.2.0",
+]
+
+[tool.nonebot]
+plugin_dirs = ["plugins"]
+builtin_plugins = []
+
+[tool.nonebot.adapters]
+nonebot-adapter-milky = [
+    { name = "nonebot-adapter-milky", module_name = "nonebot.adapters.milky" }
+]
+"@local" = []
+
+[tool.nonebot.plugins]
+"@local" = []

@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from typing import Any, Iterable
+from zoneinfo import ZoneInfo
+
+
+RANGE_PATTERN = re.compile(
+    r"^(?P<group_id>\d+)\s+(?P<start>.+?)\s+(?:至|到|~)\s+(?P<end>.+?)$"
+)
+
+TIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%dT%H:%M",
+    "%Y-%m-%d_%H:%M:%S",
+    "%Y-%m-%d_%H:%M",
+    "%Y-%m-%d",
+)
+
+
+def parse_datetime(value: str, timezone: str) -> int:
+    value = value.strip()
+    zone = ZoneInfo(timezone)
+
+    for time_format in TIME_FORMATS:
+        try:
+            parsed = datetime.strptime(value, time_format)
+        except ValueError:
+            continue
+        return int(parsed.replace(tzinfo=zone).timestamp())
+
+    raise ValueError(
+        "时间格式无效，请使用 YYYY-MM-DD HH:MM，"
+        "例如 2026-07-30 12:00"
+    )
+
+
+def parse_group_time_range(arguments: str, timezone: str) -> tuple[int, int, int]:
+    match = RANGE_PATTERN.fullmatch(arguments.strip())
+    if match is None:
+        raise ValueError(
+            "格式错误，应为：群号 开始时间 至 结束时间，"
+            "例如 518779858 2026-07-30 12:00 至 2026-07-30 13:00"
+        )
+
+    group_id = int(match.group("group_id"))
+    start_time = parse_datetime(match.group("start"), timezone)
+    end_time = parse_datetime(match.group("end"), timezone)
+
+    if start_time >= end_time:
+        raise ValueError("结束时间必须晚于开始时间。")
+
+    return group_id, start_time, end_time
+
+
+def format_timestamp(timestamp: int, timezone: str) -> str:
+    zone = ZoneInfo(timezone)
+    return datetime.fromtimestamp(timestamp, tz=zone).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def serialize_segments(message: Iterable[Any]) -> str:
+    segments: list[dict[str, Any]] = []
+
+    for segment in message:
+        segments.append(
+            {
+                "type": segment.type,
+                "data": dict(segment.data),
+            }
+        )
+
+    return json.dumps(segments, ensure_ascii=False, default=str)
+
+
+def split_text(text: str, limit: int = 3_500) -> list[str]:
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+
+    while remaining:
+        if len(remaining) <= limit:
+            chunks.append(remaining)
+            break
+
+        split_at = remaining.rfind("\n", 0, limit)
+        if split_at <= 0:
+            split_at = limit
+
+        chunks.append(remaining[:split_at])
+        remaining = remaining[split_at:].lstrip("\n")
+
+    return chunks
+
+
+def compact_text(text: str, limit: int = 160) -> str:
+    value = re.sub(r"\s+", " ", text).strip()
+    if len(value) <= limit:
+        return value
+    return f"{value[:limit]}……"
