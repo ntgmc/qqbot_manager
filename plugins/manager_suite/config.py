@@ -8,8 +8,9 @@ class Config(BaseModel):
 
     management_group_id: int
     managed_group_ids: set[int] = Field(default_factory=set)
-    admin_user_ids: set[int] = Field(default_factory=set)
-    owner_user_id: int | None = None
+    owner_user_id: int
+    super_admin_user_ids: set[int] = Field(default_factory=set)
+    recall_max_messages: int = 100
 
     message_database_path: Path = Path("data/qqbot_manager.sqlite3")
     message_retention_days: int = 90
@@ -29,12 +30,9 @@ class Config(BaseModel):
     inactive_days_default: int = 30
     cleanup_inactive_days_default: int = 60
     cleanup_max_level_default: int = 10
-    cleanup_max_members_per_run: int = 20
     cleanup_min_remaining_members: int = 100
     cleanup_action_delay_seconds: float = 1.0
     cleanup_auto_interval_hours: int = 24
-    cleanup_two_person_approval_default: bool = True
-    cleanup_approval_expires_minutes: int = 10
     website_entry_group_id: int | None = None
     group_capacity_reserve: int = 20
     member_scan_interval_hours: int = 24

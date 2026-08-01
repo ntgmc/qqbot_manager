@@ -2,93 +2,193 @@ from __future__ import annotations
 
 from nonebot import logger, on_message
 from nonebot.adapters.milky import Bot
-from nonebot.adapters.milky.event import MessageEvent
+from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
 
-from .database import plugin_config
+from .database import plugin_config, store
 from .interaction import (
+    CommandContext,
+    InputError,
     ManagementError,
-    MessageView,
-    get_command_spec,
+    ParsedCommand,
     new_operation_id,
-    parse_management_command,
+    parse_flat_command,
 )
-from .management import (
-    can_execute_action,
-    get_management_role,
-    handle_management_message,
-    management_error_view,
-    resolve_owner_user_id,
-    send_view,
-    sessions,
-)
+from .management import confirmations, execute_command, execute_confirmation
+from .permissions import permissions
 
 
 admin_commands = on_message(priority=8, block=False)
 
 
-def parse_command(text: str) -> tuple[str, str] | None:
-    """Compatibility wrapper exposing the V2 parser to integrations and tests."""
+def _message_mentions(event: MessageEvent) -> tuple[int, ...]:
+    values: list[int] = []
+    for segment in event.original_message:
+        if segment.type != "mention":
+            continue
+        user_id = segment.data.get("user_id")
+        if user_id is not None:
+            values.append(int(user_id))
+    return tuple(values)
 
-    intent = parse_management_command(text)
-    if intent is None:
+
+def _reply_sender_id(event: MessageEvent) -> int | None:
+    reply = getattr(event, "reply", None)
+    if reply is None:
         return None
-    return intent.action, intent.arguments
+    return int(reply.sender_id)
 
 
-def can_execute_command(role: str | None, command: str) -> bool:
-    """Return whether a role may execute a V2 action or exact display path."""
+def _reply_message_seq(event: MessageEvent) -> int | None:
+    reply = getattr(event, "reply", None)
+    if reply is None:
+        return None
+    return int(reply.message_seq)
 
-    spec = get_command_spec(command)
-    if spec is not None:
-        return can_execute_action(role, spec.action)
-    intent = parse_management_command(f"管理 {command}")
-    return bool(intent and intent.action != "unknown" and can_execute_action(role, intent.action))
+
+async def _audit_error(
+    *,
+    operation_id: str,
+    actor_id: int,
+    actor_role: str | None,
+    parsed: ParsedCommand | None,
+    error: ManagementError,
+    target_user_id: int | None = None,
+    already_started: bool = False,
+) -> None:
+    try:
+        if already_started:
+            await store.update_audit(
+                operation_id,
+                outcome=error.outcome,
+                detail=f"error={type(error).__name__}",
+            )
+        elif parsed is not None or error.action is not None:
+            await store.record_audit(
+                operation_id=operation_id,
+                actor_id=actor_id,
+                actor_role=actor_role,
+                action=(
+                    parsed.spec.handler
+                    if parsed is not None
+                    else str(error.action)
+                ),
+                target_group_id=(
+                    parsed.target_group_id if parsed is not None else None
+                ),
+                target_user_id=target_user_id,
+                outcome=error.outcome,
+                detail=f"error={type(error).__name__}",
+            )
+    except Exception:
+        logger.exception("记录命令失败审计失败：operation_id={}", operation_id)
 
 
 @admin_commands.handle()
 async def handle_admin_command(bot: Bot, event: MessageEvent) -> None:
-    if event.is_private or not event.to_me:
+    if not isinstance(event, GroupMessageEvent):
+        return
+    chat_group_id = int(event.data.peer_id)
+    allowed_groups = {
+        int(group_id) for group_id in plugin_config.managed_group_ids
+    } | {int(plugin_config.management_group_id)}
+    if chat_group_id not in allowed_groups:
         return
 
-    group_id = int(event.data.peer_id)
-    if group_id != plugin_config.management_group_id:
+    mentions = _message_mentions(event)
+    bot_mentioned = int(bot.self_id) in mentions
+    replying_to_bot = _reply_sender_id(event) == int(bot.self_id)
+    if not bot_mentioned and not replying_to_bot:
         return
+    target_mentions = tuple(
+        user_id for user_id in mentions if user_id != int(bot.self_id)
+    )
+    actor_id = int(event.get_user_id())
+    operation_id = new_operation_id()
+    parsed: ParsedCommand | None = None
+    ctx: CommandContext | None = None
 
-    session = sessions.get(
-        bot.self_id,
-        group_id,
-        int(event.get_user_id()),
-        touch=False,
-    )
-    target = (
-        f"群 {session.selected_group_id}"
-        if session is not None and session.selected_group_id is not None
-        else "未选择目标群"
-    )
     try:
-        await handle_management_message(bot, event)
-    except ManagementError as error:
-        await send_view(
-            bot,
-            event,
-            management_error_view(error, target=target),
+        parsed_value = parse_flat_command(
+            event.get_plaintext(),
+            chat_group_id=chat_group_id,
+            management_group_id=int(plugin_config.management_group_id),
+            managed_group_ids={int(value) for value in plugin_config.managed_group_ids},
+            aliases=await permissions.alias_map(),
         )
+        if parsed_value is None:
+            await bot.send(event, "命令未识别。示例：@Bot 帮助")
+            return
+        if parsed_value == "confirm":
+            draft = confirmations.pop(
+                int(bot.self_id), chat_group_id, actor_id
+            )
+            if draft is None:
+                await store.record_audit(
+                    operation_id=operation_id,
+                    actor_id=actor_id,
+                    actor_role=None,
+                    action="confirm",
+                    target_group_id=None,
+                    outcome="confirmation_expired",
+                )
+                await bot.send(event, "没有可确认的操作，或确认已超过 120 秒")
+                return
+            result = await execute_confirmation(bot, event, draft)
+            await bot.send(event, result)
+            return
+
+        parsed = parsed_value
+        confirmations.clear(int(bot.self_id), chat_group_id, actor_id)
+        actor_role = await permissions.require_role(
+            bot,
+            user_id=actor_id,
+            minimum_role=parsed.spec.minimum_role,
+            group_id=parsed.target_group_id,
+        )
+        ctx = CommandContext(
+            bot_id=int(bot.self_id),
+            chat_group_id=chat_group_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            command=parsed,
+            target_group_id=parsed.target_group_id,
+            operation_id=operation_id,
+            reply_message_seq=_reply_message_seq(event),
+            command_message_seq=int(event.data.message_seq),
+            mentions=target_mentions,
+            parameters={"bot_mentioned": bot_mentioned},
+        )
+        result = await execute_command(bot, event, ctx)
+        await bot.send(event, result)
+    except ManagementError as error:
+        actor_role = ctx.actor_role if ctx is not None else None
+        await _audit_error(
+            operation_id=operation_id,
+            actor_id=actor_id,
+            actor_role=actor_role,
+            parsed=parsed,
+            error=error,
+            target_user_id=ctx.target_user_id if ctx is not None else None,
+            already_started=bool(ctx and ctx.parameters.get("audit_started")),
+        )
+        suffix = f" 示例：{error.example}" if error.example else ""
+        await bot.send(event, f"{error}{suffix}")
     except Exception:
-        operation_id = new_operation_id()
         logger.exception(
-            "V2 管理命令执行失败：actor_id={}, operation_id={}",
-            event.get_user_id(),
+            "V3 管理命令执行失败：actor_id={}, operation_id={}",
+            actor_id,
             operation_id,
         )
-        await send_view(
-            bot,
-            event,
-            MessageView(
-                module="管理操作",
-                status="未完成",
-                summary="系统处理失败，错误已记录；请维护者根据参考编号检查日志。",
-                target=target,
-                next_steps=("稍后重试；若持续失败，请联系服务器维护者。",),
-                reference=operation_id,
-            ),
+        from .interaction import PlatformFailure
+
+        error = PlatformFailure("系统处理失败，请根据操作编号联系维护者。")
+        await _audit_error(
+            operation_id=operation_id,
+            actor_id=actor_id,
+            actor_role=ctx.actor_role if ctx is not None else None,
+            parsed=parsed,
+            error=error,
+            target_user_id=ctx.target_user_id if ctx is not None else None,
+            already_started=bool(ctx and ctx.parameters.get("audit_started")),
         )
+        await bot.send(event, f"系统处理失败；操作编号 {operation_id}")

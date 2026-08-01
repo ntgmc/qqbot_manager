@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
-import sqlite3
 import warnings
 from contextlib import closing
 from pathlib import Path
@@ -20,1128 +20,1515 @@ nonebot.init(
     driver="~none",
     management_group_id=1_000,
     owner_user_id=2_000,
-    managed_group_ids={1_000, 2_001, 2_002},
+    super_admin_user_ids={2_001},
+    managed_group_ids={2_101, 2_102},
+    recall_max_messages=100,
 )
 
-from plugins.manager_suite.commands import (
-    can_execute_command,
-    get_management_role,
-    parse_command,
-    resolve_owner_user_id,
+from plugins.manager_suite.database import Database, plugin_config
+from plugins.manager_suite.config import Config
+from plugins.manager_suite.interaction import (
+    COMMAND_SPECS,
+    CommandContext,
+    ConfirmationDraft,
+    ConfirmationStore,
+    InputError,
+    build_help_text,
+    parse_flat_command,
+    parse_time_range,
+    role_allows,
+    role_is_above,
+    validate_alias,
 )
-from plugins.manager_suite.database import Database
-from plugins.manager_suite.llm_client import LLMClient
+from plugins.manager_suite.locks import lock_group, unlock_expired_groups
+from plugins.manager_suite.management import (
+    confirmations,
+    execute_confirmation,
+    handle_join_verification,
+    handle_mute,
+    handle_recall,
+    handle_warn,
+)
 from plugins.manager_suite.member_stats import (
     GroupScanResult,
     execute_member_cleanup,
-    format_cleanup_simulation,
-    format_group_statistics,
     get_cleanup_candidates,
     get_inactive_members,
     select_cleanup_batch,
+    monitor_capacity,
 )
-from plugins.manager_suite.interaction import (
-    InputError,
-    MessageView,
-    ManagementSession,
-    PermissionDenied,
-    SessionStore,
-    build_help_text,
-    legacy_migration_hint,
-    parse_management_command,
-    parse_time_range,
-    split_management_text,
-    suggest_commands,
+from plugins.manager_suite.policy import (
+    PolicySnapshot,
+    handle_forbidden_message,
+    handle_join_request,
+    handle_member_increase,
+    normalize_forbidden_text,
+    policy_cache,
 )
-from plugins.manager_suite.management import (
-    command_registry_is_valid,
-    dispatch_intent,
-    handle_management_message,
-    handle_export,
-    sessions,
+from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.verification import (
+    cancel_group_verifications,
+    generate_arithmetic_question,
+    handle_group_verification_answer,
+    handle_private_verification_message,
+    handle_verification_member_decrease,
+    hash_verification_answer,
+    normalize_verification_answer,
+    process_verification_challenges,
+    start_join_verification,
 )
-from plugins.manager_suite.notifications import send_admin_alert
-from plugins.manager_suite.utils import parse_group_time_range, split_text
 
 
-class UtilityTests(unittest.TestCase):
-    def test_parse_group_time_range(self) -> None:
-        group_id, start_time, end_time = parse_group_time_range(
-            "518779858 2026-07-30 12:00 至 2026-07-30 13:00",
-            "Asia/Shanghai",
-        )
-        self.assertEqual(group_id, 518779858)
-        self.assertEqual(end_time - start_time, 3_600)
+def get_spec(word: str, scope: str = "group"):
+    return next(
+        spec
+        for spec in COMMAND_SPECS
+        if spec.word == word and spec.scope == scope
+    )
 
-    def test_reject_reversed_time_range(self) -> None:
+
+class ParserTests(unittest.TestCase):
+    def test_owner_is_required_configuration(self) -> None:
         with self.assertRaises(ValueError):
-            parse_group_time_range(
-                "518779858 2026-07-30 13:00 至 2026-07-30 12:00",
-                "Asia/Shanghai",
-            )
+            Config.model_validate({"management_group_id": 1000})
 
-    def test_parse_command(self) -> None:
-        self.assertEqual(
-            parse_command("管理 分析 最近1小时"),
-            ("analysis", "最近1小时"),
+    def test_managed_group_uses_current_group(self) -> None:
+        parsed = parse_flat_command(
+            "　禁言　10　",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
         )
-        self.assertEqual(parse_command("，管理 状态"), ("status", ""))
-        self.assertEqual(parse_command("管理，状态"), ("status", ""))
-        self.assertEqual(parse_command("管理　状态"), ("status", ""))
-        self.assertEqual(
-            parse_command("管理 事件 查看 12"),
-            ("incident_show", "12"),
-        )
-        self.assertIsNone(parse_command("普通聊天"))
-        self.assertEqual(parse_command("管理 不存在"), ("unknown", "不存在"))
+        self.assertIsNotNone(parsed)
+        assert parsed not in {None, "confirm"}
+        self.assertEqual(parsed.action, "禁言")
+        self.assertEqual(parsed.arguments, "10")
+        self.assertEqual(parsed.target_group_id, 2101)
+        self.assertFalse(parsed.is_management_entry)
 
-    def test_management_group_permission_hierarchy(self) -> None:
-        from plugins.manager_suite.database import plugin_config
+    def test_management_group_requires_explicit_alias_or_group_id(self) -> None:
+        by_alias = parse_flat_command(
+            "二群 禁言 123456789 10",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+            aliases={"二群": 2102},
+        )
+        assert by_alias not in {None, "confirm"}
+        self.assertEqual(by_alias.target_group_id, 2102)
+        self.assertEqual(by_alias.arguments, "123456789 10")
+        by_id = parse_flat_command(
+            "2101 状态",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert by_id not in {None, "confirm"}
+        self.assertEqual(by_id.target_group_id, 2101)
 
-        owner_id = resolve_owner_user_id()
-        self.assertIsNotNone(owner_id)
-        assert owner_id is not None
-        management_group_id = plugin_config.management_group_id
-        self.assertEqual(
-            get_management_role(owner_id, management_group_id),
-            "owner",
+        punctuation = parse_flat_command(
+            "二群，禁言，123456789 10",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+            aliases={"二群": 2102},
         )
-        self.assertEqual(
-            get_management_role(owner_id + 1, management_group_id),
-            "admin",
+        assert punctuation not in {None, "confirm"}
+        self.assertEqual(punctuation.action, "禁言")
+        self.assertEqual(punctuation.arguments, "123456789 10")
+
+    def test_global_commands_only_parse_in_management_group(self) -> None:
+        global_command = parse_flat_command(
+            "全局统计",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101},
         )
+        assert global_command not in {None, "confirm"}
+        self.assertEqual(global_command.spec.scope, "global")
         self.assertIsNone(
-            get_management_role(owner_id, management_group_id + 1)
-        )
-        self.assertTrue(can_execute_command("admin", "设置 容量"))
-        self.assertTrue(can_execute_command("admin", "设置 入口群"))
-        self.assertTrue(can_execute_command("owner", "设置 容量"))
-        self.assertTrue(can_execute_command("admin", "清理 发起"))
-        self.assertTrue(can_execute_command("admin", "审批 同意"))
-        self.assertFalse(can_execute_command("admin", "设置 自动清理"))
-        self.assertFalse(can_execute_command("admin", "设置 审批"))
-        self.assertTrue(can_execute_command("owner", "设置 自动清理"))
-        self.assertTrue(can_execute_command("owner", "设置 审批"))
-        self.assertFalse(can_execute_command(None, "设置 容量"))
-
-    def test_split_text(self) -> None:
-        chunks = split_text("a" * 25, limit=10)
-        self.assertEqual([len(chunk) for chunk in chunks], [10, 10, 5])
-
-    def test_v2_registry_parser_and_legacy_migration(self) -> None:
-        self.assertTrue(command_registry_is_valid())
-        intent = parse_management_command("管理 设置 自动清理 开启 60 10")
-        self.assertIsNotNone(intent)
-        assert intent is not None
-        self.assertEqual(intent.action, "auto_cleanup_setting")
-        self.assertEqual(intent.arguments, "开启 60 10")
-        self.assertEqual(
-            legacy_migration_hint("清理模拟 2001 60 10"),
-            (
-                "清理模拟",
-                "先发送“@Bot 管理 群 2001”，再发送“@Bot 管理 清理 预览 60 10”",
-            ),
-        )
-        self.assertIsNone(legacy_migration_hint("管理 清理 预览"))
-
-    def test_management_sessions_are_isolated_and_expire(self) -> None:
-        store = SessionStore(ttl_seconds=900)
-        first = store.get_or_create("bot", 1000, 2000, now=100.0)
-        second = store.get_or_create("bot", 1000, 2001, now=100.0)
-        first.selected_group_id = 3000
-        self.assertIsNone(second.selected_group_id)
-        self.assertIs(
-            first,
-            store.get("bot", 1000, 2000, now=999.9, touch=False),
-        )
-        self.assertIsNotNone(
-            store.get("bot", 1000, 2001, now=999.9, touch=False)
-        )
-        self.assertIsNone(store.get("bot", 1000, 2000, now=1000.0))
-        self.assertIsNone(store.get("bot", 1000, 2001, now=1000.0))
-
-    def test_registry_drives_help_and_dangerous_commands_are_not_fuzzy(self) -> None:
-        admin_help = build_help_text("admin", "清理")
-        self.assertIn("【管理帮助 · 完成】", admin_help)
-        self.assertIn("@Bot 管理 清理 预览", admin_help)
-        self.assertNotIn("@Bot 管理 清理 确认", admin_help)
-        self.assertEqual(
-            parse_management_command("管理 清里 同意 12").action,
-            "unknown",
-        )
-        self.assertTrue(suggest_commands("清里 预览"))
-
-    def test_atmosphere_command_has_been_removed(self) -> None:
-        intent = parse_management_command("管理 气氛")
-        self.assertIsNotNone(intent)
-        assert intent is not None
-        self.assertEqual(intent.action, "unknown")
-        self.assertNotIn("气氛", build_help_text("admin"))
-        self.assertIsNone(legacy_migration_hint("气氛状态 2001"))
-
-    def test_operational_alerts_remain_available(self) -> None:
-        class FakeBot:
-            def __init__(self) -> None:
-                self.sent: dict[str, object] | None = None
-
-            async def send_group_message(self, **kwargs: object) -> None:
-                self.sent = kwargs
-
-        bot = FakeBot()
-        asyncio.run(send_admin_alert(bot, "测试通知"))
-        self.assertIsNotNone(bot.sent)
-        assert bot.sent is not None
-        self.assertEqual(bot.sent["group_id"], 1000)
-        self.assertTrue(bot.sent["message"])
-
-    def test_first_management_entry_opens_group_selector(self) -> None:
-        class FakeBot:
-            self_id = "99"
-
-            def __init__(self) -> None:
-                self.messages: list[str] = []
-
-            async def get_group_list(self, *, no_cache: bool) -> list[SimpleNamespace]:
-                self.assert_no_cache = no_cache
-                return [
-                    SimpleNamespace(
-                        group_id=2001,
-                        group_name="测试一群",
-                        member_count=100,
-                        max_member_count=500,
-                    )
-                ]
-
-            async def send(self, event: object, text: str) -> None:
-                self.messages.append(text)
-
-        bot = FakeBot()
-        session = ManagementSession("99", 1000, 2000)
-        asyncio.run(
-            dispatch_intent(
-                bot,
-                object(),
-                session,
-                2000,
-                "owner",
-                "home",
-                "",
+            parse_flat_command(
+                "全局统计",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101},
             )
         )
-        self.assertEqual(session.menu, "select_group")
-        self.assertIn("1. 测试一群（2001）", "\n".join(bot.messages))
 
-    def test_full_command_cancels_form_and_role_is_recalculated(self) -> None:
-        class FakeBot:
-            self_id = "98"
+    def test_old_menu_event_approval_and_natural_language_do_not_parse(self) -> None:
+        for text in (
+            "管理 状态",
+            "事件 查看 1",
+            "审批 同意 2",
+            "帮我禁言小明",
+            "解禁 123",
+            "确",
+        ):
+            self.assertIsNone(
+                parse_flat_command(
+                    text,
+                    chat_group_id=2101,
+                    management_group_id=1000,
+                    managed_group_ids={2101},
+                ),
+                text,
+            )
+        self.assertEqual(
+            parse_flat_command(
+                "确认",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101},
+            ),
+            "confirm",
+        )
 
-            def __init__(self) -> None:
-                self.messages: list[str] = []
+    def test_management_group_rejects_unknown_group(self) -> None:
+        with self.assertRaises(InputError):
+            parse_flat_command(
+                "不存在 状态",
+                chat_group_id=1000,
+                management_group_id=1000,
+                managed_group_ids={2101},
+            )
 
-            async def send(self, event: object, text: str) -> None:
-                self.messages.append(text)
+    def test_role_order_is_strict(self) -> None:
+        self.assertTrue(role_allows("owner", "super_admin"))
+        self.assertTrue(role_allows("group_owner", "admin"))
+        self.assertFalse(role_allows("admin", "group_owner"))
+        self.assertTrue(role_is_above("super_admin", "group_owner"))
+        self.assertFalse(role_is_above("admin", "admin"))
 
-        class FakeEvent:
-            data = SimpleNamespace(peer_id=1000)
+    def test_help_filters_by_role_and_context(self) -> None:
+        group_help = build_help_text("admin", management_entry=False)
+        self.assertIn("@Bot 撤回 [", group_help)
+        self.assertNotIn("全局锁群", group_help)
+        self.assertNotIn("违禁词", group_help)
+        owner_help = build_help_text("owner", management_entry=True)
+        self.assertIn("@Bot 全局统计", owner_help)
+        self.assertIn("@Bot <群> 清理", owner_help)
 
-            def __init__(self, text: str) -> None:
-                self.text = text
+    def test_join_verification_is_group_owner_confirmed_command(self) -> None:
+        spec = get_spec("入群验证")
+        self.assertEqual(spec.minimum_role, "group_owner")
+        self.assertTrue(spec.confirmation)
+        parsed = parse_flat_command(
+            "入群验证 私聊 5",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        assert parsed not in {None, "confirm"}
+        self.assertEqual(parsed.spec.handler, "join_verification")
+        self.assertEqual(parsed.arguments, "私聊 5")
 
-            def get_user_id(self) -> str:
-                return "2001"
+    def test_alias_validation(self) -> None:
+        self.assertEqual(validate_alias("二群"), "二群")
+        for value in ("", "123", "全局统计", "有 空格", "超过十二个字符的群别名测试值"):
+            with self.assertRaises(InputError):
+                validate_alias(value)
 
-            def get_plaintext(self) -> str:
-                return self.text
-
-        bot = FakeBot()
-        session = sessions.get_or_create("98", 1000, 2001)
-        session.selected_group_id = 2001
-        session.menu = "cleanup_criteria"
-        session.draft["cleanup"] = {"group_id": 2001}
-        try:
-            asyncio.run(handle_management_message(bot, FakeEvent("管理 帮助")))
-            self.assertEqual(session.menu, "group")
-            self.assertEqual(session.draft, {})
-            with self.assertRaises(PermissionDenied):
-                asyncio.run(
-                    handle_management_message(
-                        bot,
-                        FakeEvent("管理 设置 审批 关闭"),
-                    )
-                )
-        finally:
-            sessions.end("98", 1000, 2001)
-
-    def test_time_range_presets_and_exact_range(self) -> None:
+    def test_time_ranges(self) -> None:
         from datetime import datetime
         from zoneinfo import ZoneInfo
 
-        now = int(
-            datetime(
-                2026,
-                7,
-                31,
-                18,
-                0,
-                tzinfo=ZoneInfo("Asia/Shanghai"),
-            ).timestamp()
-        )
-        recent = parse_time_range("最近6小时", "Asia/Shanghai", now=now)
-        self.assertEqual(recent.end_time - recent.start_time, 6 * 3600)
-        today = parse_time_range("今天", "Asia/Shanghai", now=now)
-        self.assertEqual(today.end_time - today.start_time, 18 * 3600)
-        yesterday = parse_time_range("昨天", "Asia/Shanghai", now=now)
-        self.assertEqual(yesterday.end_time - yesterday.start_time, 24 * 3600)
-        exact = parse_time_range(
-            "2026-07-30 12:00 至 2026-07-30 13:00",
+        now = int(datetime(2026, 8, 1, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp())
+        start, end, label = parse_time_range("6时", "Asia/Shanghai", now=now)
+        self.assertEqual(end - start, 6 * 3600)
+        self.assertIn("6", label)
+        today_start, today_end, _ = parse_time_range("今", "Asia/Shanghai", now=now)
+        self.assertEqual(today_end - today_start, 12 * 3600)
+        yesterday_start, yesterday_end, _ = parse_time_range("昨", "Asia/Shanghai", now=now)
+        self.assertEqual(yesterday_end - yesterday_start + 1, 86_400)
+        exact_start, exact_end, _ = parse_time_range(
+            "2026-08-01 10:00 至 2026-08-01 11:00",
             "Asia/Shanghai",
-            now=now,
         )
-        self.assertEqual(exact.end_time - exact.start_time, 3600)
-        with self.assertRaises(InputError):
-            parse_time_range(
-                "2026-07-30 下午 至 2026-07-30 13:00",
-                "Asia/Shanghai",
-                now=now,
-            )
+        self.assertEqual(exact_end - exact_start, 3600)
 
-    def test_management_message_view_and_numbered_chunks(self) -> None:
-        view = MessageView(
-            module="测试",
-            status="完成",
-            summary="已完成。",
-            target="测试群（2001）",
-            body="\n".join(f"第 {index} 行：" + "x" * 30 for index in range(20)),
-            next_steps=("@Bot 管理 状态",),
-            reference="abc123",
-        )
-        rendered = view.render()
-        self.assertIn("结论：已完成。", rendered)
-        self.assertIn("目标：测试群（2001）", rendered)
-        chunks = split_management_text(rendered, limit=180)
-        self.assertGreater(len(chunks), 1)
-        self.assertTrue(chunks[0].startswith("【测试 · 完成】（1/"))
-        self.assertNotIn("下一步：", "\n".join(chunks[:-1]))
-        self.assertIn("下一步：", chunks[-1])
 
-    def test_csv_upload_failure_does_not_expose_server_path(self) -> None:
-        class FakeBot:
-            self_id = "99"
+class ConfirmationTests(unittest.TestCase):
+    def test_drafts_are_isolated_replace_and_expire(self) -> None:
+        store = ConfirmationStore(ttl_seconds=120)
+        first = ConfirmationDraft(1, 10, 100, "one", 20, None, {}, 1.0)
+        replacement = ConfirmationDraft(1, 10, 100, "two", 21, None, {}, 2.0)
+        other = ConfirmationDraft(1, 10, 101, "three", 22, None, {}, 2.0)
+        store.put(first)
+        store.put(replacement)
+        store.put(other)
+        self.assertEqual(store.pop(1, 10, 100, now=121.9).action, "two")
+        self.assertIsNone(store.pop(1, 10, 101, now=122.0))
 
-            def __init__(self) -> None:
-                self.messages: list[str] = []
-
-            async def get_group_info(
-                self,
-                *,
-                group_id: int,
-                no_cache: bool,
-            ) -> SimpleNamespace:
-                return SimpleNamespace(
-                    group_id=group_id,
-                    group_name="测试群",
-                    member_count=100,
-                    max_member_count=500,
-                )
-
-            async def send(self, event: object, text: str) -> None:
-                self.messages.append(text)
-
-            async def upload_group_file(self, **kwargs: object) -> None:
-                raise RuntimeError("upload failed")
-
-        message = {
-            "group_id": 2001,
-            "sender_id": 3001,
-            "message_seq": 1,
-            "event_time": 1_722_320_400,
-            "recalled": 0,
-            "plaintext": "测试",
-            "segments_json": "[]",
-        }
-        bot = FakeBot()
-        session = ManagementSession("99", 1000, 2001, selected_group_id=2001)
-        secret_path = Path("/srv/private/exports/messages.csv")
-        with (
-            patch(
-                "plugins.manager_suite.management.store.fetch_messages",
-                new=AsyncMock(return_value=[message]),
-            ),
-            patch(
-                "plugins.manager_suite.management.store.record_audit",
-                new=AsyncMock(return_value=None),
-            ),
-            patch(
-                "plugins.manager_suite.management.write_csv_export",
-                new=AsyncMock(return_value=secret_path),
-            ),
-            patch("plugins.manager_suite.management.logger.exception"),
-        ):
-            asyncio.run(
-                handle_export(
-                    bot,
-                    object(),
-                    session,
-                    2001,
-                    "2024-07-30 12:00 至 2024-07-30 13:00",
-                )
-            )
-        rendered = "\n".join(bot.messages)
-        self.assertIn("文件名：messages.csv", rendered)
-        self.assertIn("上传管理群失败", rendered)
-        self.assertNotIn("/srv/private", rendered)
+    def test_wrong_chat_or_actor_cannot_confirm(self) -> None:
+        store = ConfirmationStore()
+        draft = ConfirmationDraft(1, 10, 100, "one", 20, None, {}, 1.0)
+        store.put(draft)
+        self.assertIsNone(store.pop(1, 11, 100, now=2.0))
+        self.assertIsNone(store.pop(1, 10, 101, now=2.0))
+        self.assertIs(store.pop(1, 10, 100, now=2.0), draft)
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp_directory.name) / "test.sqlite3"
-        self.database = Database(self.path)
+        self.database = Database(Path(self.temp_directory.name) / "test.sqlite3")
         await self.database.initialize()
 
     async def asyncTearDown(self) -> None:
         self.temp_directory.cleanup()
 
-    async def test_message_recall_incident_and_status(self) -> None:
-        now = int(time.time())
-        await self.database.save_message(
-            bot_id=10,
-            group_id=20,
-            sender_id=30,
-            message_seq=40,
-            event_time=now,
-            plaintext="测试消息",
-            segments_json='[{"type":"text"}]',
+    async def test_v3_tables_and_settings_exist(self) -> None:
+        with closing(sqlite3.connect(self.database.path)) as connection:
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(audit_logs)")
+            }
+        self.assertTrue(
+            {
+                "schema_migrations",
+                "super_admins",
+                "group_aliases",
+                "global_blacklist",
+                "violations",
+                "forbidden_words",
+                "detection_whitelist",
+                "group_locks",
+                "global_settings",
+                "join_verification_settings",
+                "join_verification_questions",
+                "join_verification_challenges",
+                "join_verification_messages",
+            }
+            <= tables
         )
-        await self.database.mark_recalled(
-            group_id=20,
-            message_seq=40,
-            operator_id=30,
+        self.assertFalse({"incidents", "cleanup_requests"} & tables)
+        self.assertTrue(
+            {"operation_id", "actor_role", "target_user_id", "outcome"}
+            <= columns
         )
-        messages = await self.database.fetch_messages(
-            group_id=20,
-            start_time=now - 1,
-            end_time=now + 1,
-            limit=10,
-        )
-        self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]["recalled"], 1)
+        settings = await self.database.get_global_settings()
+        self.assertEqual(settings["forbidden_sync_enabled"], 0)
+        self.assertEqual(settings["welcome_enabled"], 0)
+        self.assertEqual(settings["entry_alert_enabled"], 0)
 
-        incident_id = await self.database.create_incident(
-            group_id=20,
-            detector="test",
-            score=8,
-            summary="test incident",
-            first_message_seq=40,
-            last_message_seq=40,
-        )
-        self.assertGreater(incident_id, 0)
-
-        await self.database.set_capacity_threshold(20, 480)
-        setting = await self.database.get_group_setting(20)
-        self.assertIsNotNone(setting)
-        assert setting is not None
-        self.assertEqual(setting["capacity_alert_threshold"], 480)
-
-        status = await self.database.system_status()
-        self.assertEqual(status["messages"], 1)
-        self.assertEqual(status["incidents"], 1)
-
-    async def test_cleanup_settings_and_two_person_approval(self) -> None:
-        await self.database.set_auto_cleanup_setting(
-            group_id=20,
-            enabled=True,
-            inactive_days=60,
-            max_level=10,
-        )
-        await self.database.set_cleanup_approval_setting(
-            group_id=20,
-            enabled=True,
-        )
-        setting = await self.database.get_group_setting(20)
-        self.assertIsNotNone(setting)
-        assert setting is not None
-        self.assertEqual(setting["auto_cleanup_enabled"], 1)
-        self.assertEqual(setting["cleanup_inactive_days"], 60)
-        self.assertEqual(setting["cleanup_max_level"], 10)
-        self.assertEqual(setting["cleanup_two_person_approval"], 1)
-
-        now = int(time.time())
-        request_id = await self.database.create_cleanup_request(
-            group_id=20,
-            requested_by=100,
-            inactive_days=60,
-            max_level=10,
-            expires_at=now + 600,
-            snapshot_at=now - 5,
-            candidate_count=3,
-            selected_count=2,
-            approved_user_ids=[302, 301, 302],
-        )
-        request = await self.database.get_cleanup_request(request_id)
-        self.assertIsNotNone(request)
-        assert request is not None
-        self.assertEqual(request["snapshot_at"], now - 5)
-        self.assertEqual(request["candidate_count"], 3)
-        self.assertEqual(request["selected_count"], 2)
-        self.assertEqual(json.loads(request["approved_user_ids_json"]), [301, 302])
-        self.assertIsNone(
-            await self.database.claim_cleanup_request(
-                request_id=request_id,
-                reviewer_id=100,
-                now=now,
+    async def test_messages_support_recent_query_and_recall(self) -> None:
+        for seq, sender in ((1, 10), (2, 11), (3, 10), (4, 12)):
+            await self.database.save_message(
+                bot_id=99,
+                group_id=20,
+                sender_id=sender,
+                message_seq=seq,
+                event_time=100 + seq,
+                plaintext=f"message {seq}",
+                segments_json="[]",
             )
+        recent = await self.database.fetch_recent_messages(
+            group_id=20, before_message_seq=5, limit=10, sender_id=10
         )
-        claimed = await self.database.claim_cleanup_request(
-            request_id=request_id,
-            reviewer_id=200,
-            now=now,
+        self.assertEqual([row["message_seq"] for row in recent], [3, 1])
+        await self.database.mark_recalled(group_id=20, message_seq=3, operator_id=50)
+        recent = await self.database.fetch_recent_messages(
+            group_id=20, before_message_seq=5, limit=10, sender_id=10
         )
-        self.assertIsNotNone(claimed)
-        assert claimed is not None
-        self.assertEqual(claimed["status"], "executing")
-        self.assertEqual(claimed["requested_by"], 100)
-        self.assertEqual(claimed["reviewed_by"], 200)
+        self.assertEqual([row["message_seq"] for row in recent], [1])
 
-        await self.database.finish_cleanup_request(
-            request_id=request_id,
-            status="executed",
-            detail="removed=2",
-        )
-        finished = await self.database.get_cleanup_request(request_id)
-        self.assertIsNotNone(finished)
-        assert finished is not None
-        self.assertEqual(finished["status"], "executed")
-
-    async def test_incident_transitions_audit_filters_and_counts(self) -> None:
-        incident_id = await self.database.create_incident(
-            group_id=20,
-            detector="test",
-            score=9,
-            summary="需要处置",
-            first_message_seq=1,
-            last_message_seq=2,
-        )
-        acknowledged = await self.database.transition_incident(
-            incident_id=incident_id,
-            expected_statuses={"open"},
-            new_status="acknowledged",
-            handled_by=100,
-            resolution_note="正在核实",
-        )
-        self.assertIsNotNone(acknowledged)
-        assert acknowledged is not None
-        self.assertEqual(acknowledged["status"], "acknowledged")
-
-        stale_update = await self.database.transition_incident(
-            incident_id=incident_id,
-            expected_statuses={"open"},
-            new_status="resolved",
-            handled_by=200,
-            resolution_note="过期写入",
-        )
-        self.assertIsNone(stale_update)
-        resolved = await self.database.transition_incident(
-            incident_id=incident_id,
-            expected_statuses={"acknowledged"},
-            new_status="resolved",
-            handled_by=200,
-            resolution_note="已沟通解决",
-        )
-        self.assertIsNotNone(resolved)
-
-        with self.assertRaises(ValueError):
-            await self.database.transition_incident(
-                incident_id=incident_id,
-                expected_statuses={"resolved"},
-                new_status="open",
-                handled_by=100,
-            )
-        reopened = await self.database.transition_incident(
-            incident_id=incident_id,
-            expected_statuses={"resolved"},
-            new_status="open",
-            handled_by=100,
-            resolution_note="出现新证据",
-        )
-        self.assertIsNotNone(reopened)
-        false_positive = await self.database.transition_incident(
-            incident_id=incident_id,
-            expected_statuses={"open"},
-            new_status="false_positive",
-            handled_by=100,
-            resolution_note="上下文为玩笑",
-        )
-        self.assertIsNotNone(false_positive)
-        filtered = await self.database.list_incidents(
-            group_id=20,
-            statuses={"false_positive"},
-            limit=10,
-        )
-        self.assertEqual([row["id"] for row in filtered], [incident_id])
-
-        concurrent_id = await self.database.create_incident(
-            group_id=20,
-            detector="test",
-            score=8,
-            summary="并发处置",
-            first_message_seq=3,
-            last_message_seq=4,
-        )
-        concurrent_results = await asyncio.gather(
-            self.database.transition_incident(
-                incident_id=concurrent_id,
-                expected_statuses={"open"},
-                new_status="acknowledged",
-                handled_by=100,
-            ),
-            self.database.transition_incident(
-                incident_id=concurrent_id,
-                expected_statuses={"open"},
-                new_status="resolved",
-                handled_by=200,
-            ),
-        )
-        self.assertEqual(sum(result is not None for result in concurrent_results), 1)
-        concurrent_incident = await self.database.get_incident(concurrent_id)
-        self.assertIsNotNone(concurrent_incident)
-        assert concurrent_incident is not None
-
+    async def test_super_admin_alias_blacklist_and_audit(self) -> None:
+        await self.database.add_super_admin(300, 200)
+        self.assertEqual([row["user_id"] for row in await self.database.list_super_admins()], [300])
+        await self.database.set_group_alias(20, "二群", 200)
+        self.assertEqual((await self.database.list_group_aliases())[0]["alias"], "二群")
+        await self.database.add_blacklist(400, "广告", 200)
+        self.assertEqual(await self.database.get_blacklist_ids(), {400})
         await self.database.record_audit(
-            actor_id=100,
-            action="incident_reopened",
-            target_group_id=20,
-            detail="internal detail",
-        )
-        await self.database.record_audit(
+            operation_id="OP1",
             actor_id=200,
-            action="capacity_alert_setting_changed",
-            target_group_id=21,
+            actor_role="super_admin",
+            action="blacklist_add",
+            target_group_id=20,
+            target_user_id=400,
+            outcome="pending",
         )
-        logs = await self.database.list_audit_logs(
+        await self.database.update_audit("OP1", outcome="success", detail="done")
+        row = (await self.database.list_audit_logs(limit=1))[0]
+        self.assertEqual(row["outcome"], "success")
+        self.assertEqual(row["target_user_id"], 400)
+
+    async def test_violations_are_permanent_and_revoked_not_deleted(self) -> None:
+        first = await self.database.add_violation(
             group_id=20,
-            actor_id=100,
-            action="incident_reopened",
-            limit=20,
+            user_id=300,
+            issuer_id=100,
+            issuer_role="admin",
+            reason="one",
         )
-        self.assertEqual(len(logs), 1)
-        self.assertEqual(logs[0]["target_group_id"], 20)
-        counts = await self.database.workflow_counts(group_id=20)
+        second = await self.database.add_violation(
+            group_id=20,
+            user_id=300,
+            issuer_id=101,
+            issuer_role="group_owner",
+            reason="two",
+        )
         self.assertEqual(
-            counts["active_incidents"],
-            int(concurrent_incident["status"] == "acknowledged"),
+            await self.database.count_active_violations(group_id=20, user_id=300),
+            2,
         )
+        self.assertEqual(
+            await self.database.revoke_violations([first], revoked_by=100),
+            1,
+        )
+        self.assertEqual(
+            await self.database.count_active_violations(group_id=20, user_id=300),
+            1,
+        )
+        history = await self.database.list_violations(
+            group_id=20, user_id=300, active_only=False
+        )
+        self.assertEqual({row["id"] for row in history}, {first, second})
+        self.assertEqual(sum(row["revoked"] for row in history), 1)
 
-    async def test_cleanup_request_replacement_expiry_and_concurrent_claim(self) -> None:
-        now = int(time.time())
-        first_id = await self.database.create_cleanup_request(
+    async def test_words_whitelist_locks_and_global_settings(self) -> None:
+        rule_id = await self.database.add_forbidden_word(
+            group_id=0,
+            word="广告",
+            normalized_word="广告",
+            added_by=100,
+        )
+        self.assertGreater(rule_id, 0)
+        await self.database.add_forbidden_word(
             group_id=20,
-            requested_by=100,
-            inactive_days=60,
-            max_level=10,
-            expires_at=now + 600,
-            snapshot_at=now,
-            candidate_count=2,
-            selected_count=2,
-            approved_user_ids=[301, 302],
+            word="测试",
+            normalized_word="测试",
+            added_by=100,
         )
-        second_id = await self.database.create_cleanup_request(
+        self.assertEqual(len(await self.database.list_forbidden_words(20)), 2)
+        await self.database.add_whitelist(20, 300, 100)
+        self.assertEqual(await self.database.get_whitelist_pairs(), {(20, 300)})
+        await self.database.set_group_lock(20, 999, 100)
+        self.assertEqual((await self.database.list_group_locks())[0]["unlock_at"], 999)
+        await self.database.update_global_settings(
+            forbidden_sync_enabled=True,
+            welcome_text="欢迎",
+            welcome_enabled=True,
+            entry_alert_enabled=True,
+        )
+        settings = await self.database.get_global_settings()
+        self.assertEqual(settings["welcome_text"], "欢迎")
+        self.assertEqual(settings["entry_alert_enabled"], 1)
+
+    async def test_join_verification_storage_and_state_transition(self) -> None:
+        setting = await self.database.get_verification_setting(20)
+        self.assertEqual(setting["mode"], "off")
+        self.assertEqual(setting["timeout_seconds"], 300)
+        self.assertEqual(setting["reject_add_request"], 0)
+
+        await self.database.set_verification_setting(
             group_id=20,
-            requested_by=100,
-            inactive_days=90,
-            max_level=5,
-            expires_at=now + 600,
-            snapshot_at=now,
-            candidate_count=1,
-            selected_count=1,
-            approved_user_ids=[303],
+            mode="private",
+            timeout_seconds=600,
+            reject_add_request=True,
+            updated_by=100,
         )
-        first = await self.database.get_cleanup_request(first_id)
-        self.assertIsNotNone(first)
-        assert first is not None
-        self.assertEqual(first["status"], "superseded")
+        setting = await self.database.get_verification_setting(20)
+        self.assertEqual(setting["mode"], "private")
+        self.assertEqual(setting["timeout_seconds"], 600)
+        self.assertEqual(setting["reject_add_request"], 1)
 
-        claims = await asyncio.gather(
-            self.database.claim_cleanup_request(
-                request_id=second_id,
-                reviewer_id=200,
-                now=now,
-            ),
-            self.database.claim_cleanup_request(
-                request_id=second_id,
-                reviewer_id=300,
-                now=now,
-            ),
+        hashes = json.dumps([hash_verification_answer("Ａnswer")])
+        question_id = await self.database.add_verification_question(
+            group_id=20,
+            prompt="Question?",
+            answer_hashes_json=hashes,
+            added_by=100,
         )
-        self.assertEqual(sum(claim is not None for claim in claims), 1)
+        self.assertGreater(question_id, 0)
+        self.assertEqual(await self.database.count_verification_questions(20), 1)
 
-        expired_id = await self.database.create_cleanup_request(
-            group_id=21,
-            requested_by=100,
-            inactive_days=60,
-            max_level=10,
-            expires_at=now,
-            approved_user_ids=[401],
+        challenge_id = await self.database.create_verification_challenge(
+            bot_id=99,
+            group_id=20,
+            user_id=30,
+            mode="private",
+            prompt="Question?",
+            answer_hashes_json=hashes,
+            created_at=100,
+            expires_at=700,
+            reject_add_request=True,
+            operation_id="VERIFY1",
         )
+        self.assertIsNotNone(challenge_id)
+        assert challenge_id is not None
+        challenge = await self.database.get_verification_challenge(challenge_id)
+        self.assertEqual(challenge["kick_done"], 0)
+        await self.database.update_verification_challenge(
+            challenge_id, kick_done=True
+        )
+        challenge = await self.database.get_verification_challenge(challenge_id)
+        self.assertEqual(challenge["kick_done"], 1)
         self.assertIsNone(
-            await self.database.claim_cleanup_request(
-                request_id=expired_id,
-                reviewer_id=200,
-                now=now,
+            await self.database.create_verification_challenge(
+                bot_id=99,
+                group_id=20,
+                user_id=30,
+                mode="private",
+                prompt="duplicate",
+                answer_hashes_json=hashes,
+                created_at=101,
+                expires_at=701,
+                reject_add_request=False,
+                operation_id="VERIFY2",
+            )
+        )
+        self.assertTrue(
+            await self.database.transition_verification_challenge(
+                challenge_id=challenge_id,
+                from_states=("initializing",),
+                to_state="pending",
             )
         )
         self.assertFalse(
-            await self.database.reject_cleanup_request(
-                request_id=expired_id,
-                reviewer_id=200,
-                now=now,
+            await self.database.transition_verification_challenge(
+                challenge_id=challenge_id,
+                from_states=("initializing",),
+                to_state="timing_out",
+            )
+        )
+        await self.database.add_verification_message(
+            challenge_id=challenge_id,
+            group_id=20,
+            message_seq=10,
+            kind="question",
+        )
+        self.assertEqual(
+            (await self.database.list_verification_messages(challenge_id))[0][
+                "message_seq"
+            ],
+            10,
+        )
+        self.assertTrue(
+            await self.database.delete_verification_question(
+                group_id=20, question_id=question_id
             )
         )
 
-    async def test_sqlite_connections_are_explicitly_closed(self) -> None:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always", ResourceWarning)
-            for _ in range(3):
-                await self.database.system_status()
-            gc.collect()
-        sqlite_warnings = [
-            warning
-            for warning in caught
-            if warning.category is ResourceWarning
-            and "sqlite" in str(warning.message).lower()
-        ]
-        self.assertEqual(sqlite_warnings, [])
-
-    async def test_old_database_schema_is_migrated(self) -> None:
-        legacy_path = Path(self.temp_directory.name) / "legacy.sqlite3"
-        with closing(sqlite3.connect(legacy_path)) as connection:
+    async def test_destructive_legacy_migration_preserves_real_data(self) -> None:
+        path = Path(self.temp_directory.name) / "legacy.sqlite3"
+        with closing(sqlite3.connect(path)) as connection:
             connection.executescript(
                 """
-                CREATE TABLE member_snapshots (
+                CREATE TABLE messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    group_id INTEGER NOT NULL,
-                    user_id INTEGER NOT NULL,
-                    nickname TEXT NOT NULL,
-                    card TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    join_time INTEGER NOT NULL,
-                    last_sent_time INTEGER NOT NULL,
-                    snapshot_at INTEGER NOT NULL,
-                    UNIQUE(group_id, user_id, snapshot_at)
+                    bot_id INTEGER NOT NULL, group_id INTEGER NOT NULL,
+                    sender_id INTEGER NOT NULL, message_seq INTEGER NOT NULL,
+                    event_time INTEGER NOT NULL, received_at INTEGER NOT NULL,
+                    plaintext TEXT NOT NULL, segments_json TEXT NOT NULL,
+                    recalled INTEGER NOT NULL DEFAULT 0, recalled_at INTEGER,
+                    recall_operator_id INTEGER, UNIQUE(group_id, message_seq)
                 );
+                INSERT INTO messages(bot_id, group_id, sender_id, message_seq,
+                    event_time, received_at, plaintext, segments_json)
+                VALUES (1, 20, 30, 40, 50, 60, '保留消息', '[]');
+                CREATE TABLE audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    actor_id INTEGER NOT NULL, action TEXT NOT NULL,
+                    target_group_id INTEGER, created_at INTEGER NOT NULL,
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+                INSERT INTO audit_logs(actor_id, action, created_at)
+                VALUES (1, 'incident_resolved', 1), (1, 'member_scan', 2),
+                       (1, 'cleanup_request_approved', 3);
+                CREATE TABLE incidents(id INTEGER PRIMARY KEY, summary TEXT);
+                INSERT INTO incidents VALUES (1, '删除事件');
+                CREATE TABLE cleanup_requests(id INTEGER PRIMARY KEY, detail TEXT);
+                INSERT INTO cleanup_requests VALUES (1, '删除审批');
                 CREATE TABLE group_settings (
                     group_id INTEGER PRIMARY KEY,
                     capacity_alert_threshold INTEGER,
                     is_website_entry INTEGER NOT NULL DEFAULT 0,
                     last_capacity_alert_at INTEGER,
+                    auto_cleanup_enabled INTEGER NOT NULL DEFAULT 0,
+                    cleanup_inactive_days INTEGER,
+                    cleanup_max_level INTEGER,
+                    last_auto_cleanup_at INTEGER,
+                    cleanup_two_person_approval INTEGER,
                     updated_at INTEGER NOT NULL
                 );
-                CREATE TABLE incidents (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    group_id INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    detector TEXT NOT NULL,
-                    score INTEGER NOT NULL,
-                    summary TEXT NOT NULL,
-                    first_message_seq INTEGER,
-                    last_message_seq INTEGER,
-                    status TEXT NOT NULL DEFAULT 'open'
-                );
-                CREATE TABLE cleanup_requests (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    group_id INTEGER NOT NULL,
-                    requested_by INTEGER NOT NULL,
-                    inactive_days INTEGER NOT NULL,
-                    max_level INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    expires_at INTEGER NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    reviewed_by INTEGER,
-                    reviewed_at INTEGER,
-                    detail TEXT NOT NULL DEFAULT ''
-                );
-                INSERT INTO incidents (
-                    group_id, created_at, detector, score, summary, status
-                ) VALUES (20, 1, 'legacy', 8, '保留事件', 'open');
-                INSERT INTO cleanup_requests (
-                    group_id, requested_by, inactive_days, max_level,
-                    created_at, expires_at, status
-                ) VALUES (20, 100, 60, 10, 1, 9999999999, 'pending');
+                INSERT INTO group_settings VALUES
+                    (20, 480, 1, 100, 1, 60, 10, 90, 1, 110);
                 """
             )
-            connection.commit()
-
-        legacy_database = Database(legacy_path)
-        await legacy_database.initialize()
-        with closing(sqlite3.connect(legacy_path)) as connection:
-            member_columns = {
-                row[1]
+        migrated = Database(path)
+        await migrated.initialize()
+        with closing(sqlite3.connect(path)) as connection:
+            tables = {
+                row[0]
                 for row in connection.execute(
-                    "PRAGMA table_info(member_snapshots)"
+                    "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
             setting_columns = {
                 row[1]
-                for row in connection.execute(
-                    "PRAGMA table_info(group_settings)"
-                )
+                for row in connection.execute("PRAGMA table_info(group_settings)")
             }
-            incident_columns = {
-                row[1]
-                for row in connection.execute("PRAGMA table_info(incidents)")
-            }
-            request_columns = {
-                row[1]
-                for row in connection.execute(
-                    "PRAGMA table_info(cleanup_requests)"
-                )
-            }
-            incident_summary = connection.execute(
-                "SELECT summary FROM incidents WHERE id = 1"
-            ).fetchone()[0]
-            request_status = connection.execute(
-                "SELECT status FROM cleanup_requests WHERE id = 1"
-            ).fetchone()[0]
+            message = connection.execute("SELECT plaintext FROM messages").fetchone()[0]
+            actions = [row[0] for row in connection.execute("SELECT action FROM audit_logs")]
+            setting = connection.execute(
+                "SELECT capacity_alert_threshold, auto_cleanup_enabled FROM group_settings WHERE group_id=20"
+            ).fetchone()
+        self.assertNotIn("incidents", tables)
+        self.assertNotIn("cleanup_requests", tables)
+        self.assertNotIn("cleanup_two_person_approval", setting_columns)
+        self.assertEqual(message, "保留消息")
+        self.assertEqual(actions, ["member_scan"])
+        self.assertEqual(setting, (480, 1))
 
-        self.assertIn("level", member_columns)
-        self.assertIn("auto_cleanup_enabled", setting_columns)
-        self.assertIn("cleanup_two_person_approval", setting_columns)
-        self.assertIn("handled_by", incident_columns)
-        self.assertIn("handled_at", incident_columns)
-        self.assertIn("resolution_note", incident_columns)
-        self.assertIn("snapshot_at", request_columns)
-        self.assertIn("approved_user_ids_json", request_columns)
-        self.assertEqual(incident_summary, "保留事件")
-        self.assertEqual(request_status, "pending")
-
-
-class LLMFormattingTests(unittest.TestCase):
-    def test_long_context_is_chunked(self) -> None:
-        from plugins.manager_suite.database import plugin_config
-
-        client = LLMClient(plugin_config)
-        original_limit = client.config.llm_chunk_chars
-        client.config.llm_chunk_chars = 20
-        try:
-            chunks = client._make_chunks(["a" * 15, "b" * 15])
-        finally:
-            client.config.llm_chunk_chars = original_limit
-        self.assertEqual(len(chunks), 2)
-
-    def test_multichunk_analysis_builds_final_report(self) -> None:
-        from plugins.manager_suite.database import plugin_config
-
-        class FakeLLMClient(LLMClient):
-            def __init__(self):
-                config = plugin_config.model_copy(deep=True)
-                config.llm_chunk_chars = 140
-                super().__init__(config)
-                self.calls: list[str] = []
-
-            async def _chat(self, system: str, user: str) -> str:
-                self.calls.append(user)
-                return f"mock response {len(self.calls)}"
-
-        async def run() -> tuple[str, int]:
-            client = FakeLLMClient()
-            messages = [
-                {
-                    "event_time": 1_722_316_800 + index,
-                    "message_seq": index,
-                    "sender_id": index % 2 + 1,
-                    "recalled": 0,
-                    "plaintext": "测试冲突消息" * 8,
-                }
-                for index in range(1, 5)
-            ]
-            report = await client.analyze(
-                group_id=518779858,
-                start_time=1_722_316_800,
-                end_time=1_722_320_400,
-                messages=messages,
-            )
-            return report, len(client.calls)
-
-        report, call_count = __import__("asyncio").run(run())
-        self.assertEqual(report, f"mock response {call_count}")
-        self.assertGreaterEqual(call_count, 3)
-
-
-class MemberStatisticsTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.now = 1_722_320_400
-        self.result = GroupScanResult(
-            group=SimpleNamespace(
-                group_id=518779858,
-                group_name="测试群",
-                member_count=105,
-                max_member_count=500,
-            ),
-            members=[
-                SimpleNamespace(
-                    user_id=1,
-                    nickname="活跃成员",
-                    card="",
-                    last_sent_time=self.now - 86_400,
-                    join_time=self.now - 100 * 86_400,
-                    level=5,
-                    role="member",
-                ),
-                SimpleNamespace(
-                    user_id=2,
-                    nickname="从未发言老成员",
-                    card="",
-                    last_sent_time=0,
-                    join_time=self.now - 40 * 86_400,
-                    level=5,
-                    role="member",
-                ),
-                SimpleNamespace(
-                    user_id=3,
-                    nickname="沉默低等级成员",
-                    card="",
-                    last_sent_time=self.now - 40 * 86_400,
-                    join_time=self.now - 100 * 86_400,
-                    level=10,
-                    role="member",
-                ),
-                SimpleNamespace(
-                    user_id=4,
-                    nickname="沉默管理员",
-                    card="",
-                    last_sent_time=self.now - 40 * 86_400,
-                    join_time=self.now - 100 * 86_400,
-                    level=1,
-                    role="admin",
-                ),
-                SimpleNamespace(
-                    user_id=5,
-                    nickname="刚入群未发言",
-                    card="",
-                    last_sent_time=0,
-                    join_time=self.now - 86_400,
-                    level=1,
-                    role="member",
-                ),
-            ],
-            snapshot_at=self.now,
-        )
-
-    def test_group_statistics_count_inactive_members(self) -> None:
-        text = format_group_statistics(self.result, 30)
-        self.assertIn("最近 30 天未发言：3", text)
-        self.assertIn("可清理候选：2", text)
-
-    def test_cleanup_simulation_protects_admins(self) -> None:
-        text = format_cleanup_simulation(self.result, 30, 10)
-        self.assertIn("角色或保护名单排除：1", text)
-        self.assertIn("最终候选：2", text)
-        self.assertIn("模拟清理后人数：103", text)
-
-    def test_new_never_spoken_member_is_not_inactive(self) -> None:
-        inactive_ids = {
-            member.user_id
-            for member in get_inactive_members(self.result, 30)
-        }
-        self.assertNotIn(5, inactive_ids)
-        self.assertIn(2, inactive_ids)
-
-    def test_exact_inactivity_boundary_is_included(self) -> None:
-        boundary_result = GroupScanResult(
-            group=self.result.group,
-            members=[
-                SimpleNamespace(
-                    user_id=6,
-                    last_sent_time=self.now - 30 * 86_400,
-                    join_time=self.now - 100 * 86_400,
-                    level=10,
-                    role="member",
-                )
-            ],
-            snapshot_at=self.now,
-        )
-        self.assertEqual(
+    async def test_sqlite_connections_are_closed(self) -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", ResourceWarning)
+            for _ in range(3):
+                await self.database.system_status()
+            gc.collect()
+        self.assertFalse(
             [
-                member.user_id
-                for member in get_inactive_members(boundary_result, 30)
-            ],
-            [6],
+                warning
+                for warning in caught
+                if warning.category is ResourceWarning
+                and "sqlite" in str(warning.message).lower()
+            ]
         )
 
-    def test_cleanup_candidates_apply_level_and_protection(self) -> None:
-        candidates = get_cleanup_candidates(
-            self.result,
-            days=30,
-            max_level=10,
-            protected_user_ids={2},
+
+class PolicyAndCleanupTests(unittest.TestCase):
+    def test_forbidden_normalization_blocks_common_evasion(self) -> None:
+        self.assertEqual(
+            normalize_forbidden_text("Ａ-D\u200b V E R T，广告"),
+            "advert广告",
         )
-        self.assertEqual([member.user_id for member in candidates], [3])
-
-        lower_level_candidates = get_cleanup_candidates(
-            self.result,
-            days=30,
-            max_level=4,
+        self.assertIn(
+            normalize_forbidden_text("广 告"),
+            normalize_forbidden_text("这里是广-告内容"),
         )
-        self.assertEqual(lower_level_candidates, [])
 
-    def test_cleanup_batch_respects_minimum_population(self) -> None:
-        candidates = get_cleanup_candidates(
-            self.result,
-            days=30,
-            max_level=10,
-        )
-        constrained_result = GroupScanResult(
-            group=SimpleNamespace(
-                group_id=518779858,
-                group_name="测试群",
-                member_count=101,
-                max_member_count=500,
-            ),
-            members=self.result.members,
-            snapshot_at=self.result.snapshot_at,
-        )
-        selected, skipped = select_cleanup_batch(
-            constrained_result,
-            candidates,
-            max_members=20,
-            min_remaining_members=100,
-        )
-        self.assertEqual(len(selected), 1)
-        self.assertEqual(skipped, 1)
-
-    def test_execute_cleanup_uses_milky_kick_api(self) -> None:
-        class FakeBot:
-            self_id = "999"
-
-            def __init__(self) -> None:
-                self.calls: list[tuple[int, int, bool]] = []
-
-            async def kick_group_member(
-                self,
-                *,
-                group_id: int,
-                user_id: int,
-                reject_add_request: bool,
-            ) -> None:
-                self.calls.append(
-                    (group_id, user_id, reject_add_request)
-                )
-
-        members = list(self.result.members) + [
+    def test_cleanup_has_no_twenty_member_limit(self) -> None:
+        now = 2_000_000_000
+        members = [
             SimpleNamespace(
-                user_id=999,
-                nickname="Bot",
-                card="",
-                last_sent_time=self.now,
-                join_time=self.now - 100 * 86_400,
-                level=100,
-                role="admin",
+                user_id=index,
+                role="member",
+                level=1,
+                last_sent_time=now - 100 * 86_400,
+                join_time=now - 200 * 86_400,
             )
+            for index in range(1, 151)
         ]
         result = GroupScanResult(
             group=SimpleNamespace(
-                group_id=518779858,
-                group_name="测试群",
-                member_count=103,
+                group_id=2101,
+                group_name="test",
+                member_count=300,
                 max_member_count=500,
             ),
             members=members,
-            snapshot_at=self.now,
+            snapshot_at=now,
         )
-        bot = FakeBot()
+        candidates = get_cleanup_candidates(result, days=60, max_level=10)
+        selected, skipped = select_cleanup_batch(
+            result, candidates, min_remaining_members=100
+        )
+        self.assertEqual(len(selected), 150)
+        self.assertEqual(skipped, 0)
 
-        from plugins.manager_suite.database import plugin_config
+    def test_cleanup_respects_minimum_population(self) -> None:
+        result = GroupScanResult(
+            group=SimpleNamespace(member_count=120),
+            members=[],
+            snapshot_at=1,
+        )
+        candidates = [SimpleNamespace(user_id=index) for index in range(50)]
+        selected, skipped = select_cleanup_batch(
+            result, candidates, min_remaining_members=100
+        )
+        self.assertEqual(len(selected), 20)
+        self.assertEqual(skipped, 30)
 
-        original_delay = plugin_config.cleanup_action_delay_seconds
-        plugin_config.cleanup_action_delay_seconds = 0
-        try:
-            execution = __import__("asyncio").run(
-                execute_member_cleanup(
-                    bot,
-                    result,
-                    inactive_days=30,
-                    max_level=10,
-                )
-            )
-        finally:
-            plugin_config.cleanup_action_delay_seconds = original_delay
-
-        self.assertEqual(execution.removed_user_ids, [2, 3])
-        self.assertEqual(
-            bot.calls,
-            [
-                (518779858, 2, False),
-                (518779858, 3, False),
+    def test_new_never_spoken_member_is_not_inactive(self) -> None:
+        now = 2_000_000_000
+        result = GroupScanResult(
+            group=SimpleNamespace(member_count=2),
+            members=[
+                SimpleNamespace(last_sent_time=0, join_time=now - 1 * 86_400),
+                SimpleNamespace(last_sent_time=0, join_time=now - 60 * 86_400),
             ],
+            snapshot_at=now,
+        )
+        self.assertEqual(get_inactive_members(result, 30), [result.members[1]])
+
+
+class FakeBot:
+    self_id = "99"
+
+    def __init__(self) -> None:
+        self.roles = {10: "owner", 20: "admin", 30: "member", 31: "member"}
+        self.mutes: list[dict[str, int]] = []
+        self.recalls: list[dict[str, int]] = []
+        self.kicks: list[dict[str, object]] = []
+
+    async def get_group_member_info(self, *, group_id: int, user_id: int, no_cache: bool):
+        return SimpleNamespace(role=self.roles.get(user_id, "member"))
+
+    async def set_group_member_mute(self, **kwargs):
+        self.mutes.append(kwargs)
+
+    async def recall_group_message(self, **kwargs):
+        if kwargs["message_seq"] == 2:
+            raise RuntimeError("platform rejected")
+        self.recalls.append(kwargs)
+
+    async def kick_group_member(self, **kwargs):
+        self.kicks.append(kwargs)
+
+
+class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "handlers.sqlite3")
+        await self.database.initialize()
+        self.bot = FakeBot()
+        self.permission_store_patch = patch(
+            "plugins.manager_suite.permissions.store", self.database
+        )
+        self.permission_store_patch.start()
+        permissions._initialized = False
+
+    async def asyncTearDown(self) -> None:
+        self.permission_store_patch.stop()
+        permissions._initialized = False
+        self.temp_directory.cleanup()
+
+    def context(
+        self,
+        word: str,
+        arguments: str,
+        *,
+        mentions: tuple[int, ...] = (),
+        operation_id: str = "OP",
+        reply_seq: int | None = None,
+    ) -> CommandContext:
+        parsed = parse_flat_command(
+            f"{word} {arguments}".strip(),
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        return CommandContext(
+            bot_id=99,
+            chat_group_id=2101,
+            actor_id=20,
+            actor_role="admin",
+            command=parsed,
+            target_group_id=2101,
+            operation_id=operation_id,
+            mentions=mentions,
+            command_message_seq=100,
+            reply_message_seq=reply_seq,
+            parameters={"bot_mentioned": True},
         )
 
-    def test_approved_cleanup_uses_snapshot_and_live_candidate_intersection(self) -> None:
-        class FakeBot:
-            self_id = "999"
+    async def test_mute_default_integer_and_zero(self) -> None:
+        with patch("plugins.manager_suite.management.store", self.database):
+            text = await handle_mute(
+                self.bot, object(), self.context("禁言", "", mentions=(30,), operation_id="M1")
+            )
+            self.assertIn("10分钟", text)
+            self.assertEqual(self.bot.mutes[-1]["duration"], 600)
+            text = await handle_mute(
+                self.bot, object(), self.context("禁言", "0", mentions=(30,), operation_id="M2")
+            )
+            self.assertEqual(text, "已解禁")
+            self.assertEqual(self.bot.mutes[-1]["duration"], 0)
 
-            def __init__(self) -> None:
-                self.calls: list[int] = []
+    async def test_reply_recall_and_batch_recall_continue_after_failure(self) -> None:
+        with patch("plugins.manager_suite.management.store", self.database):
+            reply = self.context("撤回", "", operation_id="R1", reply_seq=50)
+            self.assertEqual(await handle_recall(self.bot, object(), reply), "已撤回该消息")
+            self.assertEqual(self.bot.recalls[-1]["message_seq"], 50)
+            for seq, sender in ((1, 30), (2, 30), (3, 99), (4, 10), (5, 31)):
+                await self.database.save_message(
+                    bot_id=99,
+                    group_id=2101,
+                    sender_id=sender,
+                    message_seq=seq,
+                    event_time=seq,
+                    plaintext="x",
+                    segments_json="[]",
+                )
+            batch = self.context("撤回", "3", operation_id="R2")
+            text = await handle_recall(self.bot, object(), batch)
+            self.assertIn("1条平台拒绝", text)
+            self.assertIn("因权限跳过", text)
+            recalled = await self.database.fetch_recent_messages(
+                group_id=2101, before_message_seq=100, limit=20
+            )
+            remaining = {row["message_seq"] for row in recalled}
+            self.assertNotIn(1, remaining)
+            self.assertNotIn(5, remaining)
+            self.assertIn(2, remaining)
 
-            async def kick_group_member(
-                self,
-                *,
-                group_id: int,
-                user_id: int,
-                reject_add_request: bool,
-            ) -> None:
-                self.calls.append(user_id)
+    async def test_management_group_cannot_cross_group_reply_recall(self) -> None:
+        parsed = parse_flat_command(
+            "2101 撤回",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        ctx = CommandContext(
+            bot_id=99,
+            chat_group_id=1000,
+            actor_id=20,
+            actor_role="admin",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="R3",
+            reply_message_seq=50,
+            parameters={"bot_mentioned": True},
+        )
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            self.assertRaises(InputError),
+        ):
+            await handle_recall(self.bot, object(), ctx)
 
-        inactive_time = self.now - 90 * 86_400
+    async def test_third_warning_kicks_without_rejecting_future_request(self) -> None:
+        with patch("plugins.manager_suite.management.store", self.database):
+            for index in range(1, 4):
+                text = await handle_warn(
+                    self.bot,
+                    object(),
+                    self.context(
+                        "警告", "广告", mentions=(30,), operation_id=f"W{index}"
+                    ),
+                )
+            self.assertIn("已警告并踢出", text)
+            self.assertEqual(len(self.bot.kicks), 1)
+            self.assertFalse(self.bot.kicks[0]["reject_add_request"])
+            self.assertEqual(
+                await self.database.count_active_violations(group_id=2101, user_id=30),
+                3,
+            )
+
+    async def test_cleanup_execution_processes_more_than_twenty(self) -> None:
+        now = int(time.time())
+        members = [
+            SimpleNamespace(
+                user_id=99,
+                role="admin",
+                level=0,
+                last_sent_time=now,
+                join_time=now,
+            )
+        ] + [
+            SimpleNamespace(
+                user_id=1000 + index,
+                role="member",
+                level=1,
+                last_sent_time=now - 100 * 86_400,
+                join_time=now - 200 * 86_400,
+            )
+            for index in range(25)
+        ]
         result = GroupScanResult(
             group=SimpleNamespace(
-                group_id=518779858,
-                group_name="测试群",
-                member_count=110,
+                group_id=2101,
+                group_name="test",
+                member_count=200,
                 max_member_count=500,
             ),
-            members=[
-                SimpleNamespace(user_id=999, last_sent_time=self.now, join_time=inactive_time, level=100, role="admin"),
-                SimpleNamespace(user_id=11, last_sent_time=inactive_time, join_time=inactive_time, level=5, role="member"),
-                SimpleNamespace(user_id=12, last_sent_time=inactive_time, join_time=inactive_time, level=5, role="member"),
-                SimpleNamespace(user_id=13, last_sent_time=self.now, join_time=inactive_time, level=5, role="member"),
-                SimpleNamespace(user_id=14, last_sent_time=inactive_time, join_time=inactive_time, level=5, role="admin"),
-                SimpleNamespace(user_id=2000, last_sent_time=inactive_time, join_time=inactive_time, level=5, role="member"),
-            ],
-            snapshot_at=self.now,
+            members=members,
+            snapshot_at=now,
         )
-        bot = FakeBot()
-
-        from plugins.manager_suite.database import plugin_config
-
-        original_delay = plugin_config.cleanup_action_delay_seconds
-        plugin_config.cleanup_action_delay_seconds = 0
-        try:
-            execution = asyncio.run(
-                execute_member_cleanup(
-                    bot,
-                    result,
-                    inactive_days=60,
-                    max_level=10,
-                    allowed_user_ids={11, 13, 14, 2000},
-                )
+        with (
+            patch("plugins.manager_suite.member_stats.store", self.database),
+            patch.object(plugin_config, "cleanup_action_delay_seconds", 0),
+        ):
+            execution = await execute_member_cleanup(
+                self.bot, result, inactive_days=60, max_level=10
             )
-        finally:
-            plugin_config.cleanup_action_delay_seconds = original_delay
+        self.assertEqual(len(execution.selected), 25)
+        self.assertEqual(len(execution.removed_user_ids), 25)
 
-        self.assertEqual(execution.removed_user_ids, [11])
-        self.assertEqual(bot.calls, [11])
+
+class LockTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "locks.sqlite3")
+        await self.database.initialize()
+
+    async def asyncTearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    async def test_lock_persists_and_expired_lock_unlocks(self) -> None:
+        class Bot:
+            self_id = "99"
+
+            def __init__(self):
+                self.calls = []
+
+            async def set_group_whole_mute(self, **kwargs):
+                self.calls.append(kwargs)
+
+        bot = Bot()
+        with patch("plugins.manager_suite.locks.store", self.database):
+            unlock_at = await lock_group(bot, group_id=2101, minutes=5, actor_id=20)
+            self.assertGreater(unlock_at, int(time.time()))
+            self.assertEqual(len(await self.database.list_group_locks()), 1)
+            await unlock_expired_groups(bot, now=unlock_at)
+            self.assertEqual(await self.database.list_group_locks(), [])
+        self.assertEqual(bot.calls[0], {"group_id": 2101, "is_mute": True})
+        self.assertEqual(bot.calls[1], {"group_id": 2101, "is_mute": False})
+
+
+class VerificationFunctionTests(unittest.TestCase):
+    def test_answer_normalization_and_arithmetic_question(self) -> None:
         self.assertEqual(
-            [member.user_id for member in execution.candidates],
-            [11],
+            normalize_verification_answer("  Ａ  B\tC  "),
+            "a b c",
         )
         self.assertEqual(
-            execution.skipped_reasons,
-            {
-                "已恢复活跃": 1,
-                "角色已变化": 1,
-                "进入保护名单": 1,
-            },
+            hash_verification_answer("Ａnswer"),
+            hash_verification_answer("answer"),
         )
+        for _ in range(50):
+            question = generate_arithmetic_question()
+            expression = question.prompt.removeprefix("请计算：").removesuffix(" = ?")
+            left, operator, right = expression.split()
+            expected = int(left) + int(right) if operator == "+" else int(left) - int(right)
+            self.assertGreaterEqual(expected, 0)
+            self.assertIn(hash_verification_answer(str(expected)), question.answer_hashes)
+
+
+class VerificationBot:
+    self_id = "99"
+
+    def __init__(self) -> None:
+        self.roles = {99: "admin", 30: "member", 31: "member", 2_000: "member"}
+        self.next_message_seq = 100
+        self.group_messages: list[dict[str, object]] = []
+        self.private_messages: list[dict[str, object]] = []
+        self.mutes: list[dict[str, object]] = []
+        self.recalls: list[dict[str, int]] = []
+        self.kicks: list[dict[str, object]] = []
+        self.fail_next_group_message = False
+        self.fail_next_kick = False
+
+    async def get_group_member_info(self, *, group_id: int, user_id: int, no_cache: bool):
+        return SimpleNamespace(role=self.roles.get(user_id, "member"))
+
+    async def send_group_message(self, **kwargs):
+        if self.fail_next_group_message:
+            self.fail_next_group_message = False
+            raise RuntimeError("send failed")
+        self.next_message_seq += 1
+        self.group_messages.append(kwargs)
+        return SimpleNamespace(message_seq=self.next_message_seq)
+
+    async def send_private_message(self, **kwargs):
+        self.private_messages.append(kwargs)
+        self.next_message_seq += 1
+        return SimpleNamespace(message_seq=self.next_message_seq)
+
+    async def set_group_member_mute(self, **kwargs):
+        self.mutes.append(kwargs)
+
+    async def recall_group_message(self, **kwargs):
+        self.recalls.append(kwargs)
+
+    async def kick_group_member(self, **kwargs):
+        if self.fail_next_kick:
+            self.fail_next_kick = False
+            raise RuntimeError("kick failed")
+        self.kicks.append(kwargs)
+
+
+class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "verification.sqlite3")
+        await self.database.initialize()
+        self.bot = VerificationBot()
+        self.store_patch = patch("plugins.manager_suite.verification.store", self.database)
+        self.policy_store_patch = patch("plugins.manager_suite.policy.store", self.database)
+        self.management_store_patch = patch(
+            "plugins.manager_suite.management.store", self.database
+        )
+        self.permission_store_patch = patch(
+            "plugins.manager_suite.permissions.store", self.database
+        )
+        self.store_patch.start()
+        self.policy_store_patch.start()
+        self.management_store_patch.start()
+        self.permission_store_patch.start()
+        self.old_snapshot = policy_cache.snapshot
+        self.old_policy_initialized = policy_cache._initialized
+        self.old_permission_initialized = permissions._initialized
+        self.old_super_admins = permissions._super_admins
+        self.old_aliases = permissions._aliases
+        policy_cache._initialized = True
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset(),
+            words=(),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="",
+            welcome_enabled=False,
+            entry_alert_enabled=False,
+        )
+        permissions._initialized = True
+        permissions._super_admins = frozenset(plugin_config.super_admin_user_ids)
+        permissions._aliases = {"二群": 2102}
+
+    async def asyncTearDown(self) -> None:
+        policy_cache.snapshot = self.old_snapshot
+        policy_cache._initialized = self.old_policy_initialized
+        permissions._initialized = self.old_permission_initialized
+        permissions._super_admins = self.old_super_admins
+        permissions._aliases = self.old_aliases
+        self.permission_store_patch.stop()
+        self.management_store_patch.stop()
+        self.policy_store_patch.stop()
+        self.store_patch.stop()
+        confirmations.clear_all()
+        self.temp_directory.cleanup()
+
+    async def configure(
+        self,
+        group_id: int,
+        *,
+        mode: str,
+        answer: str,
+        reject: bool = False,
+    ) -> None:
+        await self.database.set_verification_setting(
+            group_id=group_id,
+            mode=mode,
+            timeout_seconds=300,
+            reject_add_request=reject,
+            updated_by=2_000,
+        )
+        await self.database.add_verification_question(
+            group_id=group_id,
+            prompt=f"群 {group_id} 的问题",
+            answer_hashes_json=json.dumps([hash_verification_answer(answer)]),
+            added_by=2_000,
+        )
+
+    @staticmethod
+    def message_event(group_id: int, user_id: int, message_seq: int, text: str):
+        return SimpleNamespace(
+            data=SimpleNamespace(
+                peer_id=group_id,
+                sender_id=user_id,
+                message_seq=message_seq,
+            ),
+            get_plaintext=lambda: text,
+        )
+
+    async def test_group_mode_wrong_then_correct_recalls_all_group_messages(self) -> None:
+        await self.configure(2101, mode="group", answer="Answer")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        self.assertEqual(challenge["state"], "pending")
+        self.assertEqual(self.bot.mutes, [])
+
+        await handle_group_verification_answer(
+            self.bot, self.message_event(2101, 30, 201, "wrong")
+        )
+        self.assertIn("回答错误", str(self.bot.group_messages[-1]["message"]))
+        await handle_group_verification_answer(
+            self.bot, self.message_event(2101, 30, 202, "  ａｎｓｗｅｒ ")
+        )
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+        self.assertEqual(
+            {row["message_seq"] for row in self.bot.recalls},
+            {101, 201, 102, 202},
+        )
+        audit = (await self.database.list_audit_logs(action="join_verification"))[0]
+        self.assertEqual(audit["outcome"], "passed")
+        self.assertIn("wrong_attempts=1", audit["detail"])
+
+    async def test_private_mode_mutes_replies_and_unmutes_on_success(self) -> None:
+        await self.configure(2101, mode="private", answer="42")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        self.assertEqual(self.bot.mutes[0]["duration"], 300)
+        wrong = SimpleNamespace(
+            data=SimpleNamespace(sender_id=30, peer_id=30),
+            get_plaintext=lambda: "41",
+        )
+        await handle_private_verification_message(self.bot, wrong)
+        self.assertIn("回答错误", str(self.bot.private_messages[-1]["message"]))
+        right = SimpleNamespace(
+            data=SimpleNamespace(sender_id=30, peer_id=30),
+            get_plaintext=lambda: "42",
+        )
+        await handle_private_verification_message(self.bot, right)
+        self.assertEqual(self.bot.mutes[-1]["duration"], 0)
+        self.assertIn("验证通过", str(self.bot.private_messages[-1]["message"]))
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_timeout_uses_group_rejoin_policy(self) -> None:
+        await self.configure(2101, mode="group", answer="x", reject=True)
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        await process_verification_challenges(
+            self.bot, now=int(challenge["expires_at"])
+        )
+        self.assertTrue(self.bot.kicks[0]["reject_add_request"])
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_timeout_kick_failure_is_audited_and_retried(self) -> None:
+        await self.configure(2101, mode="group", answer="x")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        deadline = int(challenge["expires_at"])
+        self.bot.fail_next_kick = True
+        with (
+            patch("plugins.manager_suite.verification.logger.exception"),
+            patch("plugins.manager_suite.verification._safe_alert"),
+        ):
+            await process_verification_challenges(self.bot, now=deadline)
+        retained = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        self.assertEqual(retained["state"], "timing_out")
+        failure = (
+            await self.database.list_audit_logs(
+                action="join_verification_platform_failure"
+            )
+        )[0]
+        self.assertEqual(failure["outcome"], "platform_failure")
+        self.assertIn("phase=kick_after_timeout", failure["detail"])
+        self.assertIn("RuntimeError", failure["detail"])
+
+        await process_verification_challenges(self.bot, now=deadline + 5)
+        self.assertEqual(len(self.bot.kicks), 1)
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_answer_at_deadline_times_out_instead_of_passing(self) -> None:
+        await self.configure(2101, mode="group", answer="x")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        with patch(
+            "plugins.manager_suite.verification.time.time",
+            return_value=int(challenge["expires_at"]),
+        ):
+            await handle_group_verification_answer(
+                self.bot, self.message_event(2101, 30, 201, "x")
+            )
+        self.assertEqual(len(self.bot.kicks), 1)
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+        self.assertNotIn(
+            "passed",
+            [
+                row["outcome"]
+                for row in await self.database.list_audit_logs(
+                    action="join_verification"
+                )
+            ],
+        )
+
+    async def test_pass_and_timeout_claims_are_mutually_exclusive(self) -> None:
+        await self.configure(2101, mode="group", answer="x")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        challenge_id = int(challenge["id"])
+        deadline = int(challenge["expires_at"])
+        passed, timed_out = await asyncio.gather(
+            self.database.claim_verification_pass(challenge_id, now=deadline - 1),
+            self.database.claim_verification_timeout(challenge_id, now=deadline),
+        )
+        self.assertEqual(int(passed) + int(timed_out), 1)
+
+    async def test_private_setup_failure_unmutes_and_removes_challenge(self) -> None:
+        await self.configure(2101, mode="private", answer="42")
+        self.bot.fail_next_group_message = True
+        with patch("plugins.manager_suite.verification.logger.exception"):
+            self.assertFalse(await start_join_verification(self.bot, 2101, 30))
+        self.assertEqual([row["duration"] for row in self.bot.mutes], [300, 0])
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_private_state_failure_happens_before_mute(self) -> None:
+        await self.configure(2101, mode="private", answer="42")
+        with (
+            patch.object(
+                self.database,
+                "update_verification_challenge",
+                side_effect=RuntimeError("write failed"),
+            ),
+            patch("plugins.manager_suite.verification.logger.exception"),
+        ):
+            self.assertFalse(await start_join_verification(self.bot, 2101, 30))
+        self.assertEqual(self.bot.mutes, [])
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_friend_answer_passes_only_matching_groups(self) -> None:
+        await self.configure(2101, mode="group", answer="alpha")
+        await self.configure(2102, mode="private", answer="beta")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        self.assertTrue(await start_join_verification(self.bot, 2102, 30))
+        event = SimpleNamespace(
+            data=SimpleNamespace(sender_id=30, peer_id=30),
+            get_plaintext=lambda: "alpha",
+        )
+        await handle_private_verification_message(self.bot, event)
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+        remaining = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2102, user_id=30
+        )
+        self.assertEqual(remaining["state"], "pending")
+        self.assertEqual(remaining["wrong_attempts"], 0)
+
+    async def test_member_leaving_cancels_without_unmute_or_kick(self) -> None:
+        await self.configure(2101, mode="private", answer="x")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        event = SimpleNamespace(
+            data=SimpleNamespace(group_id=2101, user_id=30),
+        )
+        await handle_verification_member_decrease(self.bot, event)
+        self.assertEqual([row["duration"] for row in self.bot.mutes], [300])
+        self.assertEqual(self.bot.kicks, [])
+        self.assertEqual(
+            {row["message_seq"] for row in self.bot.recalls},
+            {101},
+        )
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_disabling_cancels_passing_without_welcome(self) -> None:
+        await self.configure(2101, mode="private", answer="x")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99, group_id=2101, user_id=30
+        )
+        self.assertTrue(
+            await self.database.transition_verification_challenge(
+                challenge_id=int(challenge["id"]),
+                from_states=("pending",),
+                to_state="passing",
+            )
+        )
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset(),
+            words=(),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="欢迎",
+            welcome_enabled=True,
+            entry_alert_enabled=False,
+        )
+        self.assertEqual(await cancel_group_verifications(self.bot, 2101), 1)
+        self.assertEqual(len(self.bot.group_messages), 1)
+        self.assertEqual([row["duration"] for row in self.bot.mutes], [300, 0])
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_private_question_management_does_not_echo_answer(self) -> None:
+        secret_answer = "Do Not Echo"
+        event = SimpleNamespace(
+            data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
+            get_plaintext=lambda: f"验证题 2101 + 自定义问题 => {secret_answer} | 备用",
+        )
+        await handle_private_verification_message(self.bot, event)
+        rows = await self.database.list_verification_questions(2101)
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn(secret_answer, rows[0]["answer_hashes_json"])
+        self.assertNotIn(secret_answer, str(self.bot.private_messages[-1]["message"]))
+
+        query = SimpleNamespace(
+            data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
+            get_plaintext=lambda: "验证题 2101",
+        )
+        await handle_private_verification_message(self.bot, query)
+        self.assertNotIn(secret_answer, str(self.bot.private_messages[-1]["message"]))
+        self.assertIn("2 个答案", str(self.bot.private_messages[-1]["message"]))
+
+        invalid = SimpleNamespace(
+            data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
+            get_plaintext=lambda: "验证题 2101 + 问题 | 其他 => 答案",
+        )
+        await handle_private_verification_message(self.bot, invalid)
+        self.assertIn("保留分隔符", str(self.bot.private_messages[-1]["message"]))
+        self.assertEqual(await self.database.count_verification_questions(2101), 1)
+
+    async def test_group_command_requires_confirmation_then_updates_setting(self) -> None:
+        parsed = parse_flat_command(
+            "入群验证 私聊 5",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        ctx = CommandContext(
+            bot_id=99,
+            chat_group_id=2101,
+            actor_id=2_000,
+            actor_role="owner",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="VERIFY-COMMAND",
+        )
+        prompt = await handle_join_verification(self.bot, object(), ctx)
+        self.assertIn("120 秒内", prompt)
+        draft = confirmations.pop(99, 2101, 2_000)
+        self.assertIsNotNone(draft)
+        result = await execute_confirmation(self.bot, object(), draft)
+        self.assertIn("私聊模式", result)
+        setting = await self.database.get_verification_setting(2101)
+        self.assertEqual(setting["mode"], "private")
+        self.assertEqual(setting["timeout_seconds"], 300)
+
+
+class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "policy.sqlite3")
+        await self.database.initialize()
+        self.store_patch = patch("plugins.manager_suite.policy.store", self.database)
+        self.permission_store_patch = patch(
+            "plugins.manager_suite.permissions.store", self.database
+        )
+        self.verification_store_patch = patch(
+            "plugins.manager_suite.verification.store", self.database
+        )
+        self.store_patch.start()
+        self.permission_store_patch.start()
+        self.verification_store_patch.start()
+        self.old_snapshot = policy_cache.snapshot
+        self.old_permission_initialized = permissions._initialized
+        self.old_super_admins = permissions._super_admins
+        permissions._initialized = True
+        permissions._super_admins = frozenset(plugin_config.super_admin_user_ids)
+
+    async def asyncTearDown(self) -> None:
+        policy_cache.snapshot = self.old_snapshot
+        permissions._initialized = self.old_permission_initialized
+        permissions._super_admins = self.old_super_admins
+        self.permission_store_patch.stop()
+        self.verification_store_patch.stop()
+        self.store_patch.stop()
+        self.temp_directory.cleanup()
+
+    async def test_forbidden_hit_only_recalls_without_violation(self) -> None:
+        class Bot:
+            self_id = "99"
+
+            def __init__(self):
+                self.recalls = []
+
+            async def recall_group_message(self, **kwargs):
+                self.recalls.append(kwargs)
+
+            async def send_group_message(self, **kwargs):
+                raise AssertionError("storage alert should not be sent")
+
+        await self.database.save_message(
+            bot_id=99,
+            group_id=2101,
+            sender_id=30,
+            message_seq=7,
+            event_time=7,
+            plaintext="广-告",
+            segments_json="[]",
+        )
+        policy_cache._initialized = True
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset(),
+            words=((1, 2101, "广告"),),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="",
+            welcome_enabled=False,
+            entry_alert_enabled=False,
+        )
+        event = SimpleNamespace(
+            data=SimpleNamespace(
+                peer_id=2101,
+                sender_id=30,
+                message_seq=7,
+                group_member=SimpleNamespace(role="member"),
+            ),
+            get_plaintext=lambda: "广-告",
+        )
+        bot = Bot()
+        await handle_forbidden_message(bot, event)
+        self.assertEqual(bot.recalls, [{"group_id": 2101, "message_seq": 7}])
+        self.assertEqual(await self.database.count_active_violations(), 0)
+        self.assertEqual(
+            await self.database.fetch_recent_messages(
+                group_id=2101, before_message_seq=8, limit=10
+            ),
+            [],
+        )
+
+    async def test_blacklist_request_is_rejected(self) -> None:
+        class Event:
+            data = SimpleNamespace(group_id=2101, initiator_id=30)
+
+            def __init__(self):
+                self.reason = None
+
+            async def reject(self, reason):
+                self.reason = reason
+
+        policy_cache._initialized = True
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset({30}),
+            words=(),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="欢迎",
+            welcome_enabled=True,
+            entry_alert_enabled=False,
+        )
+        event = Event()
+        bot = SimpleNamespace(self_id="99")
+        await handle_join_request(bot, event)
+        self.assertIn("黑名单", event.reason)
+        rows = await self.database.list_audit_logs(action="blacklist_join_rejected")
+        self.assertEqual(rows[0]["outcome"], "success")
+
+    async def test_member_increase_blacklist_precedes_welcome(self) -> None:
+        class Bot:
+            self_id = "99"
+
+            def __init__(self):
+                self.kicks = []
+                self.messages = []
+
+            async def kick_group_member(self, **kwargs):
+                self.kicks.append(kwargs)
+
+            async def send_group_message(self, **kwargs):
+                self.messages.append(kwargs)
+
+        policy_cache._initialized = True
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset({30}),
+            words=(),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="欢迎新人",
+            welcome_enabled=True,
+            entry_alert_enabled=False,
+        )
+        bot = Bot()
+        await handle_member_increase(
+            bot, SimpleNamespace(data=SimpleNamespace(group_id=2101, user_id=30))
+        )
+        self.assertEqual(bot.kicks[0]["reject_add_request"], True)
+        self.assertEqual(bot.messages, [])
+
+        policy_cache.snapshot = PolicySnapshot(
+            blacklist=frozenset(),
+            words=(),
+            whitelist=frozenset(),
+            forbidden_sync_enabled=False,
+            welcome_text="欢迎新人",
+            welcome_enabled=True,
+            entry_alert_enabled=False,
+        )
+        await handle_member_increase(
+            bot, SimpleNamespace(data=SimpleNamespace(group_id=2101, user_id=31))
+        )
+        self.assertEqual(len(bot.messages), 1)
+
+    async def test_entry_capacity_alert_only_monitors_entry_and_cools_down(self) -> None:
+        class Bot:
+            self_id = "99"
+
+            async def get_group_list(self, *, no_cache):
+                return [
+                    SimpleNamespace(
+                        group_id=2101,
+                        group_name="入口群",
+                        member_count=100,
+                        max_member_count=500,
+                    ),
+                    SimpleNamespace(
+                        group_id=2102,
+                        group_name="其他群",
+                        member_count=500,
+                        max_member_count=500,
+                    ),
+                ]
+
+        await self.database.set_website_entry_group(2101)
+        await self.database.set_capacity_threshold(2101, 100)
+        await self.database.update_global_settings(entry_alert_enabled=True)
+        alert = AsyncMock()
+        with (
+            patch("plugins.manager_suite.member_stats.store", self.database),
+            patch("plugins.manager_suite.member_stats.send_admin_alert", alert),
+        ):
+            await monitor_capacity(Bot())
+            await monitor_capacity(Bot())
+        self.assertEqual(alert.await_count, 1)
+        rows = await self.database.list_audit_logs(action="entry_capacity_alert")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["target_group_id"], 2101)
 
 
 if __name__ == "__main__":

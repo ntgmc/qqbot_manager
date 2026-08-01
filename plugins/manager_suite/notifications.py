@@ -4,15 +4,15 @@ from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.message import MessageSegment
 
 from .database import plugin_config
+from .permissions import permissions
 
 
 async def send_admin_alert(bot: Bot, body: str) -> None:
     """Send an operational alert to the management group."""
 
     message: list[MessageSegment] = []
-    mention_ids = set(plugin_config.admin_user_ids)
-    if plugin_config.owner_user_id is not None:
-        mention_ids.add(plugin_config.owner_user_id)
+    mention_ids = set(await permissions.effective_super_admin_ids())
+    mention_ids.add(int(plugin_config.owner_user_id))
     for admin_id in sorted(mention_ids):
         message.extend(
             [

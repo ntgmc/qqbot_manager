@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
@@ -15,143 +14,13 @@ from .config import Config
 
 
 T = TypeVar("T")
-
-
-SCHEMA = """
-PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
-PRAGMA foreign_keys=ON;
-
-CREATE TABLE IF NOT EXISTS messages (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bot_id INTEGER NOT NULL,
-    group_id INTEGER NOT NULL,
-    sender_id INTEGER NOT NULL,
-    message_seq INTEGER NOT NULL,
-    event_time INTEGER NOT NULL,
-    received_at INTEGER NOT NULL,
-    plaintext TEXT NOT NULL,
-    segments_json TEXT NOT NULL,
-    recalled INTEGER NOT NULL DEFAULT 0,
-    recalled_at INTEGER,
-    recall_operator_id INTEGER,
-    UNIQUE(group_id, message_seq)
-);
-
-CREATE INDEX IF NOT EXISTS idx_messages_group_time
-ON messages(group_id, event_time);
-
-CREATE INDEX IF NOT EXISTS idx_messages_group_sender_time
-ON messages(group_id, sender_id, event_time);
-
-CREATE TABLE IF NOT EXISTS incidents (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    detector TEXT NOT NULL,
-    score INTEGER NOT NULL,
-    summary TEXT NOT NULL,
-    first_message_seq INTEGER,
-    last_message_seq INTEGER,
-    status TEXT NOT NULL DEFAULT 'open',
-    handled_by INTEGER,
-    handled_at INTEGER,
-    resolution_note TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_incidents_group_created
-ON incidents(group_id, created_at DESC);
-
-CREATE TABLE IF NOT EXISTS analysis_reports (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL,
-    requested_by INTEGER NOT NULL,
-    start_time INTEGER NOT NULL,
-    end_time INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    model TEXT NOT NULL,
-    message_count INTEGER NOT NULL,
-    report TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS audit_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    actor_id INTEGER NOT NULL,
-    action TEXT NOT NULL,
-    target_group_id INTEGER,
-    created_at INTEGER NOT NULL,
-    detail TEXT NOT NULL DEFAULT ''
-);
-
-CREATE INDEX IF NOT EXISTS idx_audit_created
-ON audit_logs(created_at DESC);
-
-CREATE TABLE IF NOT EXISTS group_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL,
-    group_name TEXT NOT NULL,
-    member_count INTEGER NOT NULL,
-    max_member_count INTEGER NOT NULL,
-    snapshot_at INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_group_snapshots_group_time
-ON group_snapshots(group_id, snapshot_at DESC);
-
-CREATE TABLE IF NOT EXISTS member_snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL,
-    user_id INTEGER NOT NULL,
-    nickname TEXT NOT NULL,
-    card TEXT NOT NULL,
-    role TEXT NOT NULL,
-    level INTEGER NOT NULL DEFAULT 0,
-    join_time INTEGER NOT NULL,
-    last_sent_time INTEGER NOT NULL,
-    snapshot_at INTEGER NOT NULL,
-    UNIQUE(group_id, user_id, snapshot_at)
-);
-
-CREATE INDEX IF NOT EXISTS idx_member_snapshots_group_time
-ON member_snapshots(group_id, snapshot_at DESC);
-
-CREATE TABLE IF NOT EXISTS group_settings (
-    group_id INTEGER PRIMARY KEY,
-    capacity_alert_threshold INTEGER,
-    is_website_entry INTEGER NOT NULL DEFAULT 0,
-    last_capacity_alert_at INTEGER,
-    auto_cleanup_enabled INTEGER NOT NULL DEFAULT 0,
-    cleanup_inactive_days INTEGER,
-    cleanup_max_level INTEGER,
-    last_auto_cleanup_at INTEGER,
-    cleanup_two_person_approval INTEGER,
-    updated_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS cleanup_requests (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    group_id INTEGER NOT NULL,
-    requested_by INTEGER NOT NULL,
-    inactive_days INTEGER NOT NULL,
-    max_level INTEGER NOT NULL,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL,
-    status TEXT NOT NULL DEFAULT 'pending',
-    reviewed_by INTEGER,
-    reviewed_at INTEGER,
-    detail TEXT NOT NULL DEFAULT '',
-    snapshot_at INTEGER,
-    candidate_count INTEGER NOT NULL DEFAULT 0,
-    selected_count INTEGER NOT NULL DEFAULT 0,
-    approved_user_ids_json TEXT NOT NULL DEFAULT '[]'
-);
-
-CREATE INDEX IF NOT EXISTS idx_cleanup_requests_status_expiry
-ON cleanup_requests(status, expires_at);
-"""
+MIGRATION_V3 = "0003_flat_commands"
+MIGRATION_V4 = "0004_join_verification"
 
 
 class Database:
+    """SQLite persistence for the stateless V3 management system."""
+
     def __init__(self, path: Path):
         self.path = path if path.is_absolute() else Path.cwd() / path
         self._write_lock = asyncio.Lock()
@@ -184,78 +53,420 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
         def initialize_schema(connection: sqlite3.Connection) -> None:
-            connection.executescript(SCHEMA)
-            member_columns = {
-                str(row["name"])
-                for row in connection.execute(
-                    "PRAGMA table_info(member_snapshots)"
-                )
-            }
-            if "level" not in member_columns:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
                 connection.execute(
-                    "ALTER TABLE member_snapshots "
-                    "ADD COLUMN level INTEGER NOT NULL DEFAULT 0"
-                )
-
-            setting_columns = {
-                str(row["name"])
-                for row in connection.execute(
-                    "PRAGMA table_info(group_settings)"
-                )
-            }
-            migrations = {
-                "auto_cleanup_enabled": (
-                    "INTEGER NOT NULL DEFAULT 0"
-                ),
-                "cleanup_inactive_days": "INTEGER",
-                "cleanup_max_level": "INTEGER",
-                "last_auto_cleanup_at": "INTEGER",
-                "cleanup_two_person_approval": "INTEGER",
-            }
-            for column, definition in migrations.items():
-                if column not in setting_columns:
-                    connection.execute(
-                        f"ALTER TABLE group_settings "
-                        f"ADD COLUMN {column} {definition}"
+                    """
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version TEXT PRIMARY KEY,
+                        applied_at INTEGER NOT NULL
                     )
-
-            incident_columns = {
-                str(row["name"])
-                for row in connection.execute(
-                    "PRAGMA table_info(incidents)"
+                    """
                 )
-            }
-            incident_migrations = {
-                "handled_by": "INTEGER",
-                "handled_at": "INTEGER",
-                "resolution_note": "TEXT NOT NULL DEFAULT ''",
-            }
-            for column, definition in incident_migrations.items():
-                if column not in incident_columns:
-                    connection.execute(
-                        f"ALTER TABLE incidents ADD COLUMN {column} {definition}"
-                    )
-
-            cleanup_columns = {
-                str(row["name"])
-                for row in connection.execute(
-                    "PRAGMA table_info(cleanup_requests)"
+                self._create_preserved_tables(connection)
+                self._upgrade_preserved_columns(connection)
+                connection.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_operation
+                    ON audit_logs(operation_id)
+                    WHERE operation_id IS NOT NULL
+                    """
                 )
-            }
-            cleanup_migrations = {
-                "snapshot_at": "INTEGER",
-                "candidate_count": "INTEGER NOT NULL DEFAULT 0",
-                "selected_count": "INTEGER NOT NULL DEFAULT 0",
-                "approved_user_ids_json": "TEXT NOT NULL DEFAULT '[]'",
-            }
-            for column, definition in cleanup_migrations.items():
-                if column not in cleanup_columns:
+                applied = connection.execute(
+                    "SELECT 1 FROM schema_migrations WHERE version = ?",
+                    (MIGRATION_V3,),
+                ).fetchone()
+                if applied is None:
+                    self._run_destructive_v3_migration(connection)
                     connection.execute(
-                        f"ALTER TABLE cleanup_requests "
-                        f"ADD COLUMN {column} {definition}"
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                        (MIGRATION_V3, int(time.time())),
                     )
+                self._create_v3_tables(connection)
+                self._create_verification_tables(connection)
+                self._upgrade_verification_columns(connection)
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V4, int(time.time())),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
 
         await self._write(initialize_schema)
+
+    @staticmethod
+    def _table_exists(connection: sqlite3.Connection, name: str) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (name,),
+        ).fetchone() is not None
+
+    @staticmethod
+    def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
+        return {
+            str(row["name"])
+            for row in connection.execute(f"PRAGMA table_info({table})")
+        }
+
+    @staticmethod
+    def _create_preserved_tables(connection: sqlite3.Connection) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER NOT NULL,
+                group_id INTEGER NOT NULL,
+                sender_id INTEGER NOT NULL,
+                message_seq INTEGER NOT NULL,
+                event_time INTEGER NOT NULL,
+                received_at INTEGER NOT NULL,
+                plaintext TEXT NOT NULL,
+                segments_json TEXT NOT NULL,
+                recalled INTEGER NOT NULL DEFAULT 0,
+                recalled_at INTEGER,
+                recall_operator_id INTEGER,
+                UNIQUE(group_id, message_seq)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_messages_group_time ON messages(group_id, event_time)",
+            "CREATE INDEX IF NOT EXISTS idx_messages_group_sender_time ON messages(group_id, sender_id, event_time)",
+            """
+            CREATE TABLE IF NOT EXISTS analysis_reports (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                requested_by INTEGER NOT NULL,
+                start_time INTEGER NOT NULL,
+                end_time INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                report TEXT NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS audit_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                operation_id TEXT,
+                actor_id INTEGER NOT NULL,
+                actor_role TEXT,
+                action TEXT NOT NULL,
+                target_group_id INTEGER,
+                target_user_id INTEGER,
+                outcome TEXT NOT NULL DEFAULT 'success',
+                created_at INTEGER NOT NULL,
+                detail TEXT NOT NULL DEFAULT ''
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS group_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                member_count INTEGER NOT NULL,
+                max_member_count INTEGER NOT NULL,
+                snapshot_at INTEGER NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_group_snapshots_group_time ON group_snapshots(group_id, snapshot_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS member_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                nickname TEXT NOT NULL,
+                card TEXT NOT NULL,
+                role TEXT NOT NULL,
+                level INTEGER NOT NULL DEFAULT 0,
+                join_time INTEGER NOT NULL,
+                last_sent_time INTEGER NOT NULL,
+                snapshot_at INTEGER NOT NULL,
+                UNIQUE(group_id, user_id, snapshot_at)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_member_snapshots_group_time ON member_snapshots(group_id, snapshot_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS group_settings (
+                group_id INTEGER PRIMARY KEY,
+                capacity_alert_threshold INTEGER,
+                is_website_entry INTEGER NOT NULL DEFAULT 0,
+                last_capacity_alert_at INTEGER,
+                auto_cleanup_enabled INTEGER NOT NULL DEFAULT 0,
+                cleanup_inactive_days INTEGER,
+                cleanup_max_level INTEGER,
+                last_auto_cleanup_at INTEGER,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+        )
+        for statement in statements:
+            connection.execute(statement)
+
+    @classmethod
+    def _upgrade_preserved_columns(cls, connection: sqlite3.Connection) -> None:
+        member_columns = cls._columns(connection, "member_snapshots")
+        if "level" not in member_columns:
+            connection.execute(
+                "ALTER TABLE member_snapshots ADD COLUMN level INTEGER NOT NULL DEFAULT 0"
+            )
+
+        audit_columns = cls._columns(connection, "audit_logs")
+        audit_additions = {
+            "operation_id": "TEXT",
+            "actor_role": "TEXT",
+            "target_user_id": "INTEGER",
+            "outcome": "TEXT NOT NULL DEFAULT 'success'",
+        }
+        for column, definition in audit_additions.items():
+            if column not in audit_columns:
+                connection.execute(
+                    f"ALTER TABLE audit_logs ADD COLUMN {column} {definition}"
+                )
+
+        setting_columns = cls._columns(connection, "group_settings")
+        setting_additions = {
+            "auto_cleanup_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "cleanup_inactive_days": "INTEGER",
+            "cleanup_max_level": "INTEGER",
+            "last_auto_cleanup_at": "INTEGER",
+        }
+        for column, definition in setting_additions.items():
+            if column not in setting_columns:
+                connection.execute(
+                    f"ALTER TABLE group_settings ADD COLUMN {column} {definition}"
+                )
+
+    @classmethod
+    def _run_destructive_v3_migration(
+        cls,
+        connection: sqlite3.Connection,
+    ) -> None:
+        connection.execute("DROP INDEX IF EXISTS idx_incidents_group_created")
+        connection.execute("DROP TABLE IF EXISTS incidents")
+        connection.execute("DROP INDEX IF EXISTS idx_cleanup_requests_status_expiry")
+        connection.execute("DROP TABLE IF EXISTS cleanup_requests")
+        connection.execute(
+            """
+            DELETE FROM audit_logs
+            WHERE action GLOB 'incident_*'
+               OR action IN (
+                    'cleanup_request_created', 'cleanup_request_rejected',
+                    'cleanup_request_approved', 'cleanup_request_failed',
+                    'cleanup_approval_setting_changed',
+                    'member_cleanup_requested', 'member_cleanup_rejected',
+                    'member_cleanup_approved_and_executed',
+                    'member_cleanup_approval_failed'
+               )
+            """
+        )
+
+        setting_columns = cls._columns(connection, "group_settings")
+        if "cleanup_two_person_approval" in setting_columns:
+            connection.execute(
+                """
+                CREATE TABLE group_settings_v3 (
+                    group_id INTEGER PRIMARY KEY,
+                    capacity_alert_threshold INTEGER,
+                    is_website_entry INTEGER NOT NULL DEFAULT 0,
+                    last_capacity_alert_at INTEGER,
+                    auto_cleanup_enabled INTEGER NOT NULL DEFAULT 0,
+                    cleanup_inactive_days INTEGER,
+                    cleanup_max_level INTEGER,
+                    last_auto_cleanup_at INTEGER,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO group_settings_v3 (
+                    group_id, capacity_alert_threshold, is_website_entry,
+                    last_capacity_alert_at, auto_cleanup_enabled,
+                    cleanup_inactive_days, cleanup_max_level,
+                    last_auto_cleanup_at, updated_at
+                )
+                SELECT group_id, capacity_alert_threshold, is_website_entry,
+                       last_capacity_alert_at, auto_cleanup_enabled,
+                       cleanup_inactive_days, cleanup_max_level,
+                       last_auto_cleanup_at, updated_at
+                FROM group_settings
+                """
+            )
+            connection.execute("DROP TABLE group_settings")
+            connection.execute(
+                "ALTER TABLE group_settings_v3 RENAME TO group_settings"
+            )
+
+    @staticmethod
+    def _create_v3_tables(connection: sqlite3.Connection) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS super_admins (
+                user_id INTEGER PRIMARY KEY,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS group_aliases (
+                group_id INTEGER PRIMARY KEY,
+                alias TEXT NOT NULL UNIQUE,
+                updated_by INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS global_blacklist (
+                user_id INTEGER PRIMARY KEY,
+                reason TEXT NOT NULL DEFAULT '',
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS violations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                issuer_id INTEGER NOT NULL,
+                issuer_role TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                revoked INTEGER NOT NULL DEFAULT 0,
+                revoked_by INTEGER,
+                revoked_at INTEGER
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_violations_active ON violations(group_id, user_id, revoked, created_at DESC)",
+            """
+            CREATE TABLE IF NOT EXISTS forbidden_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                word TEXT NOT NULL,
+                normalized_word TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(group_id, normalized_word)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_forbidden_words_scope ON forbidden_words(group_id)",
+            """
+            CREATE TABLE IF NOT EXISTS detection_whitelist (
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(group_id, user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS group_locks (
+                group_id INTEGER PRIMARY KEY,
+                unlock_at INTEGER NOT NULL,
+                actor_id INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS global_settings (
+                id INTEGER PRIMARY KEY CHECK(id = 1),
+                forbidden_sync_enabled INTEGER NOT NULL DEFAULT 0,
+                welcome_text TEXT NOT NULL DEFAULT '',
+                welcome_enabled INTEGER NOT NULL DEFAULT 0,
+                entry_alert_enabled INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+        )
+        for statement in statements:
+            connection.execute(statement)
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO global_settings(id, updated_at)
+            VALUES (1, ?)
+            """,
+            (int(time.time()),),
+        )
+
+    @staticmethod
+    def _create_verification_tables(connection: sqlite3.Connection) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS join_verification_settings (
+                group_id INTEGER PRIMARY KEY,
+                mode TEXT NOT NULL DEFAULT 'off'
+                    CHECK(mode IN ('off', 'group', 'private')),
+                timeout_seconds INTEGER NOT NULL DEFAULT 300
+                    CHECK(timeout_seconds BETWEEN 60 AND 3600),
+                reject_add_request INTEGER NOT NULL DEFAULT 0,
+                updated_by INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS join_verification_questions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER NOT NULL,
+                prompt TEXT NOT NULL,
+                answer_hashes_json TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_verification_questions_group ON join_verification_questions(group_id, id)",
+            """
+            CREATE TABLE IF NOT EXISTS join_verification_challenges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id INTEGER NOT NULL,
+                group_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                mode TEXT NOT NULL CHECK(mode IN ('group', 'private')),
+                prompt TEXT NOT NULL,
+                answer_hashes_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                reject_add_request INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL DEFAULT 'initializing'
+                    CHECK(state IN ('initializing', 'pending', 'passing', 'timing_out', 'cancelling')),
+                wrong_attempts INTEGER NOT NULL DEFAULT 0,
+                muted INTEGER NOT NULL DEFAULT 0,
+                kick_done INTEGER NOT NULL DEFAULT 0,
+                welcome_sent INTEGER NOT NULL DEFAULT 0,
+                operation_id TEXT NOT NULL UNIQUE,
+                UNIQUE(bot_id, group_id, user_id)
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_verification_challenges_due ON join_verification_challenges(state, expires_at)",
+            "CREATE INDEX IF NOT EXISTS idx_verification_challenges_user ON join_verification_challenges(bot_id, user_id, state)",
+            """
+            CREATE TABLE IF NOT EXISTS join_verification_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                challenge_id INTEGER NOT NULL,
+                group_id INTEGER NOT NULL,
+                message_seq INTEGER NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('question', 'answer', 'error')),
+                recalled INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(challenge_id) REFERENCES join_verification_challenges(id)
+                    ON DELETE CASCADE,
+                UNIQUE(challenge_id, message_seq)
+            )
+            """,
+        )
+        for statement in statements:
+            connection.execute(statement)
+
+    @staticmethod
+    def _upgrade_verification_columns(connection: sqlite3.Connection) -> None:
+        columns = Database._columns(connection, "join_verification_challenges")
+        if "kick_done" not in columns:
+            connection.execute(
+                "ALTER TABLE join_verification_challenges "
+                "ADD COLUMN kick_done INTEGER NOT NULL DEFAULT 0"
+            )
 
     async def save_message(
         self,
@@ -282,14 +493,8 @@ class Database:
                     segments_json = excluded.segments_json
                 """,
                 (
-                    bot_id,
-                    group_id,
-                    sender_id,
-                    message_seq,
-                    event_time,
-                    received_at,
-                    plaintext,
-                    segments_json,
+                    bot_id, group_id, sender_id, message_seq, event_time,
+                    received_at, plaintext, segments_json,
                 ),
             )
 
@@ -331,8 +536,7 @@ class Database:
                        plaintext, segments_json, recalled
                 FROM messages
                 WHERE group_id = ? AND event_time >= ? AND event_time <= ?
-                ORDER BY event_time ASC, message_seq ASC
-                LIMIT ?
+                ORDER BY event_time ASC, message_seq ASC LIMIT ?
                 """,
                 (group_id, start_time, end_time, limit),
             ).fetchall()
@@ -340,74 +544,27 @@ class Database:
 
         return await self._read(select)
 
-    async def purge_messages_before(self, cutoff: int) -> int:
-        def delete(connection: sqlite3.Connection) -> int:
-            cursor = connection.execute(
-                "DELETE FROM messages WHERE event_time < ?",
-                (cutoff,),
-            )
-            return cursor.rowcount
-
-        return await self._write(delete)
-
-    async def create_incident(
+    async def fetch_recent_messages(
         self,
         *,
         group_id: int,
-        detector: str,
-        score: int,
-        summary: str,
-        first_message_seq: int | None,
-        last_message_seq: int | None,
-    ) -> int:
-        created_at = int(time.time())
-
-        def insert(connection: sqlite3.Connection) -> int:
-            cursor = connection.execute(
-                """
-                INSERT INTO incidents (
-                    group_id, created_at, detector, score, summary,
-                    first_message_seq, last_message_seq
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    group_id,
-                    created_at,
-                    detector,
-                    score,
-                    summary,
-                    first_message_seq,
-                    last_message_seq,
-                ),
-            )
-            return int(cursor.lastrowid)
-
-        return await self._write(insert)
-
-    async def list_incidents(
-        self,
-        *,
-        group_id: int | None = None,
-        limit: int = 20,
-        statuses: set[str] | None = None,
+        before_message_seq: int,
+        limit: int,
+        sender_id: int | None = None,
     ) -> list[dict[str, Any]]:
         def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-            clauses: list[str] = []
-            parameters: list[Any] = []
-            if group_id is not None:
-                clauses.append("group_id = ?")
-                parameters.append(group_id)
-            if statuses:
-                placeholders = ", ".join("?" for _ in statuses)
-                clauses.append(f"status IN ({placeholders})")
-                parameters.extend(sorted(statuses))
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            parameters.append(max(1, min(limit, 100)))
+            sender_clause = "" if sender_id is None else "AND sender_id = ?"
+            parameters: list[int] = [group_id, before_message_seq]
+            if sender_id is not None:
+                parameters.append(sender_id)
+            parameters.append(max(1, limit))
             rows = connection.execute(
                 f"""
-                SELECT * FROM incidents
-                {where}
-                ORDER BY created_at DESC LIMIT ?
+                SELECT id, group_id, sender_id, message_seq, event_time
+                FROM messages
+                WHERE group_id = ? AND message_seq < ? AND recalled = 0
+                {sender_clause}
+                ORDER BY message_seq DESC LIMIT ?
                 """,
                 parameters,
             ).fetchall()
@@ -415,99 +572,13 @@ class Database:
 
         return await self._read(select)
 
-    async def get_incident(self, incident_id: int) -> dict[str, Any] | None:
-        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
-            row = connection.execute(
-                "SELECT * FROM incidents WHERE id = ?",
-                (incident_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
+    async def purge_messages_before(self, cutoff: int) -> int:
+        def delete(connection: sqlite3.Connection) -> int:
+            return connection.execute(
+                "DELETE FROM messages WHERE event_time < ?", (cutoff,)
+            ).rowcount
 
-        return await self._read(select)
-
-    async def transition_incident(
-        self,
-        *,
-        incident_id: int,
-        expected_statuses: set[str],
-        new_status: str,
-        handled_by: int,
-        resolution_note: str = "",
-        handled_at: int | None = None,
-    ) -> dict[str, Any] | None:
-        allowed_sources = {
-            "acknowledged": {"open"},
-            "resolved": {"open", "acknowledged"},
-            "false_positive": {"open", "acknowledged"},
-            "open": {"resolved", "false_positive"},
-        }
-        valid_sources = allowed_sources.get(new_status)
-        if (
-            valid_sources is None
-            or not expected_statuses
-            or not expected_statuses <= valid_sources
-        ):
-            raise ValueError("事件状态无效。")
-        if new_status == "open" and not resolution_note.strip():
-            raise ValueError("重新打开事件时必须填写原因。")
-        transition_time = int(time.time()) if handled_at is None else handled_at
-
-        def update(connection: sqlite3.Connection) -> dict[str, Any] | None:
-            placeholders = ", ".join("?" for _ in expected_statuses)
-            cursor = connection.execute(
-                f"""
-                UPDATE incidents
-                SET status = ?, handled_by = ?, handled_at = ?,
-                    resolution_note = ?
-                WHERE id = ? AND status IN ({placeholders})
-                """,
-                (
-                    new_status,
-                    handled_by,
-                    transition_time,
-                    resolution_note,
-                    incident_id,
-                    *sorted(expected_statuses),
-                ),
-            )
-            if cursor.rowcount != 1:
-                return None
-            row = connection.execute(
-                "SELECT * FROM incidents WHERE id = ?",
-                (incident_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-        return await self._write(update)
-
-    async def fetch_incident_messages(
-        self,
-        *,
-        group_id: int,
-        first_message_seq: int | None,
-        last_message_seq: int | None,
-        limit: int = 20,
-    ) -> list[dict[str, Any]]:
-        if first_message_seq is None or last_message_seq is None:
-            return []
-
-        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = connection.execute(
-                """
-                SELECT * FROM messages
-                WHERE group_id = ? AND message_seq BETWEEN ? AND ?
-                ORDER BY message_seq ASC LIMIT ?
-                """,
-                (
-                    group_id,
-                    first_message_seq,
-                    last_message_seq,
-                    max(1, min(limit, 50)),
-                ),
-            ).fetchall()
-            return [dict(row) for row in rows]
-
-        return await self._read(select)
+        return await self._write(delete)
 
     async def save_analysis_report(
         self,
@@ -526,19 +597,13 @@ class Database:
             cursor = connection.execute(
                 """
                 INSERT INTO analysis_reports (
-                    group_id, requested_by, start_time, end_time,
-                    created_at, model, message_count, report
+                    group_id, requested_by, start_time, end_time, created_at,
+                    model, message_count, report
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    group_id,
-                    requested_by,
-                    start_time,
-                    end_time,
-                    created_at,
-                    model,
-                    message_count,
-                    report,
+                    group_id, requested_by, start_time, end_time, created_at,
+                    model, message_count, report,
                 ),
             )
             return int(cursor.lastrowid)
@@ -552,20 +617,49 @@ class Database:
         action: str,
         target_group_id: int | None,
         detail: str = "",
-    ) -> None:
+        operation_id: str | None = None,
+        actor_role: str | None = None,
+        target_user_id: int | None = None,
+        outcome: str = "success",
+    ) -> int:
         created_at = int(time.time())
 
-        def insert(connection: sqlite3.Connection) -> None:
-            connection.execute(
+        def insert(connection: sqlite3.Connection) -> int:
+            cursor = connection.execute(
                 """
                 INSERT INTO audit_logs (
-                    actor_id, action, target_group_id, created_at, detail
-                ) VALUES (?, ?, ?, ?, ?)
+                    operation_id, actor_id, actor_role, action,
+                    target_group_id, target_user_id, outcome,
+                    created_at, detail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (actor_id, action, target_group_id, created_at, detail),
+                (
+                    operation_id, actor_id, actor_role, action,
+                    target_group_id, target_user_id, outcome,
+                    created_at, detail,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+        return await self._write(insert)
+
+    async def update_audit(
+        self,
+        operation_id: str,
+        *,
+        outcome: str,
+        detail: str = "",
+    ) -> None:
+        def update(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                UPDATE audit_logs SET outcome = ?, detail = ?
+                WHERE operation_id = ?
+                """,
+                (outcome, detail, operation_id),
             )
 
-        await self._write(insert)
+        await self._write(update)
 
     async def list_audit_logs(
         self,
@@ -590,11 +684,7 @@ class Database:
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             parameters.append(max(1, min(limit, 100)))
             rows = connection.execute(
-                f"""
-                SELECT * FROM audit_logs
-                {where}
-                ORDER BY created_at DESC LIMIT ?
-                """,
+                f"SELECT * FROM audit_logs {where} ORDER BY created_at DESC LIMIT ?",
                 parameters,
             ).fetchall()
             return [dict(row) for row in rows]
@@ -619,32 +709,20 @@ class Database:
                     max_member_count, snapshot_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (
-                    group_id,
-                    group_name,
-                    member_count,
-                    max_member_count,
-                    snapshot_at,
-                ),
+                (group_id, group_name, member_count, max_member_count, snapshot_at),
             )
             connection.executemany(
                 """
                 INSERT OR REPLACE INTO member_snapshots (
-                    group_id, user_id, nickname, card, role,
-                    level, join_time, last_sent_time, snapshot_at
+                    group_id, user_id, nickname, card, role, level,
+                    join_time, last_sent_time, snapshot_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
-                        group_id,
-                        member.user_id,
-                        member.nickname,
-                        member.card,
-                        member.role,
-                        int(getattr(member, "level", 0) or 0),
-                        member.join_time,
-                        member.last_sent_time,
-                        snapshot_at,
+                        group_id, member.user_id, member.nickname, member.card,
+                        member.role, int(getattr(member, "level", 0) or 0),
+                        member.join_time, member.last_sent_time, snapshot_at,
                     )
                     for member in members
                 ],
@@ -669,31 +747,47 @@ class Database:
                     max_member_count, snapshot_at
                 ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (
-                    group_id,
-                    group_name,
-                    member_count,
-                    max_member_count,
-                    snapshot_at,
-                ),
+                (group_id, group_name, member_count, max_member_count, snapshot_at),
             )
 
         await self._write(insert)
 
+    async def latest_member_snapshot_at(self, group_id: int) -> int | None:
+        def select(connection: sqlite3.Connection) -> int | None:
+            row = connection.execute(
+                "SELECT MAX(snapshot_at) AS value FROM member_snapshots WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            return int(row["value"]) if row and row["value"] is not None else None
+
+        return await self._read(select)
+
     async def set_capacity_threshold(self, group_id: int, threshold: int) -> None:
+        await self._upsert_group_setting(
+            group_id,
+            "capacity_alert_threshold = excluded.capacity_alert_threshold",
+            "capacity_alert_threshold",
+            threshold,
+        )
+
+    async def _upsert_group_setting(
+        self,
+        group_id: int,
+        update_sql: str,
+        column: str,
+        value: Any,
+    ) -> None:
         updated_at = int(time.time())
 
         def upsert(connection: sqlite3.Connection) -> None:
             connection.execute(
-                """
-                INSERT INTO group_settings (
-                    group_id, capacity_alert_threshold, updated_at
-                ) VALUES (?, ?, ?)
+                f"""
+                INSERT INTO group_settings(group_id, {column}, updated_at)
+                VALUES (?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
-                    capacity_alert_threshold = excluded.capacity_alert_threshold,
-                    updated_at = excluded.updated_at
+                    {update_sql}, updated_at = excluded.updated_at
                 """,
-                (group_id, threshold, updated_at),
+                (group_id, value, updated_at),
             )
 
         await self._write(upsert)
@@ -712,8 +806,8 @@ class Database:
             connection.execute(
                 """
                 INSERT INTO group_settings (
-                    group_id, auto_cleanup_enabled,
-                    cleanup_inactive_days, cleanup_max_level, updated_at
+                    group_id, auto_cleanup_enabled, cleanup_inactive_days,
+                    cleanup_max_level, updated_at
                 ) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
                     auto_cleanup_enabled = excluded.auto_cleanup_enabled,
@@ -721,13 +815,7 @@ class Database:
                     cleanup_max_level = excluded.cleanup_max_level,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    group_id,
-                    int(enabled),
-                    inactive_days,
-                    max_level,
-                    updated_at,
-                ),
+                (group_id, int(enabled), inactive_days, max_level, updated_at),
             )
 
         await self._write(upsert)
@@ -741,13 +829,9 @@ class Database:
             where = "WHERE auto_cleanup_enabled = 1" if enabled_only else ""
             rows = connection.execute(
                 f"""
-                SELECT group_id, auto_cleanup_enabled,
-                       cleanup_inactive_days, cleanup_max_level,
-                       last_auto_cleanup_at, cleanup_two_person_approval,
-                       updated_at
-                FROM group_settings
-                {where}
-                ORDER BY group_id
+                SELECT group_id, auto_cleanup_enabled, cleanup_inactive_days,
+                       cleanup_max_level, last_auto_cleanup_at, updated_at
+                FROM group_settings {where} ORDER BY group_id
                 """
             ).fetchall()
             return [dict(row) for row in rows]
@@ -767,251 +851,25 @@ class Database:
         last_run = setting["last_auto_cleanup_at"]
         return last_run is None or now - int(last_run) >= interval_seconds
 
-    async def mark_auto_cleanup_run(
-        self,
-        *,
-        group_id: int,
-        run_at: int,
-    ) -> None:
-        def upsert(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                """
-                INSERT INTO group_settings (
-                    group_id, last_auto_cleanup_at, updated_at
-                ) VALUES (?, ?, ?)
-                ON CONFLICT(group_id) DO UPDATE SET
-                    last_auto_cleanup_at = excluded.last_auto_cleanup_at,
-                    updated_at = excluded.updated_at
-                """,
-                (group_id, run_at, run_at),
-            )
-
-        await self._write(upsert)
-
-    async def set_cleanup_approval_setting(
-        self,
-        *,
-        group_id: int,
-        enabled: bool,
-    ) -> None:
-        updated_at = int(time.time())
-
-        def upsert(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                """
-                INSERT INTO group_settings (
-                    group_id, cleanup_two_person_approval, updated_at
-                ) VALUES (?, ?, ?)
-                ON CONFLICT(group_id) DO UPDATE SET
-                    cleanup_two_person_approval =
-                        excluded.cleanup_two_person_approval,
-                    updated_at = excluded.updated_at
-                """,
-                (group_id, int(enabled), updated_at),
-            )
-
-        await self._write(upsert)
-
-    async def create_cleanup_request(
-        self,
-        *,
-        group_id: int,
-        requested_by: int,
-        inactive_days: int,
-        max_level: int,
-        expires_at: int,
-        snapshot_at: int | None = None,
-        candidate_count: int = 0,
-        selected_count: int = 0,
-        approved_user_ids: Sequence[int] | None = None,
-    ) -> int:
-        created_at = int(time.time())
-        approved_json = json.dumps(
-            sorted({int(user_id) for user_id in approved_user_ids or ()})
+    async def mark_auto_cleanup_run(self, *, group_id: int, run_at: int) -> None:
+        await self._upsert_group_setting(
+            group_id,
+            "last_auto_cleanup_at = excluded.last_auto_cleanup_at",
+            "last_auto_cleanup_at",
+            run_at,
         )
-
-        def insert(connection: sqlite3.Connection) -> int:
-            connection.execute(
-                """
-                UPDATE cleanup_requests
-                SET status = 'superseded', detail = '由新请求替代'
-                WHERE group_id = ? AND status = 'pending'
-                """,
-                (group_id,),
-            )
-            cursor = connection.execute(
-                """
-                INSERT INTO cleanup_requests (
-                    group_id, requested_by, inactive_days, max_level,
-                    created_at, expires_at, snapshot_at, candidate_count,
-                    selected_count, approved_user_ids_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    group_id,
-                    requested_by,
-                    inactive_days,
-                    max_level,
-                    created_at,
-                    expires_at,
-                    snapshot_at,
-                    candidate_count,
-                    selected_count,
-                    approved_json,
-                ),
-            )
-            return int(cursor.lastrowid)
-
-        return await self._write(insert)
-
-    async def get_pending_cleanup_request(
-        self,
-        group_id: int,
-        *,
-        now: int | None = None,
-    ) -> dict[str, Any] | None:
-        current = int(time.time()) if now is None else now
-
-        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
-            row = connection.execute(
-                """
-                SELECT * FROM cleanup_requests
-                WHERE group_id = ? AND status = 'pending' AND expires_at > ?
-                ORDER BY created_at DESC LIMIT 1
-                """,
-                (group_id, current),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-        return await self._read(select)
-
-    async def get_cleanup_request(
-        self,
-        request_id: int,
-    ) -> dict[str, Any] | None:
-        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
-            row = connection.execute(
-                "SELECT * FROM cleanup_requests WHERE id = ?",
-                (request_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-        return await self._read(select)
-
-    async def list_pending_cleanup_requests(
-        self,
-        *,
-        now: int,
-        group_id: int | None = None,
-    ) -> list[dict[str, Any]]:
-        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
-            parameters: list[int] = [now]
-            group_filter = ""
-            if group_id is not None:
-                group_filter = "AND group_id = ?"
-                parameters.append(group_id)
-            rows = connection.execute(
-                f"""
-                SELECT * FROM cleanup_requests
-                WHERE status = 'pending' AND expires_at > ?
-                {group_filter}
-                ORDER BY created_at DESC
-                """,
-                parameters,
-            ).fetchall()
-            return [dict(row) for row in rows]
-
-        return await self._read(select)
-
-    async def claim_cleanup_request(
-        self,
-        *,
-        request_id: int,
-        reviewer_id: int,
-        now: int,
-    ) -> dict[str, Any] | None:
-        def claim(connection: sqlite3.Connection) -> dict[str, Any] | None:
-            cursor = connection.execute(
-                """
-                UPDATE cleanup_requests
-                SET status = 'executing', reviewed_by = ?, reviewed_at = ?
-                WHERE id = ?
-                  AND status = 'pending'
-                  AND expires_at > ?
-                  AND requested_by <> ?
-                """,
-                (reviewer_id, now, request_id, now, reviewer_id),
-            )
-            if cursor.rowcount != 1:
-                return None
-            row = connection.execute(
-                "SELECT * FROM cleanup_requests WHERE id = ?",
-                (request_id,),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-        return await self._write(claim)
-
-    async def reject_cleanup_request(
-        self,
-        *,
-        request_id: int,
-        reviewer_id: int,
-        now: int,
-    ) -> bool:
-        def reject(connection: sqlite3.Connection) -> bool:
-            cursor = connection.execute(
-                """
-                UPDATE cleanup_requests
-                SET status = 'rejected', reviewed_by = ?, reviewed_at = ?
-                WHERE id = ?
-                  AND status = 'pending'
-                  AND expires_at > ?
-                  AND requested_by <> ?
-                """,
-                (reviewer_id, now, request_id, now, reviewer_id),
-            )
-            return cursor.rowcount == 1
-
-        return await self._write(reject)
-
-    async def finish_cleanup_request(
-        self,
-        *,
-        request_id: int,
-        status: str,
-        detail: str,
-    ) -> None:
-        if status not in {"executed", "failed"}:
-            raise ValueError("审批请求结束状态无效。")
-
-        def update(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                """
-                UPDATE cleanup_requests
-                SET status = ?, detail = ?
-                WHERE id = ? AND status = 'executing'
-                """,
-                (status, detail, request_id),
-            )
-
-        await self._write(update)
 
     async def set_website_entry_group(self, group_id: int) -> None:
         updated_at = int(time.time())
 
         def update(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                "UPDATE group_settings SET is_website_entry = 0"
-            )
+            connection.execute("UPDATE group_settings SET is_website_entry = 0")
             connection.execute(
                 """
-                INSERT INTO group_settings (
-                    group_id, is_website_entry, updated_at
-                ) VALUES (?, 1, ?)
+                INSERT INTO group_settings(group_id, is_website_entry, updated_at)
+                VALUES (?, 1, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
-                    is_website_entry = 1,
-                    updated_at = excluded.updated_at
+                    is_website_entry = 1, updated_at = excluded.updated_at
                 """,
                 (group_id, updated_at),
             )
@@ -1021,8 +879,7 @@ class Database:
     async def get_group_setting(self, group_id: int) -> dict[str, Any] | None:
         def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
             row = connection.execute(
-                "SELECT * FROM group_settings WHERE group_id = ?",
-                (group_id,),
+                "SELECT * FROM group_settings WHERE group_id = ?", (group_id,)
             ).fetchone()
             return dict(row) if row is not None else None
 
@@ -1031,10 +888,7 @@ class Database:
     async def get_website_entry_group(self) -> int | None:
         def select(connection: sqlite3.Connection) -> int | None:
             row = connection.execute(
-                """
-                SELECT group_id FROM group_settings
-                WHERE is_website_entry = 1 LIMIT 1
-                """
+                "SELECT group_id FROM group_settings WHERE is_website_entry = 1 LIMIT 1"
             ).fetchone()
             return int(row["group_id"]) if row is not None else None
 
@@ -1048,108 +902,814 @@ class Database:
         cooldown_seconds: int,
     ) -> bool:
         setting = await self.get_group_setting(group_id)
-        if setting is None or setting["last_capacity_alert_at"] is None:
-            return True
-        return now - int(setting["last_capacity_alert_at"]) >= cooldown_seconds
+        return bool(
+            setting is None
+            or setting["last_capacity_alert_at"] is None
+            or now - int(setting["last_capacity_alert_at"]) >= cooldown_seconds
+        )
 
     async def mark_capacity_alert_sent(self, group_id: int, sent_at: int) -> None:
+        await self._upsert_group_setting(
+            group_id,
+            "last_capacity_alert_at = excluded.last_capacity_alert_at",
+            "last_capacity_alert_at",
+            sent_at,
+        )
+
+    async def list_super_admins(self) -> list[dict[str, Any]]:
+        return await self._list_table("super_admins", "created_at DESC")
+
+    async def add_super_admin(self, user_id: int, added_by: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT OR REPLACE INTO super_admins(user_id, added_by, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, added_by, int(time.time())),
+            )
+        )
+
+    async def remove_super_admin(self, user_id: int) -> bool:
+        return await self._delete_by_key("super_admins", "user_id", user_id)
+
+    async def list_group_aliases(self) -> list[dict[str, Any]]:
+        return await self._list_table("group_aliases", "group_id")
+
+    async def set_group_alias(self, group_id: int, alias: str, actor_id: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT INTO group_aliases(group_id, alias, updated_by, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    alias = excluded.alias, updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, alias, actor_id, int(time.time())),
+            )
+        )
+
+    async def delete_group_alias(self, group_id: int) -> bool:
+        return await self._delete_by_key("group_aliases", "group_id", group_id)
+
+    async def list_blacklist(self, limit: int = 20) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM global_blacklist ORDER BY created_at DESC LIMIT ?",
+                    (max(1, min(limit, 100)),),
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
+    async def get_blacklist_ids(self) -> set[int]:
+        def select(connection: sqlite3.Connection) -> set[int]:
+            return {
+                int(row["user_id"])
+                for row in connection.execute("SELECT user_id FROM global_blacklist")
+            }
+
+        return await self._read(select)
+
+    async def add_blacklist(self, user_id: int, reason: str, added_by: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT OR REPLACE INTO global_blacklist(
+                    user_id, reason, added_by, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (user_id, reason, added_by, int(time.time())),
+            )
+        )
+
+    async def remove_blacklist(self, user_id: int) -> bool:
+        return await self._delete_by_key("global_blacklist", "user_id", user_id)
+
+    async def clear_blacklist(self) -> int:
+        def delete(connection: sqlite3.Connection) -> int:
+            return connection.execute("DELETE FROM global_blacklist").rowcount
+
+        return await self._write(delete)
+
+    async def add_violation(
+        self,
+        *,
+        group_id: int,
+        user_id: int,
+        issuer_id: int,
+        issuer_role: str,
+        reason: str,
+    ) -> int:
+        def insert(connection: sqlite3.Connection) -> int:
+            cursor = connection.execute(
+                """
+                INSERT INTO violations(
+                    group_id, user_id, issuer_id, issuer_role, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (group_id, user_id, issuer_id, issuer_role, reason, int(time.time())),
+            )
+            return int(cursor.lastrowid)
+
+        return await self._write(insert)
+
+    async def list_violations(
+        self,
+        *,
+        group_id: int,
+        user_id: int,
+        active_only: bool = True,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            active = "AND revoked = 0" if active_only else ""
+            rows = connection.execute(
+                f"""
+                SELECT * FROM violations
+                WHERE group_id = ? AND user_id = ? {active}
+                ORDER BY created_at DESC, id DESC LIMIT ?
+                """,
+                (group_id, user_id, max(1, min(limit, 1000))),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._read(select)
+
+    async def revoke_violations(
+        self,
+        violation_ids: Sequence[int],
+        *,
+        revoked_by: int,
+    ) -> int:
+        ids = sorted({int(item) for item in violation_ids})
+        if not ids:
+            return 0
+        revoked_at = int(time.time())
+
+        def update(connection: sqlite3.Connection) -> int:
+            placeholders = ",".join("?" for _ in ids)
+            return connection.execute(
+                f"""
+                UPDATE violations SET revoked = 1, revoked_by = ?, revoked_at = ?
+                WHERE id IN ({placeholders}) AND revoked = 0
+                """,
+                (revoked_by, revoked_at, *ids),
+            ).rowcount
+
+        return await self._write(update)
+
+    async def count_active_violations(
+        self,
+        *,
+        group_id: int | None = None,
+        user_id: int | None = None,
+    ) -> int:
+        def select(connection: sqlite3.Connection) -> int:
+            clauses = ["revoked = 0"]
+            parameters: list[int] = []
+            if group_id is not None:
+                clauses.append("group_id = ?")
+                parameters.append(group_id)
+            if user_id is not None:
+                clauses.append("user_id = ?")
+                parameters.append(user_id)
+            return int(
+                connection.execute(
+                    f"SELECT COUNT(*) FROM violations WHERE {' AND '.join(clauses)}",
+                    parameters,
+                ).fetchone()[0]
+            )
+
+        return await self._read(select)
+
+    async def list_forbidden_words(
+        self,
+        group_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            if group_id is None:
+                rows = connection.execute(
+                    "SELECT * FROM forbidden_words ORDER BY group_id, created_at"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM forbidden_words
+                    WHERE group_id IN (0, ?) ORDER BY group_id, created_at
+                    """,
+                    (group_id,),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._read(select)
+
+    async def add_forbidden_word(
+        self,
+        *,
+        group_id: int,
+        word: str,
+        normalized_word: str,
+        added_by: int,
+    ) -> int:
+        def insert(connection: sqlite3.Connection) -> int:
+            cursor = connection.execute(
+                """
+                INSERT INTO forbidden_words(
+                    group_id, word, normalized_word, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id, normalized_word) DO UPDATE SET
+                    word = excluded.word, added_by = excluded.added_by,
+                    created_at = excluded.created_at
+                """,
+                (group_id, word, normalized_word, added_by, int(time.time())),
+            )
+            if cursor.lastrowid:
+                return int(cursor.lastrowid)
+            row = connection.execute(
+                "SELECT id FROM forbidden_words WHERE group_id = ? AND normalized_word = ?",
+                (group_id, normalized_word),
+            ).fetchone()
+            return int(row["id"])
+
+        return await self._write(insert)
+
+    async def delete_forbidden_word(
+        self,
+        *,
+        group_id: int,
+        normalized_word: str,
+        everywhere: bool = False,
+    ) -> int:
+        def delete(connection: sqlite3.Connection) -> int:
+            if everywhere:
+                cursor = connection.execute(
+                    "DELETE FROM forbidden_words WHERE normalized_word = ?",
+                    (normalized_word,),
+                )
+            else:
+                cursor = connection.execute(
+                    "DELETE FROM forbidden_words WHERE group_id = ? AND normalized_word = ?",
+                    (group_id, normalized_word),
+                )
+            return cursor.rowcount
+
+        return await self._write(delete)
+
+    async def list_whitelist(self, group_id: int) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM detection_whitelist WHERE group_id = ? ORDER BY user_id",
+                    (group_id,),
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
+    async def add_whitelist(self, group_id: int, user_id: int, added_by: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT OR REPLACE INTO detection_whitelist(
+                    group_id, user_id, added_by, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (group_id, user_id, added_by, int(time.time())),
+            )
+        )
+
+    async def remove_whitelist(self, group_id: int, user_id: int) -> bool:
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                "DELETE FROM detection_whitelist WHERE group_id = ? AND user_id = ?",
+                (group_id, user_id),
+            ).rowcount == 1
+
+        return await self._write(delete)
+
+    async def get_whitelist_pairs(self) -> set[tuple[int, int]]:
+        def select(connection: sqlite3.Connection) -> set[tuple[int, int]]:
+            return {
+                (int(row["group_id"]), int(row["user_id"]))
+                for row in connection.execute(
+                    "SELECT group_id, user_id FROM detection_whitelist"
+                )
+            }
+
+        return await self._read(select)
+
+    async def set_group_lock(self, group_id: int, unlock_at: int, actor_id: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT INTO group_locks(group_id, unlock_at, actor_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    unlock_at = excluded.unlock_at, actor_id = excluded.actor_id,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, unlock_at, actor_id, int(time.time())),
+            )
+        )
+
+    async def delete_group_lock(self, group_id: int) -> bool:
+        return await self._delete_by_key("group_locks", "group_id", group_id)
+
+    async def list_group_locks(self) -> list[dict[str, Any]]:
+        return await self._list_table("group_locks", "unlock_at")
+
+    async def get_verification_setting(self, group_id: int) -> dict[str, Any]:
+        def select(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = connection.execute(
+                "SELECT * FROM join_verification_settings WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            return {
+                "group_id": group_id,
+                "mode": "off",
+                "timeout_seconds": 300,
+                "reject_add_request": 0,
+                "updated_by": 0,
+                "updated_at": 0,
+            }
+
+        return await self._read(select)
+
+    async def set_verification_setting(
+        self,
+        *,
+        group_id: int,
+        mode: str,
+        timeout_seconds: int,
+        reject_add_request: bool,
+        updated_by: int,
+    ) -> None:
+        if mode not in {"off", "group", "private"}:
+            raise ValueError("invalid verification mode")
+        if not 60 <= timeout_seconds <= 3_600:
+            raise ValueError("invalid verification timeout")
+        updated_at = int(time.time())
+
         def upsert(connection: sqlite3.Connection) -> None:
             connection.execute(
                 """
-                INSERT INTO group_settings (
-                    group_id, last_capacity_alert_at, updated_at
-                ) VALUES (?, ?, ?)
+                INSERT INTO join_verification_settings(
+                    group_id, mode, timeout_seconds, reject_add_request,
+                    updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
-                    last_capacity_alert_at = excluded.last_capacity_alert_at,
+                    mode = excluded.mode,
+                    timeout_seconds = excluded.timeout_seconds,
+                    reject_add_request = excluded.reject_add_request,
+                    updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at
                 """,
-                (group_id, sent_at, sent_at),
+                (
+                    group_id,
+                    mode,
+                    timeout_seconds,
+                    int(reject_add_request),
+                    updated_by,
+                    updated_at,
+                ),
             )
 
         await self._write(upsert)
 
-    async def system_status(self) -> dict[str, int]:
-        def select(connection: sqlite3.Connection) -> dict[str, int]:
-            tables = (
-                "messages",
-                "incidents",
-                "analysis_reports",
-                "group_snapshots",
-                "member_snapshots",
-                "audit_logs",
+    async def list_verification_questions(
+        self,
+        group_id: int,
+    ) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM join_verification_questions WHERE group_id = ? ORDER BY id",
+                    (group_id,),
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
+    async def count_verification_questions(self, group_id: int) -> int:
+        def select(connection: sqlite3.Connection) -> int:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM join_verification_questions WHERE group_id = ?",
+                    (group_id,),
+                ).fetchone()[0]
             )
+
+        return await self._read(select)
+
+    async def add_verification_question(
+        self,
+        *,
+        group_id: int,
+        prompt: str,
+        answer_hashes_json: str,
+        added_by: int,
+        maximum: int = 100,
+    ) -> int:
+        created_at = int(time.time())
+
+        def insert(connection: sqlite3.Connection) -> int:
+            count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM join_verification_questions WHERE group_id = ?",
+                    (group_id,),
+                ).fetchone()[0]
+            )
+            if count >= maximum:
+                raise ValueError("verification question limit reached")
+            cursor = connection.execute(
+                """
+                INSERT INTO join_verification_questions(
+                    group_id, prompt, answer_hashes_json, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (group_id, prompt, answer_hashes_json, added_by, created_at),
+            )
+            return int(cursor.lastrowid)
+
+        return await self._write(insert)
+
+    async def delete_verification_question(
+        self,
+        *,
+        group_id: int,
+        question_id: int,
+    ) -> bool:
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                "DELETE FROM join_verification_questions WHERE group_id = ? AND id = ?",
+                (group_id, question_id),
+            ).rowcount == 1
+
+        return await self._write(delete)
+
+    async def create_verification_challenge(
+        self,
+        *,
+        bot_id: int,
+        group_id: int,
+        user_id: int,
+        mode: str,
+        prompt: str,
+        answer_hashes_json: str,
+        created_at: int,
+        expires_at: int,
+        reject_add_request: bool,
+        operation_id: str,
+    ) -> int | None:
+        def insert(connection: sqlite3.Connection) -> int | None:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO join_verification_challenges(
+                    bot_id, group_id, user_id, mode, prompt,
+                    answer_hashes_json, created_at, expires_at,
+                    reject_add_request, operation_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    bot_id,
+                    group_id,
+                    user_id,
+                    mode,
+                    prompt,
+                    answer_hashes_json,
+                    created_at,
+                    expires_at,
+                    int(reject_add_request),
+                    operation_id,
+                ),
+            )
+            return int(cursor.lastrowid) if cursor.rowcount == 1 else None
+
+        return await self._write(insert)
+
+    async def get_verification_challenge(
+        self,
+        challenge_id: int,
+    ) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM join_verification_challenges WHERE id = ?",
+                (challenge_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read(select)
+
+    async def find_verification_challenge(
+        self,
+        *,
+        bot_id: int,
+        group_id: int,
+        user_id: int,
+    ) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                """
+                SELECT * FROM join_verification_challenges
+                WHERE bot_id = ? AND group_id = ? AND user_id = ?
+                """,
+                (bot_id, group_id, user_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read(select)
+
+    async def list_verification_challenges(
+        self,
+        *,
+        bot_id: int | None = None,
+        group_id: int | None = None,
+        user_id: int | None = None,
+        states: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            clauses: list[str] = []
+            parameters: list[Any] = []
+            if bot_id is not None:
+                clauses.append("bot_id = ?")
+                parameters.append(bot_id)
+            if group_id is not None:
+                clauses.append("group_id = ?")
+                parameters.append(group_id)
+            if user_id is not None:
+                clauses.append("user_id = ?")
+                parameters.append(user_id)
+            if states:
+                clauses.append(f"state IN ({','.join('?' for _ in states)})")
+                parameters.extend(states)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = connection.execute(
+                f"SELECT * FROM join_verification_challenges {where} ORDER BY created_at, id",
+                parameters,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._read(select)
+
+    async def count_verification_challenges(self, group_id: int) -> int:
+        def select(connection: sqlite3.Connection) -> int:
+            return int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM join_verification_challenges WHERE group_id = ?",
+                    (group_id,),
+                ).fetchone()[0]
+            )
+
+        return await self._read(select)
+
+    async def transition_verification_challenge(
+        self,
+        *,
+        challenge_id: int,
+        from_states: Sequence[str],
+        to_state: str,
+    ) -> bool:
+        if not from_states:
+            raise ValueError("from_states cannot be empty")
+
+        def update(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                f"""
+                UPDATE join_verification_challenges SET state = ?
+                WHERE id = ? AND state IN ({','.join('?' for _ in from_states)})
+                """,
+                [to_state, challenge_id, *from_states],
+            )
+            return cursor.rowcount == 1
+
+        return await self._write(update)
+
+    async def claim_verification_pass(self, challenge_id: int, *, now: int) -> bool:
+        def update(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                """
+                UPDATE join_verification_challenges SET state = 'passing'
+                WHERE id = ? AND state = 'pending' AND expires_at > ?
+                """,
+                (challenge_id, now),
+            )
+            return cursor.rowcount == 1
+
+        return await self._write(update)
+
+    async def claim_verification_timeout(
+        self,
+        challenge_id: int,
+        *,
+        now: int,
+    ) -> bool:
+        def update(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                """
+                UPDATE join_verification_challenges SET state = 'timing_out'
+                WHERE id = ? AND state = 'pending' AND expires_at <= ?
+                """,
+                (challenge_id, now),
+            )
+            return cursor.rowcount == 1
+
+        return await self._write(update)
+
+    async def update_verification_challenge(
+        self,
+        challenge_id: int,
+        **values: Any,
+    ) -> None:
+        allowed = {"muted", "kick_done", "welcome_sent"}
+        if not values or not set(values) <= allowed:
+            raise ValueError("invalid verification challenge update")
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        parameters = [
+            int(value) if isinstance(value, bool) else value
+            for value in values.values()
+        ]
+        parameters.append(challenge_id)
+        await self._write(
+            lambda connection: connection.execute(
+                f"UPDATE join_verification_challenges SET {assignments} WHERE id = ?",
+                parameters,
+            )
+        )
+
+    async def increment_verification_attempts(self, challenge_id: int) -> int | None:
+        def update(connection: sqlite3.Connection) -> int | None:
+            cursor = connection.execute(
+                """
+                UPDATE join_verification_challenges
+                SET wrong_attempts = wrong_attempts + 1
+                WHERE id = ? AND state = 'pending'
+                """,
+                (challenge_id,),
+            )
+            if cursor.rowcount != 1:
+                return None
+            row = connection.execute(
+                "SELECT wrong_attempts FROM join_verification_challenges WHERE id = ?",
+                (challenge_id,),
+            ).fetchone()
+            return int(row["wrong_attempts"])
+
+        return await self._write(update)
+
+    async def add_verification_message(
+        self,
+        *,
+        challenge_id: int,
+        group_id: int,
+        message_seq: int,
+        kind: str,
+    ) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                """
+                INSERT OR IGNORE INTO join_verification_messages(
+                    challenge_id, group_id, message_seq, kind
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (challenge_id, group_id, message_seq, kind),
+            )
+        )
+
+    async def list_verification_messages(
+        self,
+        challenge_id: int,
+        *,
+        unrecalled_only: bool = False,
+    ) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            where = "AND recalled = 0" if unrecalled_only else ""
+            return [
+                dict(row)
+                for row in connection.execute(
+                    f"""
+                    SELECT * FROM join_verification_messages
+                    WHERE challenge_id = ? {where} ORDER BY id
+                    """,
+                    (challenge_id,),
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
+    async def mark_verification_message_recalled(self, message_id: int) -> None:
+        await self._write(
+            lambda connection: connection.execute(
+                "UPDATE join_verification_messages SET recalled = 1 WHERE id = ?",
+                (message_id,),
+            )
+        )
+
+    async def delete_verification_challenge(self, challenge_id: int) -> bool:
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                "DELETE FROM join_verification_challenges WHERE id = ?",
+                (challenge_id,),
+            ).rowcount == 1
+
+        return await self._write(delete)
+
+    async def get_global_settings(self) -> dict[str, Any]:
+        def select(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = connection.execute(
+                "SELECT * FROM global_settings WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("global_settings row is missing")
+            return dict(row)
+
+        return await self._read(select)
+
+    async def update_global_settings(self, **values: Any) -> None:
+        allowed = {
+            "forbidden_sync_enabled",
+            "welcome_text",
+            "welcome_enabled",
+            "entry_alert_enabled",
+        }
+        if not values or not set(values) <= allowed:
+            raise ValueError("invalid global setting")
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        parameters = [
+            int(value) if isinstance(value, bool) else value
+            for value in values.values()
+        ]
+        parameters.append(int(time.time()))
+
+        def update(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                f"UPDATE global_settings SET {assignments}, updated_at = ? WHERE id = 1",
+                parameters,
+            )
+
+        await self._write(update)
+
+    async def system_status(self) -> dict[str, int]:
+        tables = (
+            "messages", "analysis_reports", "group_snapshots",
+            "member_snapshots", "audit_logs", "violations",
+            "global_blacklist", "forbidden_words",
+        )
+
+        def select(connection: sqlite3.Connection) -> dict[str, int]:
             return {
-                table: int(
-                    connection.execute(
-                        f"SELECT COUNT(*) FROM {table}"
-                    ).fetchone()[0]
-                )
+                table: int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
                 for table in tables
             }
 
         return await self._read(select)
 
-    async def workflow_counts(
+    async def _list_table(
         self,
-        *,
-        group_id: int | None = None,
-        now: int | None = None,
-    ) -> dict[str, int]:
-        current = int(time.time()) if now is None else now
+        table: str,
+        order_by: str,
+    ) -> list[dict[str, Any]]:
+        allowed = {
+            "super_admins": {"created_at DESC"},
+            "group_aliases": {"group_id"},
+            "group_locks": {"unlock_at"},
+        }
+        if order_by not in allowed.get(table, set()):
+            raise ValueError("invalid table ordering")
 
-        def select(connection: sqlite3.Connection) -> dict[str, int]:
-            incident_filter = "" if group_id is None else "AND group_id = ?"
-            cleanup_filter = "" if group_id is None else "AND group_id = ?"
-            incident_parameters: tuple[Any, ...] = () if group_id is None else (group_id,)
-            cleanup_parameters: tuple[Any, ...] = (
-                (current,) if group_id is None else (current, group_id)
-            )
-            return {
-                "active_incidents": int(
-                    connection.execute(
-                        f"""
-                        SELECT COUNT(*) FROM incidents
-                        WHERE status IN ('open', 'acknowledged')
-                        {incident_filter}
-                        """,
-                        incident_parameters,
-                    ).fetchone()[0]
-                ),
-                "pending_cleanup_requests": int(
-                    connection.execute(
-                        f"""
-                        SELECT COUNT(*) FROM cleanup_requests
-                        WHERE status = 'pending' AND expires_at > ?
-                        {cleanup_filter}
-                        """,
-                        cleanup_parameters,
-                    ).fetchone()[0]
-                ),
-                "automatic_cleanup_groups": int(
-                    connection.execute(
-                        """
-                        SELECT COUNT(*) FROM group_settings
-                        WHERE auto_cleanup_enabled = 1
-                        """
-                    ).fetchone()[0]
-                ),
-            }
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    f"SELECT * FROM {table} ORDER BY {order_by}"
+                ).fetchall()
+            ]
 
         return await self._read(select)
 
-    async def latest_member_snapshot_at(self, group_id: int) -> int | None:
-        def select(connection: sqlite3.Connection) -> int | None:
-            row = connection.execute(
-                """
-                SELECT MAX(snapshot_at) AS snapshot_at
-                FROM member_snapshots WHERE group_id = ?
-                """,
-                (group_id,),
-            ).fetchone()
-            value = row["snapshot_at"] if row is not None else None
-            return int(value) if value is not None else None
+    async def _delete_by_key(self, table: str, column: str, value: int) -> bool:
+        allowed = {
+            ("super_admins", "user_id"),
+            ("group_aliases", "group_id"),
+            ("global_blacklist", "user_id"),
+            ("group_locks", "group_id"),
+        }
+        if (table, column) not in allowed:
+            raise ValueError("invalid delete target")
 
-        return await self._read(select)
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                f"DELETE FROM {table} WHERE {column} = ?", (value,)
+            ).rowcount == 1
+
+        return await self._write(delete)
 
 
 plugin_config = get_plugin_config(Config)

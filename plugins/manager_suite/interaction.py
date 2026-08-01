@@ -1,38 +1,49 @@
 from __future__ import annotations
 
-import difflib
 import re
 import secrets
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Iterable, Sequence
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from .utils import format_timestamp, parse_datetime
+from .utils import parse_datetime
 
 
-SESSION_TTL_SECONDS = 15 * 60
-TIME_RANGE_PATTERN = re.compile(
-    r"^(?P<start>.+?)\s+(?:至|到|~)\s+(?P<end>.+?)$"
-)
+CONFIRM_TTL_SECONDS = 120
+ROLE_RANK = {
+    "member": 0,
+    "admin": 1,
+    "group_owner": 2,
+    "super_admin": 3,
+    "owner": 4,
+}
+ROLE_LABEL = {
+    "member": "普通成员",
+    "admin": "管理",
+    "group_owner": "群主",
+    "super_admin": "超管",
+    "owner": "主人",
+}
 
 
 class ManagementError(RuntimeError):
-    """Base class for expected management-console failures."""
+    """Expected command error that can be returned to the group."""
 
-    status = "未完成"
+    outcome = "parameter_error"
 
     def __init__(
         self,
         message: str,
         *,
-        next_steps: Sequence[str] = (),
-        reference: str | None = None,
+        example: str | None = None,
+        action: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.next_steps = tuple(next_steps)
-        self.reference = reference
+        self.example = example
+        self.action = action
 
 
 class InputError(ManagementError):
@@ -40,499 +51,316 @@ class InputError(ManagementError):
 
 
 class PermissionDenied(ManagementError):
-    pass
+    outcome = "permission_denied"
 
 
-class ConflictError(ManagementError):
-    status = "需注意"
-
-
-class DependencyUnavailable(ManagementError):
-    status = "需注意"
+class PlatformFailure(ManagementError):
+    outcome = "platform_failure"
 
 
 @dataclass(frozen=True, slots=True)
 class CommandSpec:
-    action: str
-    path: tuple[str, ...]
-    roles: frozenset[str]
-    summary: str
-    usage: str
+    word: str
+    scope: Literal["group", "global"]
+    minimum_role: str
+    target_type: Literal["none", "member", "qq", "reply", "flexible"]
+    confirmation: bool
     handler: str
-    aliases: tuple[tuple[str, ...], ...] = ()
-    dangerous: bool = False
-
-    @property
-    def display_path(self) -> str:
-        return " ".join(("管理", *self.path)).strip()
+    usage: str
+    description: str
+    management_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
-class CommandIntent:
-    action: str
+class ParsedCommand:
+    spec: CommandSpec
     arguments: str
-    raw: str
-    matched_path: tuple[str, ...]
+    target_group_id: int | None
+    target_group_token: str | None
+    is_management_entry: bool
+
+    @property
+    def action(self) -> str:
+        return self.spec.word
 
 
 @dataclass(slots=True)
-class ManagementSession:
-    bot_id: str
-    management_group_id: int
+class CommandContext:
+    bot_id: int
+    chat_group_id: int
     actor_id: int
-    selected_group_id: int | None = None
-    menu: str = "global"
-    draft: dict[str, Any] = field(default_factory=dict)
-    last_active: float = field(default_factory=time.monotonic)
-
-    def touch(self, now: float | None = None) -> None:
-        self.last_active = time.monotonic() if now is None else now
-
-    def reset_view(self) -> None:
-        self.menu = "group" if self.selected_group_id is not None else "global"
-        self.draft.clear()
-        self.touch()
+    actor_role: str
+    command: ParsedCommand
+    target_group_id: int | None
+    operation_id: str
+    target_user_id: int | None = None
+    target_role: str | None = None
+    reply_message_seq: int | None = None
+    command_message_seq: int | None = None
+    mentions: tuple[int, ...] = ()
+    parameters: dict[str, Any] = field(default_factory=dict)
 
 
-class SessionStore:
-    def __init__(self, ttl_seconds: int = SESSION_TTL_SECONDS) -> None:
+@dataclass(slots=True)
+class ConfirmationDraft:
+    bot_id: int
+    chat_group_id: int
+    actor_id: int
+    action: str
+    target_group_id: int | None
+    target_user_id: int | None
+    payload: dict[str, Any]
+    created_at: float
+
+
+class ConfirmationStore:
+    def __init__(self, ttl_seconds: int = CONFIRM_TTL_SECONDS) -> None:
         self.ttl_seconds = ttl_seconds
-        self._sessions: dict[tuple[str, int, int], ManagementSession] = {}
-
-    def _prune_expired(self, current: float) -> None:
-        expired_keys = [
-            key
-            for key, session in self._sessions.items()
-            if current - session.last_active >= self.ttl_seconds
-        ]
-        for key in expired_keys:
-            self._sessions.pop(key, None)
+        self._drafts: dict[tuple[int, int, int], ConfirmationDraft] = {}
 
     @staticmethod
-    def key(
-        bot_id: str | int,
-        management_group_id: int,
-        actor_id: int,
-    ) -> tuple[str, int, int]:
-        return str(bot_id), management_group_id, actor_id
+    def key(bot_id: int, chat_group_id: int, actor_id: int) -> tuple[int, int, int]:
+        return bot_id, chat_group_id, actor_id
 
-    def get(
+    def _prune(self, now: float) -> None:
+        expired = [
+            key
+            for key, draft in self._drafts.items()
+            if now - draft.created_at >= self.ttl_seconds
+        ]
+        for key in expired:
+            self._drafts.pop(key, None)
+
+    def put(self, draft: ConfirmationDraft) -> None:
+        self._prune(draft.created_at)
+        self._drafts[self.key(draft.bot_id, draft.chat_group_id, draft.actor_id)] = draft
+
+    def pop(
         self,
-        bot_id: str | int,
-        management_group_id: int,
+        bot_id: int,
+        chat_group_id: int,
         actor_id: int,
         *,
         now: float | None = None,
-        touch: bool = True,
-    ) -> ManagementSession | None:
+    ) -> ConfirmationDraft | None:
         current = time.monotonic() if now is None else now
-        self._prune_expired(current)
-        key = self.key(bot_id, management_group_id, actor_id)
-        session = self._sessions.get(key)
-        if session is None:
-            return None
-        if touch:
-            session.touch(current)
-        return session
+        self._prune(current)
+        return self._drafts.pop(self.key(bot_id, chat_group_id, actor_id), None)
 
-    def get_or_create(
-        self,
-        bot_id: str | int,
-        management_group_id: int,
-        actor_id: int,
-        *,
-        now: float | None = None,
-    ) -> ManagementSession:
-        session = self.get(
-            bot_id,
-            management_group_id,
-            actor_id,
-            now=now,
-        )
-        if session is not None:
-            return session
-        current = time.monotonic() if now is None else now
-        session = ManagementSession(
-            bot_id=str(bot_id),
-            management_group_id=management_group_id,
-            actor_id=actor_id,
-            last_active=current,
-        )
-        self._sessions[self.key(bot_id, management_group_id, actor_id)] = session
-        return session
+    def clear(self, bot_id: int, chat_group_id: int, actor_id: int) -> None:
+        self._drafts.pop(self.key(bot_id, chat_group_id, actor_id), None)
 
-    def end(
-        self,
-        bot_id: str | int,
-        management_group_id: int,
-        actor_id: int,
-    ) -> bool:
-        key = self.key(bot_id, management_group_id, actor_id)
-        return self._sessions.pop(key, None) is not None
-
-    def clear(self) -> None:
-        self._sessions.clear()
-
-
-@dataclass(frozen=True, slots=True)
-class MessageView:
-    module: str
-    status: str
-    summary: str
-    target: str | None = None
-    facts: tuple[tuple[str, str], ...] = ()
-    warnings: tuple[str, ...] = ()
-    next_steps: tuple[str, ...] = ()
-    reference: str | None = None
-    body: str = ""
-
-    def render(self) -> str:
-        lines = [f"【{self.module} · {self.status}】", f"结论：{self.summary}"]
-        lines.append(f"目标：{self.target or '未选择目标群'}")
-        for label, value in self.facts:
-            lines.append(f"{label}：{value}")
-        if self.warnings:
-            lines.append("\n注意：")
-            lines.extend(f"- {warning}" for warning in self.warnings)
-        if self.body:
-            lines.extend(("", self.body.strip()))
-        if self.next_steps:
-            lines.append("\n下一步：")
-            lines.extend(f"- {step}" for step in self.next_steps)
-        if self.reference:
-            lines.append(f"\n参考编号：{self.reference}")
-        return "\n".join(lines)
-
-
-@dataclass(frozen=True, slots=True)
-class ParsedTimeRange:
-    start_time: int
-    end_time: int
-    label: str
+    def clear_all(self) -> None:
+        self._drafts.clear()
 
 
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
-    CommandSpec("home", (), frozenset({"owner", "admin"}), "打开管理台", "@Bot 管理", "home"),
-    CommandSpec("status", ("状态",), frozenset({"owner", "admin"}), "查看全局状态", "@Bot 管理 状态", "status"),
-    CommandSpec("todos", ("待办",), frozenset({"owner", "admin"}), "查看跨群待办", "@Bot 管理 待办", "todos"),
-    CommandSpec("select_group", ("群",), frozenset({"owner", "admin"}), "选择目标群", "@Bot 管理 群 <编号|群号|唯一群名>", "select_group"),
-    CommandSpec("incidents", ("事件",), frozenset({"owner", "admin"}), "查看事件列表", "@Bot 管理 事件 [未处理|全部] [数量]", "incidents"),
-    CommandSpec("incident_show", ("事件", "查看"), frozenset({"owner", "admin"}), "查看事件详情", "@Bot 管理 事件 查看 <事件ID>", "incident_show"),
-    CommandSpec("incident_ack", ("事件", "接手"), frozenset({"owner", "admin"}), "接手事件", "@Bot 管理 事件 接手 <事件ID> [备注]", "incident_transition"),
-    CommandSpec("incident_resolve", ("事件", "解决"), frozenset({"owner", "admin"}), "解决事件", "@Bot 管理 事件 解决 <事件ID> [备注]", "incident_transition"),
-    CommandSpec("incident_false_positive", ("事件", "误报"), frozenset({"owner", "admin"}), "标记误报", "@Bot 管理 事件 误报 <事件ID> [原因]", "incident_transition"),
-    CommandSpec("incident_reopen", ("事件", "重开"), frozenset({"owner", "admin"}), "重新打开事件", "@Bot 管理 事件 重开 <事件ID> <原因>", "incident_transition"),
-    CommandSpec("members", ("成员",), frozenset({"owner", "admin"}), "查看成员统计", "@Bot 管理 成员 [未发言天数]", "members"),
-    CommandSpec("scan", ("扫描",), frozenset({"owner", "admin"}), "扫描成员信息", "@Bot 管理 扫描 [当前|全部]", "scan"),
-    CommandSpec("cleanup_preview", ("清理", "预览"), frozenset({"owner", "admin"}), "预览清理候选", "@Bot 管理 清理 预览 [未发言天数] [最高等级]", "cleanup_preview"),
-    CommandSpec("cleanup_request", ("清理", "发起"), frozenset({"owner", "admin"}), "发起清理审批", "@Bot 管理 清理 发起 [未发言天数] [最高等级]", "cleanup_request"),
-    CommandSpec("cleanup_confirm", ("清理", "确认"), frozenset({"owner"}), "主人确认清理", "@Bot 管理 清理 确认 <群号>", "cleanup_confirm", dangerous=True),
-    CommandSpec("approvals", ("审批",), frozenset({"owner", "admin"}), "查看清理审批", "@Bot 管理 审批", "approvals"),
-    CommandSpec("approval_show", ("审批", "查看"), frozenset({"owner", "admin"}), "查看审批详情", "@Bot 管理 审批 查看 <请求ID>", "approval_show"),
-    CommandSpec("approval_approve", ("审批", "同意"), frozenset({"owner", "admin"}), "批准并执行清理", "@Bot 管理 审批 同意 <请求ID>", "approval_review", dangerous=True),
-    CommandSpec("approval_reject", ("审批", "拒绝"), frozenset({"owner", "admin"}), "拒绝清理审批", "@Bot 管理 审批 拒绝 <请求ID> [原因]", "approval_review"),
-    CommandSpec("analysis", ("分析",), frozenset({"owner", "admin"}), "分析消息", "@Bot 管理 分析 <时间范围>", "analysis"),
-    CommandSpec("export", ("导出",), frozenset({"owner", "admin"}), "导出消息 CSV", "@Bot 管理 导出 <时间范围>", "export"),
-    CommandSpec("settings", ("设置", "查看"), frozenset({"owner", "admin"}), "查看群设置", "@Bot 管理 设置 查看", "settings", aliases=(("设置",),)),
-    CommandSpec("capacity_setting", ("设置", "容量"), frozenset({"owner", "admin"}), "设置容量阈值", "@Bot 管理 设置 容量 <人数阈值>", "capacity_setting"),
-    CommandSpec("entry_setting", ("设置", "入口群"), frozenset({"owner", "admin"}), "设置当前群为入口群", "@Bot 管理 设置 入口群 当前", "entry_setting"),
-    CommandSpec("approval_setting", ("设置", "审批"), frozenset({"owner"}), "设置双人审批", "@Bot 管理 设置 审批 <开启|关闭>", "approval_setting"),
-    CommandSpec("auto_cleanup_setting", ("设置", "自动清理"), frozenset({"owner"}), "设置自动清理", "@Bot 管理 设置 自动清理 <开启 天数 等级|关闭>", "auto_cleanup_setting", dangerous=True),
-    CommandSpec("switch_advice", ("换群建议",), frozenset({"owner", "admin"}), "获取入口换群建议", "@Bot 管理 换群建议", "switch_advice"),
-    CommandSpec("audit", ("审计",), frozenset({"owner", "admin"}), "查看审计日志", "@Bot 管理 审计 [数量]", "audit"),
-    CommandSpec("help", ("帮助",), frozenset({"owner", "admin"}), "查看帮助", "@Bot 管理 帮助 [主题]", "help"),
-    CommandSpec("exit", ("退出",), frozenset({"owner", "admin"}), "退出管理台", "@Bot 管理 退出", "exit"),
+    CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [@成员] <数量>", "撤回回复消息或最近消息"),
+    CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <@成员> [分钟]", "禁言或解禁成员"),
+    CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <@成员>", "踢出成员"),
+    CommandSpec("拉黑", "group", "super_admin", "member", True, "blacklist_add", "拉黑 <@成员> [原因]", "全局拉黑成员"),
+    CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <@成员>", "设置群管理员"),
+    CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <@成员>", "撤销群管理员"),
+    CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <@成员> [原因]", "记录一次违规"),
+    CommandSpec("违规", "group", "admin", "member", False, "violations", "违规 <@成员>", "查询有效违规"),
+    CommandSpec("撤警", "group", "admin", "member", False, "revoke_warning", "撤警 <@成员> [次数|全部]", "撤销有权撤销的警告"),
+    CommandSpec("违禁词", "group", "group_owner", "none", False, "forbidden_words", "违禁词 [+|- <词>]", "管理本群违禁词"),
+    CommandSpec("白名单", "group", "group_owner", "flexible", False, "whitelist", "白名单 [+|- <@成员>]", "管理检测白名单"),
+    CommandSpec("锁群", "group", "group_owner", "none", False, "lock_group", "锁群 <分钟>", "定时全员禁言"),
+    CommandSpec("解锁群", "group", "group_owner", "none", False, "unlock_group", "解锁群", "解除本群全员禁言"),
+    CommandSpec("清理", "group", "group_owner", "none", True, "cleanup", "清理 [未发言天数] [最高等级]", "预览并确认清理"),
+    CommandSpec("自动清理", "group", "super_admin", "none", True, "auto_cleanup", "自动清理 [开 天数 等级|关]", "管理自动清理"),
+    CommandSpec("入群验证", "group", "group_owner", "none", True, "join_verification", "入群验证 [群聊 [分钟]|私聊 [分钟]|关|重入 允许|拒绝]", "管理新人入群验证"),
+    CommandSpec("状态", "group", "admin", "none", False, "status", "状态", "查看群状态"),
+    CommandSpec("成员", "group", "admin", "none", False, "members", "成员 [未发言天数]", "查看成员活跃度"),
+    CommandSpec("扫描", "group", "admin", "none", False, "scan", "扫描", "实时扫描本群"),
+    CommandSpec("分析", "group", "admin", "none", False, "analysis", "分析 <时间范围>", "分析归档消息"),
+    CommandSpec("导出", "group", "admin", "none", False, "export", "导出 <时间范围>", "导出归档消息"),
+    CommandSpec("设置", "group", "admin", "none", False, "settings", "设置", "查看群设置"),
+    CommandSpec("容量", "group", "group_owner", "none", False, "capacity", "容量 <人数>", "设置容量阈值"),
+    CommandSpec("入口", "group", "super_admin", "none", True, "entry_group", "<群> 入口", "设置唯一入口群", management_only=True),
+    CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量]", "查看群审计"),
+    CommandSpec("帮助", "group", "admin", "none", False, "help", "帮助 [动作]", "查看群命令帮助"),
+    CommandSpec("解黑", "global", "super_admin", "qq", True, "blacklist_remove", "解黑 <QQ号>", "移出全局黑名单"),
+    CommandSpec("全局违禁词", "global", "super_admin", "none", False, "global_forbidden_words", "全局违禁词 [+|- <词>]", "管理全局违禁词"),
+    CommandSpec("全局同步", "global", "super_admin", "none", False, "global_sync", "全局同步 [开|关]", "管理违禁词同步"),
+    CommandSpec("全局锁群", "global", "super_admin", "none", True, "global_lock", "全局锁群 <分钟>", "锁定所有目标群"),
+    CommandSpec("全局解锁", "global", "super_admin", "none", False, "global_unlock", "全局解锁", "解除所有目标群锁定"),
+    CommandSpec("全局欢迎", "global", "super_admin", "none", False, "global_welcome", "全局欢迎 [文本|开|关]", "管理统一欢迎语"),
+    CommandSpec("入口告警", "global", "super_admin", "none", False, "entry_alert", "入口告警 [开|关]", "管理入口容量告警"),
+    CommandSpec("全局统计", "global", "super_admin", "none", False, "global_stats", "全局统计", "查看跨群统计"),
+    CommandSpec("全扫", "global", "super_admin", "none", False, "scan_all", "全扫", "扫描全部目标群"),
+    CommandSpec("换群", "global", "super_admin", "none", False, "switch_advice", "换群", "查看入口换群建议"),
+    CommandSpec("群组", "global", "admin", "none", False, "groups", "群组", "查看有权管理的群"),
+    CommandSpec("黑名单", "global", "super_admin", "none", False, "blacklist", "黑名单 [数量]", "查看全局黑名单"),
+    CommandSpec("清空黑名单", "global", "owner", "none", True, "blacklist_clear", "清空黑名单", "清空全局黑名单"),
+    CommandSpec("群别名", "global", "super_admin", "none", True, "group_alias", "群别名 [<群号> <别名>|删 <群号>]", "管理群别名"),
+    CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号>]", "管理动态超管"),
+    CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量]", "查看全局审计"),
+    CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [动作]", "查看可用命令"),
 )
 
-
-LEGACY_COMMANDS: dict[str, str] = {
-    "帮助": "@Bot 管理 帮助",
-    "状态": "@Bot 管理 状态",
-    "权限状态": "@Bot 管理 状态",
-    "分析": "先选择群，再发送“@Bot 管理 分析 <时间范围>”",
-    "导出": "先选择群，再发送“@Bot 管理 导出 <时间范围>”",
-    "事件列表": "@Bot 管理 事件",
-    "群统计": "@Bot 管理 成员 [未发言天数]",
-    "清理模拟": "@Bot 管理 清理 预览 [未发言天数] [最高等级]",
-    "清理执行": "@Bot 管理 清理 发起 [未发言天数] [最高等级]",
-    "清理审批查看": "@Bot 管理 审批",
-    "清理同意": "@Bot 管理 审批 同意 <请求ID>",
-    "清理拒绝": "@Bot 管理 审批 拒绝 <请求ID> [原因]",
-    "清理审批设置": "@Bot 管理 设置 审批 <开启|关闭>",
-    "自动清理设置": "@Bot 管理 设置 自动清理 <开启 天数 等级|关闭>",
-    "自动清理查看": "@Bot 管理 设置 查看",
-    "扫描成员": "@Bot 管理 扫描 [当前|全部]",
-    "告警设置": "@Bot 管理 设置 容量 <人数阈值>",
-    "告警查看": "@Bot 管理 设置 查看",
-    "入口群设置": "选择目标群后发送“@Bot 管理 设置 入口群 当前”",
-    "换群建议": "@Bot 管理 换群建议",
-}
+GROUP_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "group"}
+GLOBAL_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "global"}
+CANONICAL_WORDS = frozenset({spec.word for spec in COMMAND_SPECS} | {"确认"})
 
 
-def normalize_command_text(text: str) -> str:
-    value = text.strip().lstrip("，,。.!！?？:： ")
-    return re.sub(r"^管理(?:\s|[，,:：、])+", "管理 ", value)
+def normalize_spacing(text: str) -> str:
+    value = unicodedata.normalize("NFKC", text)
+    value = value.strip().lstrip("，,。.!！?？:：、 ")
+    return re.sub(r"\s+", " ", value)
 
 
-def parse_management_command(text: str) -> CommandIntent | None:
-    value = normalize_command_text(text)
-    if value == "管理":
-        return CommandIntent("home", "", text, ())
-    if not value.startswith("管理 "):
+def _split_head(value: str) -> tuple[str, str]:
+    match = re.match(r"^([^\s,，:：、]+)(?:[\s,，:：、]+(.*))?$", value)
+    if match is None:
+        return value, ""
+    return match.group(1), (match.group(2) or "").strip()
+
+
+def parse_flat_command(
+    text: str,
+    *,
+    chat_group_id: int,
+    management_group_id: int,
+    managed_group_ids: set[int],
+    aliases: dict[str, int] | None = None,
+) -> ParsedCommand | Literal["confirm"] | None:
+    """Parse only canonical V3 commands; unknown chat returns ``None``."""
+
+    value = normalize_spacing(text)
+    if not value:
         return None
+    if value == "确认":
+        return "confirm"
+    alias_map = aliases or {}
 
-    remainder = value[len("管理 ") :].strip()
-    tokens = remainder.split()
-    candidates: list[tuple[tuple[str, ...], CommandSpec]] = []
-    for spec in COMMAND_SPECS:
-        if spec.path:
-            candidates.append((spec.path, spec))
-        candidates.extend((alias, spec) for alias in spec.aliases)
-    candidates.sort(key=lambda item: len(item[0]), reverse=True)
+    if chat_group_id == management_group_id:
+        head, arguments = _split_head(value)
+        global_spec = GLOBAL_SPECS.get(head)
+        if global_spec is not None:
+            return ParsedCommand(global_spec, arguments, None, None, True)
 
-    for path, spec in candidates:
-        if tuple(tokens[: len(path)]) != path:
-            continue
-        arguments = " ".join(tokens[len(path) :])
-        return CommandIntent(spec.action, arguments, text, path)
-    return CommandIntent("unknown", remainder, text, ())
-
-
-def legacy_migration_hint(text: str) -> tuple[str, str] | None:
-    value = normalize_command_text(text)
-    parts = value.split()
-    first = parts[0] if parts else ""
-    replacement = LEGACY_COMMANDS.get(first)
-    if replacement is None:
-        return None
-    arguments = parts[1:]
-
-    def select_then(command: str, command_arguments: Sequence[str] = ()) -> str:
-        if not arguments or not arguments[0].isdigit():
-            return replacement
-        suffix = f" {' '.join(command_arguments)}" if command_arguments else ""
-        return (
-            f"先发送“@Bot 管理 群 {arguments[0]}”，"
-            f"再发送“@Bot 管理 {command}{suffix}”"
-        )
-
-    if first in {"分析", "导出"}:
-        replacement = select_then(first, arguments[1:])
-    elif first == "事件列表":
-        event_arguments = ("全部", *arguments[1:])
-        replacement = select_then("事件", event_arguments)
-    elif first == "群统计":
-        replacement = select_then("成员", arguments[1:])
-    elif first in {"清理模拟", "清理执行"}:
-        cleanup_action = "清理 预览" if first == "清理模拟" else "清理 发起"
-        cleanup_arguments = tuple(
-            argument for argument in arguments[1:] if argument != "确认"
-        )
-        replacement = select_then(cleanup_action, cleanup_arguments)
-    elif first == "清理同意" and arguments:
-        replacement = f"@Bot 管理 审批 同意 {arguments[0]}"
-    elif first == "清理拒绝" and arguments:
-        replacement = f"@Bot 管理 审批 拒绝 {' '.join(arguments)}"
-    elif first == "清理审批设置":
-        replacement = select_then("设置 审批", arguments[1:])
-    elif first == "自动清理设置":
-        replacement = select_then("设置 自动清理", arguments[1:])
-    elif first == "扫描成员":
-        replacement = (
-            "@Bot 管理 扫描 全部"
-            if arguments == ["全部"]
-            else select_then("扫描 当前")
-        )
-    elif first == "告警设置":
-        replacement = select_then("设置 容量", arguments[1:])
-    elif first == "入口群设置":
-        replacement = select_then("设置 入口群 当前")
-    return first, replacement
-
-
-def get_command_spec(action: str) -> CommandSpec | None:
-    return next((spec for spec in COMMAND_SPECS if spec.action == action), None)
-
-
-def suggest_commands(value: str, *, limit: int = 3) -> list[str]:
-    query = normalize_command_text(value).removeprefix("管理").strip()
-    if not query:
-        return []
-    scored: list[tuple[float, str]] = []
-    for spec in COMMAND_SPECS:
-        if not spec.path:
-            continue
-        candidate = " ".join(spec.path)
-        score = difflib.SequenceMatcher(None, query, candidate).ratio()
-        if score >= 0.58:
-            scored.append((score, spec.usage))
-    scored.sort(key=lambda item: (-item[0], item[1]))
-    result: list[str] = []
-    for _, usage in scored:
-        if usage not in result:
-            result.append(usage)
-        if len(result) >= limit:
-            break
-    return result
-
-
-def build_help_text(role: str, topic: str = "") -> str:
-    normalized_topic = topic.strip()
-    visible = [spec for spec in COMMAND_SPECS if role in spec.roles and spec.path]
-    if normalized_topic:
-        visible = [
-            spec
-            for spec in visible
-            if normalized_topic in spec.path
-            or normalized_topic in spec.summary
-            or normalized_topic in spec.action
-        ]
-        if not visible:
+        group_token = head
+        remainder_head, remainder = _split_head(arguments)
+        spec = GROUP_SPECS.get(remainder_head)
+        if spec is None:
+            return None
+        if group_token.isdecimal():
+            target_group_id = int(group_token)
+        else:
+            target_group_id = alias_map.get(group_token)
+        if target_group_id is None or target_group_id not in managed_group_ids:
             raise InputError(
-                f"没有名为“{normalized_topic}”的帮助主题。",
-                next_steps=("@Bot 管理 帮助",),
+                "群别名或群号无效。",
+                example=f"@Bot <群别名或群号> {spec.usage}",
+                action=spec.handler,
             )
+        if target_group_id == management_group_id:
+            raise InputError("专用管理群不能作为管理目标。")
+        return ParsedCommand(spec, remainder, target_group_id, group_token, True)
 
-    lines = [
-        "【管理帮助 · 完成】",
-        "结论：以下命令均来自当前命令注册表，只需记住 @Bot 管理。",
-        "目标：全部受管群",
-        "",
+    if chat_group_id not in managed_group_ids:
+        return None
+    head, arguments = _split_head(value)
+    spec = GROUP_SPECS.get(head)
+    if spec is None or spec.management_only:
+        return None
+    return ParsedCommand(spec, arguments, chat_group_id, None, False)
+
+
+def role_allows(actual_role: str, minimum_role: str) -> bool:
+    return ROLE_RANK.get(actual_role, -1) >= ROLE_RANK[minimum_role]
+
+
+def role_is_above(actor_role: str, target_role: str) -> bool:
+    return ROLE_RANK.get(actor_role, -1) > ROLE_RANK.get(target_role, -1)
+
+
+def role_label(role: str | None) -> str:
+    return ROLE_LABEL.get(role or "", "无权限")
+
+
+def build_help_text(
+    role: str,
+    *,
+    management_entry: bool,
+    topic: str = "",
+) -> str:
+    specs = [
+        spec
+        for spec in COMMAND_SPECS
+        if role_allows(role, spec.minimum_role)
+        and (management_entry or spec.scope == "group")
+        and (not topic or spec.word == topic)
     ]
-    for spec in visible:
-        owner_mark = "（主人）" if spec.roles == frozenset({"owner"}) else ""
-        lines.append(f"- {spec.usage}：{spec.summary}{owner_mark}")
-    lines.extend(
-        (
-            "",
-            "时间范围：最近1小时、最近6小时、最近24小时、今天、昨天，或精确起止时间。",
-            "",
-            "下一步：",
-            "- 发送 @Bot 管理 进入管理台",
-        )
-    )
+    if not specs:
+        return "没有匹配且当前角色可执行的规范命令。"
+    unique: dict[tuple[str, str], CommandSpec] = {
+        (spec.scope, spec.word): spec for spec in specs
+    }
+    lines = ["可用命令："]
+    for spec in unique.values():
+        prefix = "@Bot "
+        if management_entry and spec.scope == "group":
+            prefix += "<群> "
+        lines.append(f"{prefix}{spec.usage} — {spec.description}")
     return "\n".join(lines)
+
+
+def validate_alias(alias: str) -> str:
+    normalized = normalize_spacing(alias)
+    if (
+        not normalized
+        or len(normalized) > 12
+        or any(character.isspace() for character in normalized)
+        or normalized.isdecimal()
+        or normalized in CANONICAL_WORDS
+    ):
+        raise InputError("别名须为 1–12 个无空白非纯数字字符，且不能与动作词冲突。")
+    return normalized
 
 
 def parse_time_range(
     value: str,
-    timezone: str,
+    timezone_name: str,
     *,
     now: int | None = None,
-) -> ParsedTimeRange:
-    text = value.strip()
+) -> tuple[int, int, str]:
+    text = normalize_spacing(value)
     if not text:
+        raise InputError("缺少时间范围。", example="@Bot 分析 6时")
+    zone = ZoneInfo(timezone_name)
+    current = datetime.fromtimestamp(now or int(time.time()), zone)
+    duration_match = re.fullmatch(r"(\d+)(?:时|h)", text, re.IGNORECASE)
+    if duration_match:
+        hours = int(duration_match.group(1))
+        if hours < 1:
+            raise InputError("小时数必须大于 0。")
+        end = int(current.timestamp())
+        return end - hours * 3600, end, f"最近 {hours} 小时"
+    if text in {"今", "今天"}:
+        start = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        return int(start.timestamp()), int(current.timestamp()), "今天"
+    if text in {"昨", "昨天"}:
+        end = current.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = end - timedelta(days=1)
+        return int(start.timestamp()), int(end.timestamp()) - 1, "昨天"
+    match = re.fullmatch(r"(.+?)\s*(?:至|到|~)\s*(.+)", text)
+    if not match:
         raise InputError(
-            "缺少时间范围。",
-            next_steps=("例如：@Bot 管理 分析 最近1小时",),
-        )
-
-    current = int(time.time()) if now is None else now
-    zone = ZoneInfo(timezone)
-    now_dt = datetime.fromtimestamp(current, tz=zone)
-    relative_seconds = {
-        "最近1小时": 3_600,
-        "最近6小时": 6 * 3_600,
-        "最近24小时": 24 * 3_600,
-    }
-    if text in relative_seconds:
-        start = current - relative_seconds[text]
-        return ParsedTimeRange(start, current, text)
-
-    if text == "今天":
-        start_dt = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        return ParsedTimeRange(int(start_dt.timestamp()), current, "今天 00:00 至现在")
-    if text == "昨天":
-        today = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        start_dt = today - timedelta(days=1)
-        return ParsedTimeRange(
-            int(start_dt.timestamp()),
-            int(today.timestamp()),
-            f"{start_dt:%Y-%m-%d} 全天",
-        )
-
-    match = TIME_RANGE_PATTERN.fullmatch(text)
-    if match is None:
-        raise InputError(
-            "时间范围无法识别。支持最近1小时、最近6小时、最近24小时、今天、昨天或精确起止时间。",
-            next_steps=(
-                "例如：@Bot 管理 分析 最近6小时",
-                "例如：@Bot 管理 分析 2026-07-30 12:00 至 2026-07-30 13:00",
-            ),
+            "时间范围格式无效。",
+            example="@Bot 分析 6时 或 @Bot 分析 2026-08-01 10:00 至 2026-08-01 12:00",
         )
     try:
-        start = parse_datetime(match.group("start"), timezone)
-        end = parse_datetime(match.group("end"), timezone)
+        start = parse_datetime(match.group(1), timezone_name)
+        end = parse_datetime(match.group(2), timezone_name)
     except ValueError as error:
         raise InputError(str(error)) from error
-    if start >= end:
+    if end <= start:
         raise InputError("结束时间必须晚于开始时间。")
-    return ParsedTimeRange(
-        start,
-        end,
-        f"{format_timestamp(start, timezone)} 至 {format_timestamp(end, timezone)}",
-    )
-
-
-def split_management_text(text: str, limit: int = 3_500) -> list[str]:
-    if len(text) <= limit:
-        return [text]
-    lines = text.splitlines()
-    header = lines[0] if lines else "【管理消息】"
-    payload = "\n".join(lines[1:])
-    next_marker = "\n下一步："
-    if next_marker in payload:
-        main_payload, next_payload = payload.rsplit(next_marker, 1)
-        tail = f"下一步：{next_payload}"
-    elif payload.startswith("下一步："):
-        main_payload = ""
-        tail = payload
-    else:
-        main_payload = payload
-        tail = ""
-    body_lines = main_payload.splitlines()
-    body_limit = max(limit - len(header) - 16, 40)
-    chunks: list[str] = []
-    current: list[str] = []
-    current_length = 0
-
-    for line in body_lines:
-        pieces = [line[index : index + body_limit] for index in range(0, len(line), body_limit)] or [""]
-        for piece in pieces:
-            addition = len(piece) + 1
-            if current and current_length + addition > body_limit:
-                chunks.append("\n".join(current).strip())
-                current = []
-                current_length = 0
-            current.append(piece)
-            current_length += addition
-    if current:
-        chunks.append("\n".join(current).strip())
-    if tail:
-        if chunks and len(chunks[-1]) + len(tail) + 1 <= body_limit:
-            chunks[-1] = f"{chunks[-1]}\n{tail}"
-        else:
-            chunks.append(tail)
-
-    total = len(chunks)
-    return [f"{header}（{index}/{total}）\n{chunk}" for index, chunk in enumerate(chunks, 1)]
+    return start, end, f"{match.group(1)} 至 {match.group(2)}"
 
 
 def new_operation_id() -> str:
-    return secrets.token_hex(3)
-
-
-def role_label(role: str | None) -> str:
-    if role == "owner":
-        return "主人（最高权限）"
-    if role == "admin":
-        return "Bot 管理员"
-    return "无管理权限"
-
-
-def format_group_target(group: Any) -> str:
-    return f"{group.group_name}（{int(group.group_id)}）"
-
-
-def join_ints(values: Iterable[int]) -> str:
-    return "、".join(str(value) for value in values)
+    return secrets.token_hex(6).upper()

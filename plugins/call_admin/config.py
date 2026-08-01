@@ -6,8 +6,8 @@ class Config(BaseModel):
 
     management_group_id: int
     managed_group_ids: set[int] = Field(default_factory=set)
-    admin_user_ids: set[int] = Field(default_factory=set)
-    owner_user_id: int | None = None
+    owner_user_id: int
+    super_admin_user_ids: set[int] = Field(default_factory=set)
     call_admin_keywords: set[str] = Field(
         default_factory=lambda: {
             "管理",

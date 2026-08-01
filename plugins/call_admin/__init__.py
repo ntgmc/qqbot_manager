@@ -10,6 +10,7 @@ from nonebot.adapters.milky.event import MessageEvent
 from nonebot.adapters.milky.message import MessageSegment
 
 from .config import Config
+from plugins.manager_suite.permissions import permissions
 
 
 plugin_config = get_plugin_config(Config)
@@ -87,9 +88,8 @@ async def handle_call_admin(bot: Bot, event: MessageEvent) -> None:
         f"消息序号：{event.data.message_seq}"
     )
     management_message: list[MessageSegment] = []
-    mention_ids = set(plugin_config.admin_user_ids)
-    if plugin_config.owner_user_id is not None:
-        mention_ids.add(plugin_config.owner_user_id)
+    mention_ids = set(await permissions.effective_super_admin_ids())
+    mention_ids.add(int(plugin_config.owner_user_id))
     for admin_id in sorted(mention_ids):
         management_message.extend(
             [

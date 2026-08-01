@@ -10,8 +10,9 @@ from nonebot import get_bots, get_driver, logger
 from nonebot.adapters.milky import Bot
 
 from .database import plugin_config, store
-from .interaction import MessageView, new_operation_id
+from .interaction import new_operation_id
 from .notifications import send_admin_alert
+from .permissions import permissions, target_group_ids
 from .utils import format_timestamp
 
 
@@ -90,9 +91,8 @@ def get_cleanup_candidates(
 
 
 def get_protected_user_ids(bot: Bot) -> set[int]:
-    protected = {int(user_id) for user_id in plugin_config.admin_user_ids}
-    if plugin_config.owner_user_id is not None:
-        protected.add(int(plugin_config.owner_user_id))
+    protected = {int(user_id) for user_id in permissions.cached_super_admin_ids()}
+    protected.add(int(plugin_config.owner_user_id))
     protected.add(int(bot.self_id))
     return protected
 
@@ -119,17 +119,16 @@ def select_cleanup_batch(
     result: GroupScanResult,
     candidates: list[Any],
     *,
-    max_members: int,
     min_remaining_members: int,
 ) -> tuple[list[Any], int]:
     population_limit = max(
         int(result.group.member_count) - min_remaining_members,
         0,
     )
-    selected_count = min(len(candidates), max_members, population_limit)
+    selected_count = min(len(candidates), population_limit)
     selected = candidates[:selected_count]
     skipped_by_minimum = max(
-        min(len(candidates), max_members) - selected_count,
+        len(candidates) - selected_count,
         0,
     )
     return selected, skipped_by_minimum
@@ -204,7 +203,6 @@ def format_cleanup_simulation(
     selected, skipped_by_minimum = select_cleanup_batch(
         result,
         candidates,
-        max_members=plugin_config.cleanup_max_members_per_run,
         min_remaining_members=plugin_config.cleanup_min_remaining_members,
     )
     protected = len(low_level_inactive) - len(candidates)
@@ -227,16 +225,14 @@ def format_cleanup_simulation(
         f"同时满足等级条件：{len(low_level_inactive)}\n"
         f"角色或保护名单排除：{protected}\n"
         f"最终候选：{len(candidates)}\n"
-        f"单批上限：{plugin_config.cleanup_max_members_per_run}\n"
         f"最低保留人数：{plugin_config.cleanup_min_remaining_members}\n"
-        f"本次最多可清理：{len(selected)}\n"
+        f"受最低保留人数限制后的本次可清理人数：{len(selected)}\n"
         f"受最低人数限制跳过：{skipped_by_minimum}\n"
         f"清理前人数：{result.group.member_count}\n"
         f"模拟清理后人数：{projected_count}\n"
         "候选示例（最多 10 人）：\n"
         f"{samples}\n\n"
-        "这只是预览，尚未移除任何成员。确认条件无误后可发送：\n"
-        f"@Bot 管理 清理 发起 {inactive_days} {level_limit}"
+        "这只是预览，尚未移除任何成员。确认条件无误后发送：@Bot 确认"
     )
 
 
@@ -283,16 +279,9 @@ async def execute_member_cleanup(
             for member in candidates
             if int(member.user_id) in allowed_user_ids
         ]
-    skipped_by_batch_limit = max(
-        len(candidates) - plugin_config.cleanup_max_members_per_run,
-        0,
-    )
-    if skipped_by_batch_limit:
-        skipped_reasons["单批上限"] = skipped_by_batch_limit
     selected, skipped_by_minimum = select_cleanup_batch(
         result,
         candidates,
-        max_members=plugin_config.cleanup_max_members_per_run,
         min_remaining_members=plugin_config.cleanup_min_remaining_members,
     )
     if skipped_by_minimum:
@@ -343,31 +332,20 @@ def format_cleanup_execution(
     reference: str | None = None,
 ) -> str:
     failure_ids = "、".join(str(item[0]) for item in execution.failures)
-    return MessageView(
-        module=f"{mode}成员清理",
-        status="完成" if not execution.failures else "需注意",
-        summary=(
-            f"本批成功移除 {len(execution.removed_user_ids)} 人，"
-            f"失败 {len(execution.failures)} 人。"
-        ),
-        target=f"{result.group.group_name}（{result.group.group_id}）",
-        facts=(
-            ("组合条件", f"至少 {inactive_days} 天未发言，且等级 ≤ {max_level}"),
-            ("实时符合", str(len(execution.candidates))),
-            ("本次尝试", str(len(execution.selected))),
-            ("成功移除", str(len(execution.removed_user_ids))),
-            ("失败", str(len(execution.failures))),
-            ("最低人数限制跳过", str(execution.skipped_by_minimum)),
-            ("失败 QQ", failure_ids or "无"),
-        )
-        + tuple(
-            (f"跳过：{reason}", str(count))
-            for reason, count in sorted(execution.skipped_reasons.items())
-        ),
-        warnings=("被移除成员仍可重新申请入群；Bot 未屏蔽后续加群请求。",),
-        next_steps=(f"@Bot 管理 群 {result.group.group_id}", "@Bot 管理 成员"),
-        reference=reference,
-    ).render()
+    lines = [
+        f"{mode}清理完成：成功 {len(execution.removed_user_ids)}，失败 {len(execution.failures)}，"
+        f"最低人数限制跳过 {execution.skipped_by_minimum}",
+        f"群：{result.group.group_name}（{result.group.group_id}）",
+        f"条件：未发言 {inactive_days} 天且等级 ≤ {max_level}",
+        f"实时符合/尝试：{len(execution.candidates)}/{len(execution.selected)}",
+    ]
+    if failure_ids:
+        lines.append(f"失败 QQ：{failure_ids}")
+    for reason, count in sorted(execution.skipped_reasons.items()):
+        lines.append(f"跳过 {reason}：{count}")
+    if reference:
+        lines.append(f"操作编号：{reference}")
+    return "\n".join(lines)
 
 
 async def resolve_capacity_threshold(group: Any) -> int:
@@ -385,7 +363,7 @@ async def build_switch_advice(
     groups = [
         group
         for group in all_groups
-        if int(group.group_id) in plugin_config.managed_group_ids
+        if int(group.group_id) in target_group_ids()
     ]
     if not groups:
         raise ValueError("Bot 当前没有获取到任何受管群信息。")
@@ -397,8 +375,7 @@ async def build_switch_advice(
         entry_group_id = plugin_config.website_entry_group_id
     if entry_group_id is None:
         raise ValueError(
-            "尚未设置官网入口群，请先选择目标群，再发送："
-            "@Bot 管理 设置 入口群 当前"
+            "尚未设置官网入口群，请在管理群发送：@Bot <群> 入口"
         )
 
     group_map = {int(group.group_id): group for group in groups}
@@ -462,14 +439,27 @@ async def build_switch_advice(
     return "\n".join(lines)
 
 
-async def monitor_capacity(bot: Bot) -> None:
+async def monitor_capacity(
+    bot: Bot,
+    requested_group_id: int | None = None,
+) -> None:
+    global_setting = await store.get_global_settings()
+    if not bool(global_setting["entry_alert_enabled"]):
+        return
+    entry_group_id = await store.get_website_entry_group()
+    if entry_group_id is None:
+        entry_group_id = plugin_config.website_entry_group_id
+    if entry_group_id is None or entry_group_id not in target_group_ids():
+        return
+    if requested_group_id is not None and requested_group_id != entry_group_id:
+        return
     groups = await bot.get_group_list(no_cache=True)
     now = int(time.time())
     cooldown = plugin_config.capacity_alert_cooldown_hours * 3_600
 
     for group in groups:
         group_id = int(group.group_id)
-        if group_id not in plugin_config.managed_group_ids:
+        if group_id != entry_group_id:
             continue
 
         await store.save_group_snapshot(
@@ -489,29 +479,40 @@ async def monitor_capacity(bot: Bot) -> None:
         ):
             continue
 
-        await send_admin_alert(
-            bot,
-            MessageView(
-                module="群容量告警",
-                status="需注意",
-                summary="当前人数已达到容量告警阈值。",
-                target=f"{group.group_name}（{group_id}）",
-                facts=(
-                    ("当前人数", f"{group.member_count}/{group.max_member_count}"),
-                    ("告警阈值", str(threshold)),
-                ),
-                next_steps=(
-                    f"@Bot 管理 群 {group_id}",
-                    "@Bot 管理 成员",
-                    "@Bot 管理 换群建议",
-                ),
-            ).render(),
-        )
+        operation_id = new_operation_id()
+        try:
+            await send_admin_alert(
+                bot,
+                "入口群容量告警\n"
+                f"群：{group.group_name}（{group_id}）\n"
+                f"人数：{group.member_count}/{group.max_member_count}\n"
+                f"阈值：{threshold}",
+            )
+        except Exception as error:
+            await store.record_audit(
+                operation_id=operation_id,
+                actor_id=int(bot.self_id),
+                actor_role="bot",
+                action="entry_capacity_alert",
+                target_group_id=group_id,
+                outcome="platform_failure",
+                detail=f"threshold={threshold};error={type(error).__name__}",
+            )
+            raise
         await store.mark_capacity_alert_sent(group_id, now)
+        await store.record_audit(
+            operation_id=operation_id,
+            actor_id=int(bot.self_id),
+            actor_role="bot",
+            action="entry_capacity_alert",
+            target_group_id=group_id,
+            outcome="success",
+            detail=f"member_count={group.member_count};threshold={threshold}",
+        )
 
 
 async def run_full_member_scan(bot: Bot) -> None:
-    for group_id in sorted(plugin_config.managed_group_ids):
+    for group_id in sorted(target_group_ids()):
         try:
             await scan_group(bot, group_id)
         except Exception:
@@ -571,13 +572,18 @@ async def run_automatic_cleanups(bot: Bot) -> None:
                 f"attempted={len(execution.selected)};"
                 f"removed={len(execution.removed_user_ids)};"
                 f"failed={len(execution.failures)};"
-                f"removed_ids={execution.removed_user_ids};"
+                f"failed_ids={[item[0] for item in execution.failures[:10]]};"
                 f"operation_id={operation_id}"
             )
             await store.record_audit(
+                operation_id=operation_id,
                 actor_id=int(bot.self_id),
+                actor_role="bot",
                 action="automatic_member_cleanup",
                 target_group_id=group_id,
+                outcome=(
+                    "success" if not execution.failures else "platform_failure"
+                ),
                 detail=detail,
             )
             if execution.selected or execution.failures:
@@ -601,23 +607,18 @@ async def run_automatic_cleanups(bot: Bot) -> None:
         except Exception as error:
             logger.exception("自动清理执行失败：group_id={}", group_id)
             await store.record_audit(
+                operation_id=operation_id,
                 actor_id=int(bot.self_id),
+                actor_role="bot",
                 action="automatic_member_cleanup_failed",
                 target_group_id=group_id,
+                outcome="platform_failure",
                 detail=f"error={type(error).__name__};operation_id={operation_id}",
             )
             try:
                 await send_admin_alert(
                     bot,
-                    MessageView(
-                        module="自动成员清理",
-                        status="未完成",
-                        summary="自动清理执行失败，未能完成本批操作。",
-                        target=f"群 {group_id}",
-                        warnings=("请检查 Bot 群管理员权限，并根据参考编号查看服务器日志。",),
-                        next_steps=(f"@Bot 管理 群 {group_id}", "@Bot 管理 成员"),
-                        reference=operation_id,
-                    ).render(),
+                    f"自动清理失败：群 {group_id}，操作编号 {operation_id}",
                 )
             except Exception:
                 logger.exception(
