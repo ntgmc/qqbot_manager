@@ -16,6 +16,9 @@ from .config import Config
 T = TypeVar("T")
 MIGRATION_V3 = "0003_flat_commands"
 MIGRATION_V4 = "0004_join_verification"
+MIGRATION_V5 = "0005_management_groups"
+DEFAULT_MANAGEMENT_GROUP_ID = 1
+DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
 
 class Database:
@@ -85,11 +88,17 @@ class Database:
                         (MIGRATION_V3, int(time.time())),
                     )
                 self._create_v3_tables(connection)
+                self._create_management_group_tables(connection)
+                self._migrate_default_management_group_data(connection)
                 self._create_verification_tables(connection)
                 self._upgrade_verification_columns(connection)
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V4, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V5, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -391,6 +400,130 @@ class Database:
             """,
             (int(time.time()),),
         )
+
+    @staticmethod
+    def _create_management_group_tables(
+        connection: sqlite3.Connection,
+    ) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS management_groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                created_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS management_group_members (
+                group_id INTEGER PRIMARY KEY,
+                management_group_id INTEGER NOT NULL
+                    REFERENCES management_groups(id) ON DELETE CASCADE,
+                updated_by INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_management_group_members_scope ON management_group_members(management_group_id, group_id)",
+            """
+            CREATE TABLE IF NOT EXISTS management_group_settings (
+                management_group_id INTEGER PRIMARY KEY
+                    REFERENCES management_groups(id) ON DELETE CASCADE,
+                forbidden_sync_enabled INTEGER NOT NULL DEFAULT 0,
+                welcome_text TEXT NOT NULL DEFAULT '',
+                welcome_enabled INTEGER NOT NULL DEFAULT 0,
+                entry_alert_enabled INTEGER NOT NULL DEFAULT 0,
+                entry_group_id INTEGER,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS management_group_blacklist (
+                management_group_id INTEGER NOT NULL
+                    REFERENCES management_groups(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY(management_group_id, user_id)
+            )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS management_group_forbidden_words (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                management_group_id INTEGER NOT NULL
+                    REFERENCES management_groups(id) ON DELETE CASCADE,
+                word TEXT NOT NULL,
+                normalized_word TEXT NOT NULL,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(management_group_id, normalized_word)
+            )
+            """,
+        )
+        for statement in statements:
+            connection.execute(statement)
+        now = int(time.time())
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO management_groups(
+                id, name, created_by, created_at, updated_at
+            ) VALUES (?, ?, 0, ?, ?)
+            """,
+            (DEFAULT_MANAGEMENT_GROUP_ID, DEFAULT_MANAGEMENT_GROUP_NAME, now, now),
+        )
+
+    @staticmethod
+    def _migrate_default_management_group_data(
+        connection: sqlite3.Connection,
+    ) -> None:
+        row = connection.execute(
+            "SELECT * FROM global_settings WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("global_settings row is missing")
+        entry = connection.execute(
+            "SELECT group_id FROM group_settings WHERE is_website_entry = 1 LIMIT 1"
+        ).fetchone()
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO management_group_settings(
+                management_group_id, forbidden_sync_enabled, welcome_text,
+                welcome_enabled, entry_alert_enabled, entry_group_id, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                DEFAULT_MANAGEMENT_GROUP_ID,
+                int(row["forbidden_sync_enabled"]),
+                str(row["welcome_text"]),
+                int(row["welcome_enabled"]),
+                int(row["entry_alert_enabled"]),
+                int(entry["group_id"]) if entry is not None else None,
+                int(row["updated_at"]),
+            ),
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO management_group_blacklist(
+                management_group_id, user_id, reason, added_by, created_at
+            )
+            SELECT ?, user_id, reason, added_by, created_at
+            FROM global_blacklist
+            """,
+            (DEFAULT_MANAGEMENT_GROUP_ID,),
+        )
+        connection.execute("DELETE FROM global_blacklist")
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO management_group_forbidden_words(
+                management_group_id, word, normalized_word, added_by, created_at
+            )
+            SELECT ?, word, normalized_word, added_by, created_at
+            FROM forbidden_words WHERE group_id = 0
+            """,
+            (DEFAULT_MANAGEMENT_GROUP_ID,),
+        )
+        connection.execute("DELETE FROM forbidden_words WHERE group_id = 0")
 
     @staticmethod
     def _create_verification_tables(connection: sqlite3.Connection) -> None:
@@ -859,20 +992,48 @@ class Database:
             run_at,
         )
 
-    async def set_website_entry_group(self, group_id: int) -> None:
+    async def set_website_entry_group(
+        self,
+        group_id: int,
+        *,
+        management_group_id: int | None = None,
+    ) -> None:
         updated_at = int(time.time())
 
         def update(connection: sqlite3.Connection) -> None:
-            connection.execute("UPDATE group_settings SET is_website_entry = 0")
+            scope_id = management_group_id
+            if scope_id is None:
+                assignment = connection.execute(
+                    """
+                    SELECT management_group_id FROM management_group_members
+                    WHERE group_id = ?
+                    """,
+                    (group_id,),
+                ).fetchone()
+                scope_id = (
+                    int(assignment["management_group_id"])
+                    if assignment is not None
+                    else DEFAULT_MANAGEMENT_GROUP_ID
+                )
             connection.execute(
                 """
-                INSERT INTO group_settings(group_id, is_website_entry, updated_at)
-                VALUES (?, 1, ?)
-                ON CONFLICT(group_id) DO UPDATE SET
-                    is_website_entry = 1, updated_at = excluded.updated_at
+                UPDATE management_group_settings
+                SET entry_group_id = ?, updated_at = ?
+                WHERE management_group_id = ?
                 """,
-                (group_id, updated_at),
+                (group_id, updated_at, scope_id),
             )
+            if scope_id == DEFAULT_MANAGEMENT_GROUP_ID:
+                connection.execute("UPDATE group_settings SET is_website_entry = 0")
+                connection.execute(
+                    """
+                    INSERT INTO group_settings(group_id, is_website_entry, updated_at)
+                    VALUES (?, 1, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        is_website_entry = 1, updated_at = excluded.updated_at
+                    """,
+                    (group_id, updated_at),
+                )
 
         await self._write(update)
 
@@ -885,12 +1046,23 @@ class Database:
 
         return await self._read(select)
 
-    async def get_website_entry_group(self) -> int | None:
+    async def get_website_entry_group(
+        self,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> int | None:
         def select(connection: sqlite3.Connection) -> int | None:
             row = connection.execute(
-                "SELECT group_id FROM group_settings WHERE is_website_entry = 1 LIMIT 1"
+                """
+                SELECT entry_group_id FROM management_group_settings
+                WHERE management_group_id = ?
+                """,
+                (management_group_id,),
             ).fetchone()
-            return int(row["group_id"]) if row is not None else None
+            return (
+                int(row["entry_group_id"])
+                if row is not None and row["entry_group_id"] is not None
+                else None
+            )
 
         return await self._read(select)
 
@@ -953,45 +1125,295 @@ class Database:
     async def delete_group_alias(self, group_id: int) -> bool:
         return await self._delete_by_key("group_aliases", "group_id", group_id)
 
-    async def list_blacklist(self, limit: int = 20) -> list[dict[str, Any]]:
+    async def create_management_group(self, name: str, actor_id: int) -> int:
+        now = int(time.time())
+
+        def insert(connection: sqlite3.Connection) -> int:
+            cursor = connection.execute(
+                """
+                INSERT INTO management_groups(
+                    name, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (name, actor_id, now, now),
+            )
+            management_group_id = int(cursor.lastrowid)
+            connection.execute(
+                """
+                INSERT INTO management_group_settings(
+                    management_group_id, updated_at
+                ) VALUES (?, ?)
+                """,
+                (management_group_id, now),
+            )
+            return management_group_id
+
+        return await self._write(insert)
+
+    async def list_management_groups(self) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = connection.execute(
+                """
+                SELECT management_groups.*, COUNT(management_group_members.group_id)
+                       AS assigned_count
+                FROM management_groups
+                LEFT JOIN management_group_members
+                  ON management_group_members.management_group_id = management_groups.id
+                GROUP BY management_groups.id
+                ORDER BY management_groups.id
+                """
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._read(select)
+
+    async def get_management_group(
+        self,
+        management_group_id: int,
+    ) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM management_groups WHERE id = ?",
+                (management_group_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read(select)
+
+    async def get_management_group_by_name(
+        self,
+        name: str,
+    ) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM management_groups WHERE name = ? COLLATE NOCASE",
+                (name,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return await self._read(select)
+
+    async def management_group_for_group(self, group_id: int) -> int:
+        def select(connection: sqlite3.Connection) -> int:
+            row = connection.execute(
+                """
+                SELECT management_group_id FROM management_group_members
+                WHERE group_id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            return (
+                int(row["management_group_id"])
+                if row is not None
+                else DEFAULT_MANAGEMENT_GROUP_ID
+            )
+
+        return await self._read(select)
+
+    async def list_management_group_assignments(self) -> dict[int, int]:
+        def select(connection: sqlite3.Connection) -> dict[int, int]:
+            return {
+                int(row["group_id"]): int(row["management_group_id"])
+                for row in connection.execute(
+                    "SELECT group_id, management_group_id FROM management_group_members"
+                )
+            }
+
+        return await self._read(select)
+
+    async def set_group_management_group(
+        self,
+        *,
+        group_id: int,
+        management_group_id: int,
+        actor_id: int,
+    ) -> None:
+        now = int(time.time())
+
+        def upsert(connection: sqlite3.Connection) -> None:
+            current = connection.execute(
+                """
+                SELECT management_group_id FROM management_group_members
+                WHERE group_id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            previous_id = (
+                int(current["management_group_id"])
+                if current is not None
+                else DEFAULT_MANAGEMENT_GROUP_ID
+            )
+            if previous_id != management_group_id:
+                connection.execute(
+                    """
+                    UPDATE management_group_settings SET entry_group_id = NULL,
+                           updated_at = ?
+                    WHERE management_group_id = ? AND entry_group_id = ?
+                    """,
+                    (now, previous_id, group_id),
+                )
+                if previous_id == DEFAULT_MANAGEMENT_GROUP_ID:
+                    connection.execute(
+                        """
+                        UPDATE group_settings SET is_website_entry = 0,
+                               updated_at = ?
+                        WHERE group_id = ? AND is_website_entry = 1
+                        """,
+                        (now, group_id),
+                    )
+            if management_group_id == DEFAULT_MANAGEMENT_GROUP_ID:
+                connection.execute(
+                    "DELETE FROM management_group_members WHERE group_id = ?",
+                    (group_id,),
+                )
+                return
+            connection.execute(
+                """
+                INSERT INTO management_group_members(
+                    group_id, management_group_id, updated_by, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    management_group_id = excluded.management_group_id,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, management_group_id, actor_id, now),
+            )
+
+        await self._write(upsert)
+
+    async def delete_management_group(self, management_group_id: int) -> bool:
+        if management_group_id == DEFAULT_MANAGEMENT_GROUP_ID:
+            raise ValueError("default management group cannot be deleted")
+
+        def delete(connection: sqlite3.Connection) -> bool:
+            member = connection.execute(
+                """
+                SELECT 1 FROM management_group_members
+                WHERE management_group_id = ? LIMIT 1
+                """,
+                (management_group_id,),
+            ).fetchone()
+            if member is not None:
+                raise ValueError("management group is not empty")
+            return connection.execute(
+                "DELETE FROM management_groups WHERE id = ?",
+                (management_group_id,),
+            ).rowcount == 1
+
+        return await self._write(delete)
+
+    async def list_blacklist(
+        self,
+        limit: int = 20,
+        *,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> list[dict[str, Any]]:
         def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
             return [
                 dict(row)
                 for row in connection.execute(
-                    "SELECT * FROM global_blacklist ORDER BY created_at DESC LIMIT ?",
-                    (max(1, min(limit, 100)),),
+                    """
+                    SELECT * FROM management_group_blacklist
+                    WHERE management_group_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    """,
+                    (management_group_id, max(1, min(limit, 100))),
                 ).fetchall()
             ]
 
         return await self._read(select)
 
-    async def get_blacklist_ids(self) -> set[int]:
+    async def get_blacklist_ids(
+        self,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> set[int]:
         def select(connection: sqlite3.Connection) -> set[int]:
             return {
                 int(row["user_id"])
-                for row in connection.execute("SELECT user_id FROM global_blacklist")
+                for row in connection.execute(
+                    """
+                    SELECT user_id FROM management_group_blacklist
+                    WHERE management_group_id = ?
+                    """,
+                    (management_group_id,),
+                )
             }
 
         return await self._read(select)
 
-    async def add_blacklist(self, user_id: int, reason: str, added_by: int) -> None:
+    async def list_blacklist_ids_by_management_group(
+        self,
+    ) -> dict[int, frozenset[int]]:
+        def select(connection: sqlite3.Connection) -> dict[int, frozenset[int]]:
+            values: dict[int, set[int]] = {}
+            for row in connection.execute(
+                """
+                SELECT management_group_id, user_id
+                FROM management_group_blacklist
+                """
+            ):
+                values.setdefault(int(row["management_group_id"]), set()).add(
+                    int(row["user_id"])
+                )
+            return {key: frozenset(value) for key, value in values.items()}
+
+        return await self._read(select)
+
+    async def add_blacklist(
+        self,
+        user_id: int,
+        reason: str,
+        added_by: int,
+        *,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> None:
         await self._write(
             lambda connection: connection.execute(
                 """
-                INSERT OR REPLACE INTO global_blacklist(
-                    user_id, reason, added_by, created_at
-                ) VALUES (?, ?, ?, ?)
+                INSERT OR REPLACE INTO management_group_blacklist(
+                    management_group_id, user_id, reason, added_by, created_at
+                ) VALUES (?, ?, ?, ?, ?)
                 """,
-                (user_id, reason, added_by, int(time.time())),
+                (
+                    management_group_id,
+                    user_id,
+                    reason,
+                    added_by,
+                    int(time.time()),
+                ),
             )
         )
 
-    async def remove_blacklist(self, user_id: int) -> bool:
-        return await self._delete_by_key("global_blacklist", "user_id", user_id)
+    async def remove_blacklist(
+        self,
+        user_id: int,
+        *,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> bool:
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                """
+                DELETE FROM management_group_blacklist
+                WHERE management_group_id = ? AND user_id = ?
+                """,
+                (management_group_id, user_id),
+            ).rowcount == 1
 
-    async def clear_blacklist(self) -> int:
+        return await self._write(delete)
+
+    async def clear_blacklist(
+        self,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> int:
         def delete(connection: sqlite3.Connection) -> int:
-            return connection.execute("DELETE FROM global_blacklist").rowcount
+            return connection.execute(
+                """
+                DELETE FROM management_group_blacklist
+                WHERE management_group_id = ?
+                """,
+                (management_group_id,),
+            ).rowcount
 
         return await self._write(delete)
 
@@ -1089,21 +1511,65 @@ class Database:
     async def list_forbidden_words(
         self,
         group_id: int | None = None,
+        *,
+        management_group_id: int | None = None,
     ) -> list[dict[str, Any]]:
         def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
             if group_id is None:
-                rows = connection.execute(
-                    "SELECT * FROM forbidden_words ORDER BY group_id, created_at"
-                ).fetchall()
-            else:
-                rows = connection.execute(
+                local_rows = connection.execute(
                     """
                     SELECT * FROM forbidden_words
-                    WHERE group_id IN (0, ?) ORDER BY group_id, created_at
+                    WHERE group_id != 0 ORDER BY group_id, created_at
+                    """
+                ).fetchall()
+            else:
+                local_rows = connection.execute(
+                    """
+                    SELECT * FROM forbidden_words
+                    WHERE group_id = ? ORDER BY created_at
                     """,
                     (group_id,),
                 ).fetchall()
-            return [dict(row) for row in rows]
+            scope_id = management_group_id
+            if scope_id is None and group_id is not None:
+                assignment = connection.execute(
+                    """
+                    SELECT management_group_id FROM management_group_members
+                    WHERE group_id = ?
+                    """,
+                    (group_id,),
+                ).fetchone()
+                scope_id = (
+                    int(assignment["management_group_id"])
+                    if assignment is not None
+                    else DEFAULT_MANAGEMENT_GROUP_ID
+                )
+            if scope_id is None:
+                global_rows = connection.execute(
+                    """
+                    SELECT * FROM management_group_forbidden_words
+                    ORDER BY management_group_id, created_at
+                    """
+                ).fetchall()
+            else:
+                global_rows = connection.execute(
+                    """
+                    SELECT * FROM management_group_forbidden_words
+                    WHERE management_group_id = ? ORDER BY created_at
+                    """,
+                    (scope_id,),
+                ).fetchall()
+            values = []
+            for row in local_rows:
+                value = dict(row)
+                value["management_group_id"] = None
+                values.append(value)
+            for row in global_rows:
+                value = dict(row)
+                value["id"] = -int(value["id"])
+                value["group_id"] = 0
+                values.append(value)
+            return values
 
         return await self._read(select)
 
@@ -1114,7 +1580,40 @@ class Database:
         word: str,
         normalized_word: str,
         added_by: int,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
     ) -> int:
+        if group_id == 0:
+            def upsert_global(connection: sqlite3.Connection) -> int:
+                connection.execute(
+                    """
+                    INSERT INTO management_group_forbidden_words(
+                        management_group_id, word, normalized_word,
+                        added_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(management_group_id, normalized_word)
+                    DO UPDATE SET word = excluded.word,
+                                  added_by = excluded.added_by,
+                                  created_at = excluded.created_at
+                    """,
+                    (
+                        management_group_id,
+                        word,
+                        normalized_word,
+                        added_by,
+                        int(time.time()),
+                    ),
+                )
+                row = connection.execute(
+                    """
+                    SELECT id FROM management_group_forbidden_words
+                    WHERE management_group_id = ? AND normalized_word = ?
+                    """,
+                    (management_group_id, normalized_word),
+                ).fetchone()
+                return int(row["id"])
+
+            return await self._write(upsert_global)
+
         def insert(connection: sqlite3.Connection) -> int:
             cursor = connection.execute(
                 """
@@ -1143,19 +1642,56 @@ class Database:
         group_id: int,
         normalized_word: str,
         everywhere: bool = False,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
     ) -> int:
         def delete(connection: sqlite3.Connection) -> int:
             if everywhere:
-                cursor = connection.execute(
-                    "DELETE FROM forbidden_words WHERE normalized_word = ?",
-                    (normalized_word,),
-                )
-            else:
-                cursor = connection.execute(
-                    "DELETE FROM forbidden_words WHERE group_id = ? AND normalized_word = ?",
-                    (group_id, normalized_word),
-                )
-            return cursor.rowcount
+                if management_group_id == DEFAULT_MANAGEMENT_GROUP_ID:
+                    local = connection.execute(
+                        """
+                        DELETE FROM forbidden_words
+                        WHERE normalized_word = ?
+                          AND group_id NOT IN (
+                              SELECT group_id FROM management_group_members
+                          )
+                        """,
+                        (normalized_word,),
+                    ).rowcount
+                else:
+                    local = connection.execute(
+                        """
+                        DELETE FROM forbidden_words
+                        WHERE normalized_word = ?
+                          AND group_id IN (
+                              SELECT group_id FROM management_group_members
+                              WHERE management_group_id = ?
+                          )
+                        """,
+                        (normalized_word, management_group_id),
+                    ).rowcount
+                global_count = connection.execute(
+                    """
+                    DELETE FROM management_group_forbidden_words
+                    WHERE management_group_id = ? AND normalized_word = ?
+                    """,
+                    (management_group_id, normalized_word),
+                ).rowcount
+                return local + global_count
+            if group_id == 0:
+                return connection.execute(
+                    """
+                    DELETE FROM management_group_forbidden_words
+                    WHERE management_group_id = ? AND normalized_word = ?
+                    """,
+                    (management_group_id, normalized_word),
+                ).rowcount
+            return connection.execute(
+                """
+                DELETE FROM forbidden_words
+                WHERE group_id = ? AND normalized_word = ?
+                """,
+                (group_id, normalized_word),
+            ).rowcount
 
         return await self._write(delete)
 
@@ -1621,18 +2157,40 @@ class Database:
 
         return await self._write(delete)
 
-    async def get_global_settings(self) -> dict[str, Any]:
+    async def get_global_settings(
+        self,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+    ) -> dict[str, Any]:
         def select(connection: sqlite3.Connection) -> dict[str, Any]:
             row = connection.execute(
-                "SELECT * FROM global_settings WHERE id = 1"
+                """
+                SELECT * FROM management_group_settings
+                WHERE management_group_id = ?
+                """,
+                (management_group_id,),
             ).fetchone()
             if row is None:
-                raise RuntimeError("global_settings row is missing")
+                raise RuntimeError("management_group_settings row is missing")
             return dict(row)
 
         return await self._read(select)
 
-    async def update_global_settings(self, **values: Any) -> None:
+    async def list_global_settings(self) -> dict[int, dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+            return {
+                int(row["management_group_id"]): dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM management_group_settings"
+                )
+            }
+
+        return await self._read(select)
+
+    async def update_global_settings(
+        self,
+        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
+        **values: Any,
+    ) -> None:
         allowed = {
             "forbidden_sync_enabled",
             "welcome_text",
@@ -1650,8 +2208,12 @@ class Database:
 
         def update(connection: sqlite3.Connection) -> None:
             connection.execute(
-                f"UPDATE global_settings SET {assignments}, updated_at = ? WHERE id = 1",
-                parameters,
+                f"""
+                UPDATE management_group_settings
+                SET {assignments}, updated_at = ?
+                WHERE management_group_id = ?
+                """,
+                (*parameters, management_group_id),
             )
 
         await self._write(update)
@@ -1661,6 +2223,8 @@ class Database:
             "messages", "analysis_reports", "group_snapshots",
             "member_snapshots", "audit_logs", "violations",
             "global_blacklist", "forbidden_words",
+            "management_groups", "management_group_members",
+            "management_group_blacklist", "management_group_forbidden_words",
         )
 
         def select(connection: sqlite3.Connection) -> dict[str, int]:

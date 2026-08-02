@@ -25,7 +25,11 @@ nonebot.init(
     recall_max_messages=100,
 )
 
-from plugins.manager_suite.database import Database, plugin_config
+from plugins.manager_suite.database import (
+    DEFAULT_MANAGEMENT_GROUP_ID,
+    Database,
+    plugin_config,
+)
 from plugins.manager_suite.config import Config
 from plugins.manager_suite.interaction import (
     COMMAND_SPECS,
@@ -44,7 +48,10 @@ from plugins.manager_suite.locks import lock_group, unlock_expired_groups
 from plugins.manager_suite.management import (
     confirmations,
     execute_confirmation,
+    handle_global_forbidden_words,
+    handle_global_welcome,
     handle_join_verification,
+    handle_management_groups,
     handle_mute,
     handle_recall,
     handle_warn,
@@ -58,6 +65,8 @@ from plugins.manager_suite.member_stats import (
     monitor_capacity,
 )
 from plugins.manager_suite.policy import (
+    ManagementGroupPolicy,
+    PolicyCache,
     PolicySnapshot,
     handle_forbidden_message,
     handle_join_request,
@@ -65,7 +74,7 @@ from plugins.manager_suite.policy import (
     normalize_forbidden_text,
     policy_cache,
 )
-from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.permissions import permissions, target_group_ids
 from plugins.manager_suite.verification import (
     cancel_group_verifications,
     generate_arithmetic_question,
@@ -84,6 +93,30 @@ def get_spec(word: str, scope: str = "group"):
         spec
         for spec in COMMAND_SPECS
         if spec.word == word and spec.scope == scope
+    )
+
+
+def make_policy_snapshot(
+    *,
+    blacklist: frozenset[int] = frozenset(),
+    words: tuple[tuple[int, int, int | None, str], ...] = (),
+    welcome_text: str = "",
+    welcome_enabled: bool = False,
+    entry_alert_enabled: bool = False,
+) -> PolicySnapshot:
+    return PolicySnapshot(
+        blacklists={DEFAULT_MANAGEMENT_GROUP_ID: blacklist},
+        words=words,
+        whitelist=frozenset(),
+        settings={
+            DEFAULT_MANAGEMENT_GROUP_ID: ManagementGroupPolicy(
+                forbidden_sync_enabled=False,
+                welcome_text=welcome_text,
+                welcome_enabled=welcome_enabled,
+                entry_alert_enabled=entry_alert_enabled,
+            )
+        },
+        assignments={},
     )
 
 
@@ -300,6 +333,11 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 "detection_whitelist",
                 "group_locks",
                 "global_settings",
+                "management_groups",
+                "management_group_members",
+                "management_group_settings",
+                "management_group_blacklist",
+                "management_group_forbidden_words",
                 "join_verification_settings",
                 "join_verification_questions",
                 "join_verification_challenges",
@@ -420,6 +458,115 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         settings = await self.database.get_global_settings()
         self.assertEqual(settings["welcome_text"], "欢迎")
         self.assertEqual(settings["entry_alert_enabled"], 1)
+
+    async def test_management_groups_isolate_project_policies(self) -> None:
+        project_a = await self.database.create_management_group("项目A", 100)
+        project_b = await self.database.create_management_group("项目B", 100)
+        await self.database.set_group_management_group(
+            group_id=2101,
+            management_group_id=project_a,
+            actor_id=100,
+        )
+        await self.database.set_group_management_group(
+            group_id=2102,
+            management_group_id=project_b,
+            actor_id=100,
+        )
+        self.assertEqual(
+            await self.database.list_management_group_assignments(),
+            {2101: project_a, 2102: project_b},
+        )
+
+        await self.database.update_global_settings(
+            project_a,
+            forbidden_sync_enabled=True,
+            welcome_text="欢迎来到 A",
+            welcome_enabled=True,
+        )
+        settings_a = await self.database.get_global_settings(project_a)
+        settings_b = await self.database.get_global_settings(project_b)
+        self.assertEqual(settings_a["welcome_text"], "欢迎来到 A")
+        self.assertEqual(settings_b["welcome_text"], "")
+        self.assertEqual(settings_b["forbidden_sync_enabled"], 0)
+
+        await self.database.add_blacklist(
+            300,
+            "仅项目 A",
+            100,
+            management_group_id=project_a,
+        )
+        self.assertEqual(await self.database.get_blacklist_ids(project_a), {300})
+        self.assertEqual(await self.database.get_blacklist_ids(project_b), set())
+
+        await self.database.add_forbidden_word(
+            group_id=0,
+            word="广告",
+            normalized_word="广告",
+            added_by=100,
+            management_group_id=project_a,
+        )
+        await self.database.add_forbidden_word(
+            group_id=0,
+            word="测试",
+            normalized_word="测试",
+            added_by=100,
+            management_group_id=project_b,
+        )
+        words_a = await self.database.list_forbidden_words(2101)
+        words_b = await self.database.list_forbidden_words(2102)
+        self.assertEqual({row["word"] for row in words_a}, {"广告"})
+        self.assertEqual({row["word"] for row in words_b}, {"测试"})
+
+        for group_id in (2101, 2102):
+            await self.database.add_forbidden_word(
+                group_id=group_id,
+                word="共享",
+                normalized_word="共享",
+                added_by=100,
+            )
+        for management_group_id in (project_a, project_b):
+            await self.database.add_forbidden_word(
+                group_id=0,
+                word="共享",
+                normalized_word="共享",
+                added_by=100,
+                management_group_id=management_group_id,
+            )
+        deleted = await self.database.delete_forbidden_word(
+            group_id=2101,
+            normalized_word="共享",
+            everywhere=True,
+            management_group_id=project_a,
+        )
+        self.assertEqual(deleted, 2)
+        self.assertNotIn(
+            "共享",
+            {row["word"] for row in await self.database.list_forbidden_words(2101)},
+        )
+        self.assertIn(
+            "共享",
+            {row["word"] for row in await self.database.list_forbidden_words(2102)},
+        )
+
+        await self.database.set_website_entry_group(
+            2101,
+            management_group_id=project_a,
+        )
+        await self.database.set_website_entry_group(
+            2102,
+            management_group_id=project_b,
+        )
+        self.assertEqual(await self.database.get_website_entry_group(project_a), 2101)
+        self.assertEqual(await self.database.get_website_entry_group(project_b), 2102)
+
+        with self.assertRaises(ValueError):
+            await self.database.delete_management_group(project_a)
+        await self.database.set_group_management_group(
+            group_id=2101,
+            management_group_id=DEFAULT_MANAGEMENT_GROUP_ID,
+            actor_id=100,
+        )
+        self.assertTrue(await self.database.delete_management_group(project_a))
 
     async def test_join_verification_storage_and_state_transition(self) -> None:
         setting = await self.database.get_verification_setting(20)
@@ -586,6 +733,64 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message, "保留消息")
         self.assertEqual(actions, ["member_scan"])
         self.assertEqual(setting, (480, 1))
+        self.assertEqual(await migrated.get_website_entry_group(), 20)
+
+    async def test_v5_migrates_global_policies_to_default_management_group(self) -> None:
+        path = Path(self.temp_directory.name) / "v4.sqlite3"
+        database = Database(path)
+        await database.initialize()
+        with closing(sqlite3.connect(path)) as connection:
+            connection.executescript(
+                """
+                DELETE FROM schema_migrations
+                WHERE version = '0005_management_groups';
+                DROP TABLE management_group_forbidden_words;
+                DROP TABLE management_group_blacklist;
+                DROP TABLE management_group_settings;
+                DROP TABLE management_group_members;
+                DROP TABLE management_groups;
+                UPDATE global_settings
+                SET forbidden_sync_enabled = 1,
+                    welcome_text = '旧欢迎',
+                    welcome_enabled = 1,
+                    entry_alert_enabled = 1,
+                    updated_at = 123;
+                INSERT INTO global_blacklist(
+                    user_id, reason, added_by, created_at
+                ) VALUES (300, '旧黑名单', 100, 123);
+                INSERT INTO forbidden_words(
+                    group_id, word, normalized_word, added_by, created_at
+                ) VALUES (0, '旧违禁词', '旧违禁词', 100, 123);
+                """
+            )
+
+        migrated = Database(path)
+        await migrated.initialize()
+        settings = await migrated.get_global_settings()
+        self.assertEqual(settings["welcome_text"], "旧欢迎")
+        self.assertEqual(settings["forbidden_sync_enabled"], 1)
+        self.assertEqual(await migrated.get_blacklist_ids(), {300})
+        self.assertEqual(
+            {
+                row["word"]
+                for row in await migrated.list_forbidden_words(
+                    management_group_id=DEFAULT_MANAGEMENT_GROUP_ID
+                )
+                if row["group_id"] == 0
+            },
+            {"旧违禁词"},
+        )
+        with closing(sqlite3.connect(path)) as connection:
+            self.assertEqual(
+                connection.execute("SELECT COUNT(*) FROM global_blacklist").fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                connection.execute(
+                    "SELECT COUNT(*) FROM forbidden_words WHERE group_id = 0"
+                ).fetchone()[0],
+                0,
+            )
 
     async def test_sqlite_connections_are_closed(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
@@ -980,15 +1185,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.old_super_admins = permissions._super_admins
         self.old_aliases = permissions._aliases
         policy_cache._initialized = True
-        policy_cache.snapshot = PolicySnapshot(
-            blacklist=frozenset(),
-            words=(),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
-            welcome_text="",
-            welcome_enabled=False,
-            entry_alert_enabled=False,
-        )
+        policy_cache.snapshot = make_policy_snapshot()
         permissions._initialized = True
         permissions._super_admins = frozenset(plugin_config.super_admin_user_ids)
         permissions._aliases = {"二群": 2102}
@@ -1267,14 +1464,9 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
                 to_state="passing",
             )
         )
-        policy_cache.snapshot = PolicySnapshot(
-            blacklist=frozenset(),
-            words=(),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
+        policy_cache.snapshot = make_policy_snapshot(
             welcome_text="欢迎",
             welcome_enabled=True,
-            entry_alert_enabled=False,
         )
         self.assertEqual(await cancel_group_verifications(self.bot, 2101), 1)
         self.assertEqual(len(self.bot.group_messages), 1)
@@ -1341,6 +1533,155 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(setting["timeout_seconds"], 300)
 
 
+class ManagementGroupPolicyTests(unittest.TestCase):
+    def test_target_group_ids_filter_by_management_group(self) -> None:
+        with patch.object(
+            permissions,
+            "_management_group_assignments",
+            {2101: 2, 2102: 3},
+        ):
+            self.assertEqual(target_group_ids(), {2101, 2102})
+            self.assertEqual(target_group_ids(2), {2101})
+            self.assertEqual(target_group_ids(3), {2102})
+
+    def test_blacklist_words_and_settings_are_isolated_by_management_group(self) -> None:
+        cache = PolicyCache()
+        cache.snapshot = PolicySnapshot(
+            blacklists={2: frozenset({30}), 3: frozenset({40})},
+            words=(
+                (1, 0, 2, "广告"),
+                (2, 0, 3, "测试"),
+                (3, 2101, None, "本群"),
+            ),
+            whitelist=frozenset(),
+            settings={
+                2: ManagementGroupPolicy(True, "欢迎 A", True, False),
+                3: ManagementGroupPolicy(False, "欢迎 B", False, True),
+            },
+            assignments={2101: 2, 2102: 3},
+        )
+
+        self.assertEqual(cache.snapshot.blacklist_for(2101), frozenset({30}))
+        self.assertEqual(cache.snapshot.blacklist_for(2102), frozenset({40}))
+        self.assertEqual(cache.matching_rule_ids(2101, "广告和本群"), [1, 3])
+        self.assertEqual(cache.matching_rule_ids(2102, "广告和本群"), [])
+        self.assertEqual(cache.matching_rule_ids(2102, "测试"), [2])
+        self.assertEqual(cache.snapshot.settings_for(2101).welcome_text, "欢迎 A")
+        self.assertFalse(cache.snapshot.settings_for(2102).welcome_enabled)
+
+
+class ManagementGroupCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "test.sqlite3")
+        await self.database.initialize()
+        self.project_a = await self.database.create_management_group("项目A", 2001)
+
+    async def asyncTearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def context(self, command_text: str, operation_id: str) -> CommandContext:
+        parsed = parse_flat_command(
+            command_text,
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        return CommandContext(
+            bot_id=99,
+            chat_group_id=1000,
+            actor_id=2001,
+            actor_role="super_admin",
+            command=parsed,
+            target_group_id=None,
+            operation_id=operation_id,
+        )
+
+    async def test_scoped_global_commands_write_only_selected_project(self) -> None:
+        bot = SimpleNamespace()
+        event = SimpleNamespace()
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch.object(policy_cache, "safe_refresh", AsyncMock()) as refresh,
+        ):
+            result = await handle_global_forbidden_words(
+                bot,
+                event,
+                self.context("全局违禁词 项目A + 广告", "WORD-A"),
+            )
+            self.assertIn("项目A", result)
+            refresh.assert_awaited_once_with(bot)
+            await handle_global_welcome(
+                bot,
+                event,
+                self.context("全局欢迎 项目A 欢迎加入 A", "WELCOME-A"),
+            )
+
+        project_words = await self.database.list_forbidden_words(
+            management_group_id=self.project_a
+        )
+        default_words = await self.database.list_forbidden_words(
+            management_group_id=DEFAULT_MANAGEMENT_GROUP_ID
+        )
+        self.assertEqual(
+            {row["word"] for row in project_words if row["group_id"] == 0},
+            {"广告"},
+        )
+        self.assertFalse(
+            [row for row in default_words if row["group_id"] == 0]
+        )
+        self.assertEqual(
+            (await self.database.get_global_settings(self.project_a))["welcome_text"],
+            "欢迎加入 A",
+        )
+        self.assertEqual(
+            (
+                await self.database.get_global_settings(
+                    DEFAULT_MANAGEMENT_GROUP_ID
+                )
+            )["welcome_text"],
+            "",
+        )
+
+    async def test_management_group_commands_create_and_assign_group(self) -> None:
+        bot = SimpleNamespace()
+        event = SimpleNamespace()
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch.object(policy_cache, "safe_refresh", AsyncMock()),
+            patch.object(
+                permissions,
+                "refresh_management_groups",
+                AsyncMock(),
+            ),
+            patch.object(
+                permissions,
+                "alias_map",
+                AsyncMock(return_value={}),
+            ),
+        ):
+            created = await handle_management_groups(
+                bot,
+                event,
+                self.context("管理分组 新建 项目C", "GROUP-CREATE"),
+            )
+            assigned = await handle_management_groups(
+                bot,
+                event,
+                self.context("管理分组 加群 项目C 2101", "GROUP-ASSIGN"),
+            )
+
+        project_c = await self.database.get_management_group_by_name("项目C")
+        assert project_c is not None
+        self.assertIn("已新建", created)
+        self.assertIn("2101", assigned)
+        self.assertEqual(
+            await self.database.management_group_for_group(2101),
+            int(project_c["id"]),
+        )
+
+
 class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temp_directory = tempfile.TemporaryDirectory()
@@ -1394,14 +1735,8 @@ class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
             segments_json="[]",
         )
         policy_cache._initialized = True
-        policy_cache.snapshot = PolicySnapshot(
-            blacklist=frozenset(),
-            words=((1, 2101, "广告"),),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
-            welcome_text="",
-            welcome_enabled=False,
-            entry_alert_enabled=False,
+        policy_cache.snapshot = make_policy_snapshot(
+            words=((1, 2101, None, "广告"),),
         )
         event = SimpleNamespace(
             data=SimpleNamespace(
@@ -1434,14 +1769,10 @@ class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.reason = reason
 
         policy_cache._initialized = True
-        policy_cache.snapshot = PolicySnapshot(
+        policy_cache.snapshot = make_policy_snapshot(
             blacklist=frozenset({30}),
-            words=(),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
             welcome_text="欢迎",
             welcome_enabled=True,
-            entry_alert_enabled=False,
         )
         event = Event()
         bot = SimpleNamespace(self_id="99")
@@ -1465,14 +1796,10 @@ class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.messages.append(kwargs)
 
         policy_cache._initialized = True
-        policy_cache.snapshot = PolicySnapshot(
+        policy_cache.snapshot = make_policy_snapshot(
             blacklist=frozenset({30}),
-            words=(),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
             welcome_text="欢迎新人",
             welcome_enabled=True,
-            entry_alert_enabled=False,
         )
         bot = Bot()
         await handle_member_increase(
@@ -1481,14 +1808,9 @@ class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bot.kicks[0]["reject_add_request"], True)
         self.assertEqual(bot.messages, [])
 
-        policy_cache.snapshot = PolicySnapshot(
-            blacklist=frozenset(),
-            words=(),
-            whitelist=frozenset(),
-            forbidden_sync_enabled=False,
+        policy_cache.snapshot = make_policy_snapshot(
             welcome_text="欢迎新人",
             welcome_enabled=True,
-            entry_alert_enabled=False,
         )
         await handle_member_increase(
             bot, SimpleNamespace(data=SimpleNamespace(group_id=2101, user_id=31))

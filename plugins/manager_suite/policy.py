@@ -16,7 +16,7 @@ from nonebot.adapters.milky.event import (
 )
 from nonebot.adapters.milky.message import MessageSegment
 
-from .database import plugin_config, store
+from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import new_operation_id
 from .permissions import permissions, target_group_ids
 
@@ -32,47 +32,77 @@ def normalize_forbidden_text(value: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
-class PolicySnapshot:
-    blacklist: frozenset[int]
-    words: tuple[tuple[int, int, str], ...]
-    whitelist: frozenset[tuple[int, int]]
+class ManagementGroupPolicy:
     forbidden_sync_enabled: bool
     welcome_text: str
     welcome_enabled: bool
     entry_alert_enabled: bool
 
 
+@dataclass(frozen=True, slots=True)
+class PolicySnapshot:
+    blacklists: dict[int, frozenset[int]]
+    words: tuple[tuple[int, int, int | None, str], ...]
+    whitelist: frozenset[tuple[int, int]]
+    settings: dict[int, ManagementGroupPolicy]
+    assignments: dict[int, int]
+
+    def management_group_id_for(self, group_id: int) -> int:
+        return self.assignments.get(group_id, DEFAULT_MANAGEMENT_GROUP_ID)
+
+    def blacklist_for(self, group_id: int) -> frozenset[int]:
+        return self.blacklists.get(self.management_group_id_for(group_id), frozenset())
+
+    def settings_for(self, group_id: int) -> ManagementGroupPolicy:
+        return self.settings.get(
+            self.management_group_id_for(group_id),
+            ManagementGroupPolicy(False, "", False, False),
+        )
+
+
 class PolicyCache:
     def __init__(self) -> None:
         self.snapshot = PolicySnapshot(
-            frozenset(), (), frozenset(), False, "", False, False
+            {}, (), frozenset(), {}, {}
         )
         self._lock = asyncio.Lock()
         self._initialized = False
 
     async def refresh(self) -> None:
         async with self._lock:
-            blacklist, words, whitelist, settings = await asyncio.gather(
-                store.get_blacklist_ids(),
+            blacklists, words, whitelist, settings, assignments = await asyncio.gather(
+                store.list_blacklist_ids_by_management_group(),
                 store.list_forbidden_words(),
                 store.get_whitelist_pairs(),
-                store.get_global_settings(),
+                store.list_global_settings(),
+                store.list_management_group_assignments(),
             )
             self.snapshot = PolicySnapshot(
-                blacklist=frozenset(blacklist),
+                blacklists=blacklists,
                 words=tuple(
                     (
                         int(row["id"]),
                         int(row["group_id"]),
+                        (
+                            int(row["management_group_id"])
+                            if row["management_group_id"] is not None
+                            else None
+                        ),
                         str(row["normalized_word"]),
                     )
                     for row in words
                 ),
                 whitelist=frozenset(whitelist),
-                forbidden_sync_enabled=bool(settings["forbidden_sync_enabled"]),
-                welcome_text=str(settings["welcome_text"]),
-                welcome_enabled=bool(settings["welcome_enabled"]),
-                entry_alert_enabled=bool(settings["entry_alert_enabled"]),
+                settings={
+                    management_group_id: ManagementGroupPolicy(
+                        forbidden_sync_enabled=bool(value["forbidden_sync_enabled"]),
+                        welcome_text=str(value["welcome_text"]),
+                        welcome_enabled=bool(value["welcome_enabled"]),
+                        entry_alert_enabled=bool(value["entry_alert_enabled"]),
+                    )
+                    for management_group_id, value in settings.items()
+                },
+                assignments=assignments,
             )
             self._initialized = True
 
@@ -92,10 +122,19 @@ class PolicyCache:
         normalized = normalize_forbidden_text(plaintext)
         if not normalized:
             return []
+        management_group_id = self.snapshot.management_group_id_for(group_id)
         return [
             rule_id
-            for rule_id, scope, word in self.snapshot.words
-            if scope in {0, group_id} and word and word in normalized
+            for rule_id, scope, rule_management_group_id, word in self.snapshot.words
+            if (
+                scope == group_id
+                or (
+                    scope == 0
+                    and rule_management_group_id == management_group_id
+                )
+            )
+            and word
+            and word in normalized
         ]
 
 
@@ -214,7 +253,7 @@ async def handle_join_request(bot: Bot, event: GroupJoinRequestEvent) -> None:
     if group_id not in target_group_ids():
         return
     await policy_cache.ensure_initialized()
-    if user_id not in policy_cache.snapshot.blacklist:
+    if user_id not in policy_cache.snapshot.blacklist_for(group_id):
         return
     await _reject_blacklisted_request(bot, event, group_id, user_id, "join_request")
 
@@ -229,7 +268,7 @@ async def handle_invited_request(
     if group_id not in target_group_ids():
         return
     await policy_cache.ensure_initialized()
-    if user_id not in policy_cache.snapshot.blacklist:
+    if user_id not in policy_cache.snapshot.blacklist_for(group_id):
         return
     await _reject_blacklisted_request(
         bot, event, group_id, user_id, "invited_join_request"
@@ -246,7 +285,7 @@ async def _reject_blacklisted_request(
     operation_id = new_operation_id()
     outcome = "success"
     try:
-        await event.reject("该账号在全局黑名单中")
+        await event.reject("该账号在本项目分组黑名单中")
     except Exception as error:
         outcome = "platform_failure"
         detail = f"type={request_type};error={type(error).__name__}"
@@ -268,18 +307,19 @@ async def _reject_blacklisted_request(
 
 async def send_welcome(bot: Bot, group_id: int, user_id: int) -> None:
     await policy_cache.ensure_initialized()
-    if not policy_cache.snapshot.welcome_enabled or not policy_cache.snapshot.welcome_text:
+    settings = policy_cache.snapshot.settings_for(group_id)
+    if not settings.welcome_enabled or not settings.welcome_text:
         return
     try:
         await bot.send_group_message(
             group_id=group_id,
             message=[
                 MessageSegment.mention(user_id),
-                MessageSegment.text(f" {policy_cache.snapshot.welcome_text}"),
+                MessageSegment.text(f" {settings.welcome_text}"),
             ],
         )
     except Exception as error:
-        logger.exception("发送全局欢迎语失败：group_id={}, user_id={}", group_id, user_id)
+        logger.exception("发送分组欢迎语失败：group_id={}, user_id={}", group_id, user_id)
         await _safe_auto_audit(
             bot,
             operation_id=new_operation_id(),
@@ -300,7 +340,7 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
     if group_id not in target_group_ids():
         return
     await policy_cache.ensure_initialized()
-    if user_id in policy_cache.snapshot.blacklist:
+    if user_id in policy_cache.snapshot.blacklist_for(group_id):
         try:
             await bot.kick_group_member(
                 group_id=group_id,
@@ -332,7 +372,7 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
     if not verification_started:
         await send_welcome(bot, group_id, user_id)
 
-    if policy_cache.snapshot.entry_alert_enabled:
+    if policy_cache.snapshot.settings_for(group_id).entry_alert_enabled:
         from .member_stats import monitor_capacity
 
         await monitor_capacity(bot, requested_group_id=group_id)

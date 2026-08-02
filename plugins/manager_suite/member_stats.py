@@ -9,7 +9,7 @@ from typing import Any
 from nonebot import get_bots, get_driver, logger
 from nonebot.adapters.milky import Bot
 
-from .database import plugin_config, store
+from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import new_operation_id
 from .notifications import send_admin_alert
 from .permissions import permissions, target_group_ids
@@ -358,20 +358,27 @@ async def resolve_capacity_threshold(group: Any) -> int:
 async def build_switch_advice(
     bot: Bot,
     requested_entry_group_id: int | None = None,
+    *,
+    management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
 ) -> str:
     all_groups = await bot.get_group_list(no_cache=True)
     groups = [
         group
         for group in all_groups
-        if int(group.group_id) in target_group_ids()
+        if int(group.group_id) in target_group_ids(management_group_id)
     ]
     if not groups:
         raise ValueError("Bot 当前没有获取到任何受管群信息。")
 
     entry_group_id = requested_entry_group_id
     if entry_group_id is None:
-        entry_group_id = await store.get_website_entry_group()
-    if entry_group_id is None:
+        entry_group_id = await store.get_website_entry_group(management_group_id)
+    if (
+        entry_group_id is None
+        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
+        and plugin_config.website_entry_group_id
+        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
+    ):
         entry_group_id = plugin_config.website_entry_group_id
     if entry_group_id is None:
         raise ValueError(
@@ -442,14 +449,29 @@ async def build_switch_advice(
 async def monitor_capacity(
     bot: Bot,
     requested_group_id: int | None = None,
+    *,
+    management_group_id: int | None = None,
 ) -> None:
-    global_setting = await store.get_global_settings()
+    scope_id = management_group_id
+    if scope_id is None and requested_group_id is not None:
+        scope_id = await store.management_group_for_group(requested_group_id)
+    if scope_id is None:
+        scope_id = DEFAULT_MANAGEMENT_GROUP_ID
+    global_setting = await store.get_global_settings(scope_id)
     if not bool(global_setting["entry_alert_enabled"]):
         return
-    entry_group_id = await store.get_website_entry_group()
-    if entry_group_id is None:
+    entry_group_id = await store.get_website_entry_group(scope_id)
+    if (
+        entry_group_id is None
+        and scope_id == DEFAULT_MANAGEMENT_GROUP_ID
+        and plugin_config.website_entry_group_id
+        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
+    ):
         entry_group_id = plugin_config.website_entry_group_id
-    if entry_group_id is None or entry_group_id not in target_group_ids():
+    if (
+        entry_group_id is None
+        or entry_group_id not in target_group_ids(scope_id)
+    ):
         return
     if requested_group_id is not None and requested_group_id != entry_group_id:
         return
@@ -644,7 +666,11 @@ async def member_monitor_loop() -> None:
 
         bot = bots[0]
         try:
-            await monitor_capacity(bot)
+            for management_group in await store.list_management_groups():
+                await monitor_capacity(
+                    bot,
+                    management_group_id=int(management_group["id"]),
+                )
             await run_full_member_scan(bot)
             await run_automatic_cleanups(bot)
         except Exception:

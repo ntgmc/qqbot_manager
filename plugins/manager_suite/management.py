@@ -10,7 +10,12 @@ from nonebot import logger
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import MessageEvent
 
-from .database import plugin_config, store
+from .database import (
+    DEFAULT_MANAGEMENT_GROUP_ID,
+    DEFAULT_MANAGEMENT_GROUP_NAME,
+    plugin_config,
+    store,
+)
 from .interaction import (
     CommandContext,
     ConfirmationDraft,
@@ -68,6 +73,62 @@ def _parse_int(
     if number < minimum or number > maximum:
         raise InputError(f"{name}必须在 {minimum}–{maximum} 之间。", example=example)
     return number
+
+
+async def _split_management_scope(
+    value: str,
+) -> tuple[dict[str, Any], str]:
+    text = value.strip()
+    head, separator, remainder = text.partition(" ")
+    if head:
+        selected = await store.get_management_group_by_name(head)
+        if selected is not None:
+            return selected, remainder.strip() if separator else ""
+    default = await store.get_management_group(DEFAULT_MANAGEMENT_GROUP_ID)
+    if default is None:
+        raise PlatformFailure("默认管理分组不存在。")
+    return default, text
+
+
+def _management_group_targets(management_group_id: int) -> set[int]:
+    return target_group_ids(management_group_id)
+
+
+def _validate_management_group_name(value: str) -> str:
+    name = value.strip()
+    reserved = {DEFAULT_MANAGEMENT_GROUP_NAME, "新建", "删除", "加群", "移群", "开", "关", "+", "-"}
+    if (
+        not name
+        or len(name) > 20
+        or any(character.isspace() for character in name)
+        or name.isdecimal()
+        or name in reserved
+    ):
+        raise InputError("分组名须为 1–20 个无空白非纯数字字符，且不能使用保留词。")
+    return name
+
+
+async def _resolve_managed_group_token(token: str) -> int:
+    if token.isdecimal():
+        group_id = int(token)
+    else:
+        group_id = (await permissions.alias_map()).get(token, 0)
+    if group_id not in target_group_ids():
+        raise InputError("群别名或群号不在受管目标群中。")
+    return group_id
+
+
+async def _entry_group_for_target(group_id: int) -> tuple[int, int | None]:
+    management_group_id = await store.management_group_for_group(group_id)
+    entry_group_id = await store.get_website_entry_group(management_group_id)
+    if (
+        entry_group_id is None
+        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
+        and plugin_config.website_entry_group_id
+        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
+    ):
+        entry_group_id = plugin_config.website_entry_group_id
+    return management_group_id, entry_group_id
 
 
 def _member_target(
@@ -466,11 +527,25 @@ async def handle_kick(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
 async def handle_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     user_id, reason = _member_target(ctx, allow_remainder=True)
     await _validate_target(bot, ctx, user_id)
+    management_group_id = await store.management_group_for_group(
+        int(ctx.target_group_id)
+    )
+    management_group = await store.get_management_group(management_group_id)
+    management_group_name = (
+        str(management_group["name"])
+        if management_group is not None
+        else DEFAULT_MANAGEMENT_GROUP_NAME
+    )
     return await _save_draft(
         ctx,
         action="blacklist_add",
-        payload={"command": ctx.command, "reason": reason or "未填写原因"},
-        prompt=f"将全局拉黑 {user_id} 并尝试从全部目标群踢出",
+        payload={
+            "command": ctx.command,
+            "reason": reason or "未填写原因",
+            "management_group_id": management_group_id,
+            "management_group_name": management_group_name,
+        },
+        prompt=f"将在分组 {management_group_name} 拉黑 {user_id} 并尝试从组内群踢出",
     )
 
 
@@ -598,21 +673,29 @@ async def handle_forbidden_words(bot: Bot, event: MessageEvent, ctx: CommandCont
     if not normalized:
         raise InputError("违禁词归一化后不能为空。")
     await policy_cache.ensure_initialized()
+    target_group_id = int(ctx.target_group_id)
+    management_group_id = policy_cache.snapshot.management_group_id_for(
+        target_group_id
+    )
+    sync_enabled = policy_cache.snapshot.settings_for(
+        target_group_id
+    ).forbidden_sync_enabled
     await _start_write(ctx)
     if operator == "+":
-        scope = 0 if policy_cache.snapshot.forbidden_sync_enabled else int(ctx.target_group_id)
+        scope = 0 if sync_enabled else target_group_id
         await store.add_forbidden_word(
             group_id=scope,
             word=word,
             normalized_word=normalized,
             added_by=ctx.actor_id,
+            management_group_id=management_group_id,
         )
-        message = f"已添加{'全局' if scope == 0 else '本群'}违禁词：{word}"
+        message = f"已添加{'分组' if scope == 0 else '本群'}违禁词：{word}"
     else:
         deleted = await store.delete_forbidden_word(
-            group_id=int(ctx.target_group_id),
+            group_id=0 if sync_enabled else target_group_id,
             normalized_word=normalized,
-            everywhere=policy_cache.snapshot.forbidden_sync_enabled,
+            management_group_id=management_group_id,
         )
         message = f"已删除违禁词：{word}（{deleted} 条规则）"
     await policy_cache.safe_refresh(bot)
@@ -753,9 +836,7 @@ async def handle_status(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
     setting = await store.get_group_setting(int(ctx.target_group_id))
     last_scan = await store.latest_member_snapshot_at(int(ctx.target_group_id))
-    entry = await store.get_website_entry_group()
-    if entry is None:
-        entry = plugin_config.website_entry_group_id
+    _, entry = await _entry_group_for_target(int(ctx.target_group_id))
     threshold = setting["capacity_alert_threshold"] if setting else None
     auto = bool(setting and setting["auto_cleanup_enabled"])
     return (
@@ -859,9 +940,7 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
 async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
     setting = await store.get_group_setting(int(ctx.target_group_id))
-    entry = await store.get_website_entry_group()
-    if entry is None:
-        entry = plugin_config.website_entry_group_id
+    _, entry = await _entry_group_for_target(int(ctx.target_group_id))
     threshold = setting["capacity_alert_threshold"] if setting else None
     auto = bool(setting and setting["auto_cleanup_enabled"])
     days = int(
@@ -965,8 +1044,15 @@ async def handle_capacity(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     await _start_write(ctx)
     await store.set_capacity_threshold(int(ctx.target_group_id), threshold)
     await _finish_write(ctx, outcome="success", detail=f"threshold={threshold}")
-    if await store.get_website_entry_group() == int(ctx.target_group_id):
-        await monitor_capacity(bot, requested_group_id=int(ctx.target_group_id))
+    management_group_id, entry_group_id = await _entry_group_for_target(
+        int(ctx.target_group_id)
+    )
+    if entry_group_id == int(ctx.target_group_id):
+        await monitor_capacity(
+            bot,
+            requested_group_id=int(ctx.target_group_id),
+            management_group_id=management_group_id,
+        )
     return f"已设置容量阈值为 {threshold} 人"
 
 
@@ -1003,22 +1089,39 @@ async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
 
 
 async def handle_blacklist_remove(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
     user_id = _parse_int(value, name="QQ号", minimum=1, maximum=9_223_372_036_854_775_807, example="@Bot 解黑 123456789")
     ctx.target_user_id = user_id
     return await _save_draft(
         ctx,
         action="blacklist_remove",
-        payload={"command": ctx.command},
-        prompt=f"将从全局黑名单移除 {user_id}",
+        payload={
+            "command": ctx.command,
+            "management_group_id": int(management_group["id"]),
+            "management_group_name": str(management_group["name"]),
+        },
+        prompt=f"将从分组 {management_group['name']} 的黑名单移除 {user_id}",
     )
 
 
-async def _global_word_operation(ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
+async def _global_word_operation(bot: Bot, ctx: CommandContext) -> str:
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    management_group_id = int(management_group["id"])
     if not value:
-        rows = [row for row in await store.list_forbidden_words() if int(row["group_id"]) == 0]
-        return "全局违禁词：" + ("、".join(str(row["word"]) for row in rows) or "无")
+        rows = [
+            row
+            for row in await store.list_forbidden_words(
+                management_group_id=management_group_id
+            )
+            if int(row["group_id"]) == 0
+        ]
+        return f"分组 {management_group['name']} 统一违禁词：" + (
+            "、".join(str(row["word"]) for row in rows) or "无"
+        )
     operator, separator, word = value.partition(" ")
     if operator not in {"+", "-"} or not separator or not word.strip():
         raise InputError("全局违禁词格式无效。", example="@Bot 全局违禁词 + 广告")
@@ -1028,85 +1131,134 @@ async def _global_word_operation(ctx: CommandContext) -> str:
         raise InputError("违禁词归一化后不能为空。")
     await _start_write(ctx)
     if operator == "+":
-        await store.add_forbidden_word(group_id=0, word=word, normalized_word=normalized, added_by=ctx.actor_id)
-        result = f"已添加全局违禁词：{word}"
+        await store.add_forbidden_word(
+            group_id=0,
+            word=word,
+            normalized_word=normalized,
+            added_by=ctx.actor_id,
+            management_group_id=management_group_id,
+        )
+        result = f"已为分组 {management_group['name']} 添加统一违禁词：{word}"
     else:
-        deleted = await store.delete_forbidden_word(group_id=0, normalized_word=normalized)
-        result = f"已删除全局违禁词：{word}（{deleted} 条规则）"
+        deleted = await store.delete_forbidden_word(
+            group_id=0,
+            normalized_word=normalized,
+            management_group_id=management_group_id,
+        )
+        result = f"已删除分组统一违禁词：{word}（{deleted} 条规则）"
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success", detail=f"operation={operator};normalized_length={len(normalized)}")
     return result
 
 
 async def handle_global_forbidden_words(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    return await _global_word_operation(ctx)
+    return await _global_word_operation(bot, ctx)
 
 
 async def handle_global_sync(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
-    settings = await store.get_global_settings()
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    management_group_id = int(management_group["id"])
+    settings = await store.get_global_settings(management_group_id)
     if not value:
-        return f"全局违禁词同步：{'开' if settings['forbidden_sync_enabled'] else '关'}"
+        return f"分组 {management_group['name']} 违禁词同步：{'开' if settings['forbidden_sync_enabled'] else '关'}"
     if value not in {"开", "关"}:
         raise InputError("全局同步只接受“开”或“关”。")
     await _start_write(ctx)
-    await store.update_global_settings(forbidden_sync_enabled=value == "开")
+    await store.update_global_settings(
+        management_group_id,
+        forbidden_sync_enabled=value == "开",
+    )
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success", detail=f"enabled={value == '开'}")
-    return f"已{value}启全局违禁词同步" if value == "开" else "已关闭全局违禁词同步"
+    return (
+        f"已开启分组 {management_group['name']} 的违禁词同步"
+        if value == "开"
+        else f"已关闭分组 {management_group['name']} 的违禁词同步"
+    )
 
 
 async def handle_global_lock(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    minutes = _parse_int(ctx.command.arguments.strip(), name="锁群分钟数", minimum=1, maximum=1440, example="@Bot 全局锁群 5")
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    management_group_id = int(management_group["id"])
+    group_ids = _management_group_targets(management_group_id)
+    minutes = _parse_int(value, name="锁群分钟数", minimum=1, maximum=1440, example="@Bot 全局锁群 [分组] 5")
     return await _save_draft(
         ctx,
         action="global_lock",
-        payload={"command": ctx.command, "minutes": minutes},
-        prompt=f"将锁定全部 {len(target_group_ids())} 个目标群 {minutes} 分钟",
+        payload={
+            "command": ctx.command,
+            "minutes": minutes,
+            "management_group_id": management_group_id,
+            "management_group_name": str(management_group["name"]),
+        },
+        prompt=f"将锁定分组 {management_group['name']} 的 {len(group_ids)} 个目标群 {minutes} 分钟",
     )
 
 
 async def handle_global_unlock(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    if ctx.command.arguments.strip():
-        raise InputError("全局解锁不接受参数。")
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    if value:
+        raise InputError("全局解锁只接受可选分组名。")
+    group_ids = _management_group_targets(int(management_group["id"]))
     await _start_write(ctx)
-    result = await unlock_all_groups(bot)
+    result = await unlock_all_groups(bot, group_ids=group_ids)
     outcome = "success" if not result.failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"success={len(result.succeeded)};failed={len(result.failed)}")
-    return f"已全局解锁：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
+    return f"已解锁分组 {management_group['name']}：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
 
 
 async def handle_global_welcome(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
-    settings = await store.get_global_settings()
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    management_group_id = int(management_group["id"])
+    settings = await store.get_global_settings(management_group_id)
     if not value:
-        return f"全局欢迎：{'开' if settings['welcome_enabled'] else '关'}；正文：{settings['welcome_text'] or '未设置'}"
+        return f"分组 {management_group['name']} 欢迎语：{'开' if settings['welcome_enabled'] else '关'}；正文：{settings['welcome_text'] or '未设置'}"
     await _start_write(ctx)
     if value == "关":
-        await store.update_global_settings(welcome_enabled=False)
-        result = "已关闭全局欢迎语"
+        await store.update_global_settings(management_group_id, welcome_enabled=False)
+        result = f"已关闭分组 {management_group['name']} 的欢迎语"
     elif value == "开":
         if not str(settings["welcome_text"]):
             await _finish_write(ctx, outcome="parameter_error", detail="welcome_text_missing")
             raise InputError("尚未保存欢迎语正文。")
-        await store.update_global_settings(welcome_enabled=True)
-        result = "已开启全局欢迎语"
+        await store.update_global_settings(management_group_id, welcome_enabled=True)
+        result = f"已开启分组 {management_group['name']} 的欢迎语"
     else:
         if len(value) > 500:
             await _finish_write(ctx, outcome="parameter_error", detail="welcome_text_too_long")
             raise InputError("欢迎语正文不能超过 500 字。")
-        await store.update_global_settings(welcome_text=value, welcome_enabled=True)
-        result = "已更新并开启全局欢迎语"
+        await store.update_global_settings(
+            management_group_id,
+            welcome_text=value,
+            welcome_enabled=True,
+        )
+        result = f"已更新并开启分组 {management_group['name']} 的欢迎语"
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success")
     return result
 
 
 async def handle_entry_alert(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
-    settings = await store.get_global_settings()
-    entry = await store.get_website_entry_group()
-    if entry is None:
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    management_group_id = int(management_group["id"])
+    settings = await store.get_global_settings(management_group_id)
+    entry = await store.get_website_entry_group(management_group_id)
+    if (
+        entry is None
+        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
+        and plugin_config.website_entry_group_id
+        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
+    ):
         entry = plugin_config.website_entry_group_id
     if not value:
         last = None
@@ -1127,19 +1279,32 @@ async def handle_entry_alert(bot: Bot, event: MessageEvent, ctx: CommandContext)
     if value == "开" and entry is None:
         raise InputError("开启入口告警前必须先设置入口群。")
     await _start_write(ctx)
-    await store.update_global_settings(entry_alert_enabled=value == "开")
+    await store.update_global_settings(
+        management_group_id,
+        entry_alert_enabled=value == "开",
+    )
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success", detail=f"enabled={value == '开'}")
     if value == "开" and entry is not None:
-        await monitor_capacity(bot, requested_group_id=entry)
-    return f"已{'开启' if value == '开' else '关闭'}入口群容量告警"
+        await monitor_capacity(
+            bot,
+            requested_group_id=entry,
+            management_group_id=management_group_id,
+        )
+    return f"已{'开启' if value == '开' else '关闭'}分组 {management_group['name']} 的入口群容量告警"
 
 
 async def handle_global_stats(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    if value:
+        raise InputError("全局统计只接受可选分组名。")
+    group_ids = _management_group_targets(int(management_group["id"]))
     total_members = 0
     succeeded = 0
     failed: list[int] = []
-    for group_id in sorted(target_group_ids()):
+    for group_id in sorted(group_ids):
         try:
             group = await bot.get_group_info(group_id=group_id, no_cache=True)
         except Exception:
@@ -1147,36 +1312,187 @@ async def handle_global_stats(bot: Bot, event: MessageEvent, ctx: CommandContext
         else:
             succeeded += 1
             total_members += int(group.member_count)
-    violations = await store.count_active_violations()
+    violations = sum(
+        [
+            await store.count_active_violations(group_id=group_id)
+            for group_id in group_ids
+        ]
+    )
     return (
-        f"全局统计\n目标群：{len(target_group_ids())}（成功 {succeeded}，失败 {len(failed)}）\n"
+        f"分组统计：{management_group['name']}\n目标群：{len(group_ids)}（成功 {succeeded}，失败 {len(failed)}）\n"
         f"已获取总人数：{total_members}\n有效违规总数：{violations}"
         + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
     )
 
 
 async def handle_scan_all(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    if value:
+        raise InputError("全扫只接受可选分组名。")
+    group_ids = _management_group_targets(int(management_group["id"]))
     succeeded = 0
     failed: list[int] = []
-    for group_id in sorted(target_group_ids()):
+    for group_id in sorted(group_ids):
         try:
             await scan_group(bot, group_id)
         except Exception:
             failed.append(group_id)
         else:
             succeeded += 1
-    return f"全扫完成：{succeeded}群成功，{len(failed)}群失败" + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
+    return f"分组 {management_group['name']} 全扫完成：{succeeded}群成功，{len(failed)}群失败" + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
 
 
 async def handle_switch_advice(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    if value:
+        raise InputError("换群只接受可选分组名。")
     try:
-        return await build_switch_advice(bot)
+        return await build_switch_advice(
+            bot,
+            management_group_id=int(management_group["id"]),
+        )
     except ValueError as error:
         raise InputError(str(error)) from error
 
 
+async def handle_management_groups(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    parts = ctx.command.arguments.split()
+    if not parts:
+        groups = await store.list_management_groups()
+        assignments = await store.list_management_group_assignments()
+        aliases = {
+            int(row["group_id"]): str(row["alias"])
+            for row in await store.list_group_aliases()
+        }
+        members: dict[int, list[int]] = {
+            int(group["id"]): [] for group in groups
+        }
+        for group_id in sorted(target_group_ids()):
+            management_group_id = assignments.get(
+                group_id,
+                DEFAULT_MANAGEMENT_GROUP_ID,
+            )
+            members.setdefault(management_group_id, []).append(group_id)
+        lines = ["管理分组："]
+        for group in groups:
+            management_group_id = int(group["id"])
+            labels = [
+                f"{aliases.get(group_id, '-')}({group_id})"
+                for group_id in members.get(management_group_id, [])
+            ]
+            lines.append(
+                f"{group['name']}：{'、'.join(labels) or '无群'}"
+            )
+        return "\n".join(lines)
+
+    action = parts[0]
+    if action == "新建" and len(parts) == 2:
+        name = _validate_management_group_name(parts[1])
+        if await store.get_management_group_by_name(name) is not None:
+            raise InputError("管理分组已存在。")
+        await _start_write(ctx, "management_group_create")
+        management_group_id = await store.create_management_group(name, ctx.actor_id)
+        await permissions.refresh_management_groups()
+        await policy_cache.safe_refresh(bot)
+        await _finish_write(
+            ctx,
+            outcome="success",
+            detail=f"management_group_id={management_group_id}",
+        )
+        return f"已新建管理分组：{name}"
+
+    if action == "删除" and len(parts) == 2:
+        selected = await store.get_management_group_by_name(parts[1])
+        if selected is None:
+            raise InputError("管理分组不存在。")
+        management_group_id = int(selected["id"])
+        if management_group_id == DEFAULT_MANAGEMENT_GROUP_ID:
+            raise InputError("默认管理分组不能删除。")
+        if _management_group_targets(management_group_id):
+            raise InputError("管理分组仍有受管群，请先移群。")
+        await _start_write(ctx, "management_group_delete")
+        assignments = await store.list_management_group_assignments()
+        stale_group_ids = [
+            group_id
+            for group_id, assigned_management_group_id in assignments.items()
+            if assigned_management_group_id == management_group_id
+            and group_id not in target_group_ids()
+        ]
+        for group_id in stale_group_ids:
+            await store.set_group_management_group(
+                group_id=group_id,
+                management_group_id=DEFAULT_MANAGEMENT_GROUP_ID,
+                actor_id=ctx.actor_id,
+            )
+        deleted = await store.delete_management_group(management_group_id)
+        await permissions.refresh_management_groups()
+        await policy_cache.safe_refresh(bot)
+        await _finish_write(
+            ctx,
+            outcome="success",
+            detail=f"deleted={deleted};stale_assignments={len(stale_group_ids)}",
+        )
+        return f"已删除管理分组：{selected['name']}"
+
+    if action == "加群" and len(parts) == 3:
+        selected = await store.get_management_group_by_name(parts[1])
+        if selected is None:
+            raise InputError("管理分组不存在。")
+        group_id = await _resolve_managed_group_token(parts[2])
+        management_group_id = int(selected["id"])
+        await _start_write(ctx, "management_group_assign")
+        await store.set_group_management_group(
+            group_id=group_id,
+            management_group_id=management_group_id,
+            actor_id=ctx.actor_id,
+        )
+        await permissions.refresh_management_groups()
+        await policy_cache.safe_refresh(bot)
+        await _finish_write(
+            ctx,
+            outcome="success",
+            detail=f"management_group_id={management_group_id};group_id={group_id}",
+        )
+        return f"已将群 {group_id} 加入管理分组 {selected['name']}"
+
+    if action == "移群" and len(parts) == 2:
+        group_id = await _resolve_managed_group_token(parts[1])
+        await _start_write(ctx, "management_group_unassign")
+        await store.set_group_management_group(
+            group_id=group_id,
+            management_group_id=DEFAULT_MANAGEMENT_GROUP_ID,
+            actor_id=ctx.actor_id,
+        )
+        await permissions.refresh_management_groups()
+        await policy_cache.safe_refresh(bot)
+        await _finish_write(
+            ctx,
+            outcome="success",
+            detail=f"group_id={group_id}",
+        )
+        return f"已将群 {group_id} 移回默认管理分组"
+
+    raise InputError(
+        "管理分组格式无效。",
+        example="@Bot 管理分组 加群 项目A <群号或别名>",
+    )
+
+
 async def handle_groups(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     aliases = {int(row["group_id"]): str(row["alias"]) for row in await store.list_group_aliases()}
+    assignments = await store.list_management_group_assignments()
+    management_group_names = {
+        int(row["id"]): str(row["name"])
+        for row in await store.list_management_groups()
+    }
     groups = await bot.get_group_list(no_cache=True)
     visible = []
     for group in groups:
@@ -1192,17 +1508,33 @@ async def handle_groups(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
                 continue
             if role not in {"group_owner", "admin"}:
                 continue
-        visible.append(f"{aliases.get(group_id, '-')} · {group.group_name}（{group_id}）")
+        management_group_id = assignments.get(
+            group_id,
+            DEFAULT_MANAGEMENT_GROUP_ID,
+        )
+        management_group_name = management_group_names.get(
+            management_group_id,
+            DEFAULT_MANAGEMENT_GROUP_NAME,
+        )
+        visible.append(
+            f"{management_group_name} · {aliases.get(group_id, '-')} · "
+            f"{group.group_name}（{group_id}）"
+        )
     return "可管理群：\n" + ("\n".join(visible) or "无")
 
 
 async def handle_blacklist(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    value = ctx.command.arguments.strip()
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
     limit = 20 if not value else _parse_int(value, name="数量", minimum=1, maximum=100)
-    rows = await store.list_blacklist(limit)
+    rows = await store.list_blacklist(
+        limit,
+        management_group_id=int(management_group["id"]),
+    )
     if not rows:
-        return "全局黑名单为空"
-    return "\n".join(
+        return f"分组 {management_group['name']} 的黑名单为空"
+    return f"分组 {management_group['name']} 黑名单：\n" + "\n".join(
         f"{row['user_id']} · {row['reason'] or '未填写原因'} · 操作者 {row['added_by']} · "
         f"{format_timestamp(int(row['created_at']), plugin_config.timezone)}"
         for row in rows
@@ -1210,13 +1542,20 @@ async def handle_blacklist(bot: Bot, event: MessageEvent, ctx: CommandContext) -
 
 
 async def handle_blacklist_clear(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    if ctx.command.arguments.strip():
-        raise InputError("清空黑名单不接受参数。")
+    management_group, value = await _split_management_scope(
+        ctx.command.arguments
+    )
+    if value:
+        raise InputError("清空黑名单只接受可选分组名。")
     return await _save_draft(
         ctx,
         action="blacklist_clear",
-        payload={"command": ctx.command},
-        prompt="将清空全部全局黑名单规则（不会恢复成员）",
+        payload={
+            "command": ctx.command,
+            "management_group_id": int(management_group["id"]),
+            "management_group_name": str(management_group["name"]),
+        },
+        prompt=f"将清空分组 {management_group['name']} 的全部黑名单规则（不会恢复成员）",
     )
 
 
@@ -1278,14 +1617,26 @@ async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext
 async def confirm_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     user_id = int(ctx.target_user_id)
     await _validate_target(bot, ctx, user_id)
+    management_group_id = int(ctx.parameters["management_group_id"])
+    management_group_name = str(ctx.parameters["management_group_name"])
+    current_management_group_id = await store.management_group_for_group(
+        int(ctx.target_group_id)
+    )
+    if current_management_group_id != management_group_id:
+        raise InputError("目标群的管理分组已变化，请重新发起拉黑操作。")
     await _start_write(ctx, "blacklist_add")
     reason = str(ctx.parameters["reason"])
-    await store.add_blacklist(user_id, reason, ctx.actor_id)
+    await store.add_blacklist(
+        user_id,
+        reason,
+        ctx.actor_id,
+        management_group_id=management_group_id,
+    )
     await policy_cache.safe_refresh(bot)
     succeeded = 0
     failed = 0
     failed_groups: list[int] = []
-    for group_id in sorted(target_group_ids()):
+    for group_id in sorted(_management_group_targets(management_group_id)):
         try:
             await bot.kick_group_member(group_id=group_id, user_id=user_id, reject_add_request=True)
         except Exception:
@@ -1295,15 +1646,24 @@ async def confirm_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandConte
             succeeded += 1
     outcome = "success" if not failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"succeeded={succeeded};failed={failed};failed_groups={failed_groups[:10]}")
-    return f"已全局拉黑 {user_id}：{succeeded}群成功，{failed}群失败"
+    return f"已在分组 {management_group_name} 拉黑 {user_id}：{succeeded}群成功，{failed}群失败"
 
 
 async def confirm_blacklist_remove(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group_id = int(ctx.parameters["management_group_id"])
+    management_group_name = str(ctx.parameters["management_group_name"])
     await _start_write(ctx, "blacklist_remove")
-    removed = await store.remove_blacklist(int(ctx.target_user_id))
+    removed = await store.remove_blacklist(
+        int(ctx.target_user_id),
+        management_group_id=management_group_id,
+    )
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success", detail=f"removed={removed}")
-    return f"已解除全局黑名单：{ctx.target_user_id}" if removed else f"{ctx.target_user_id} 不在全局黑名单中"
+    return (
+        f"已从分组 {management_group_name} 黑名单移除：{ctx.target_user_id}"
+        if removed
+        else f"{ctx.target_user_id} 不在分组 {management_group_name} 的黑名单中"
+    )
 
 
 async def _confirm_admin_change(bot: Bot, ctx: CommandContext, *, is_set: bool) -> str:
@@ -1350,11 +1710,21 @@ async def confirm_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
 
 
 async def confirm_entry_group(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group_id = await store.management_group_for_group(
+        int(ctx.target_group_id)
+    )
     await _start_write(ctx, "entry_group")
-    await store.set_website_entry_group(int(ctx.target_group_id))
+    await store.set_website_entry_group(
+        int(ctx.target_group_id),
+        management_group_id=management_group_id,
+    )
     await _finish_write(ctx, outcome="success")
-    await monitor_capacity(bot, requested_group_id=int(ctx.target_group_id))
-    return f"已将群 {ctx.target_group_id} 设为唯一入口群"
+    await monitor_capacity(
+        bot,
+        requested_group_id=int(ctx.target_group_id),
+        management_group_id=management_group_id,
+    )
+    return f"已将群 {ctx.target_group_id} 设为所在管理分组的入口群"
 
 
 async def confirm_auto_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -1450,19 +1820,28 @@ async def confirm_super_admin_delete(bot: Bot, event: MessageEvent, ctx: Command
 
 
 async def confirm_global_lock(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group_id = int(ctx.parameters["management_group_id"])
+    management_group_name = str(ctx.parameters["management_group_name"])
     await _start_write(ctx, "global_lock")
-    result = await lock_all_groups(bot, minutes=int(ctx.parameters["minutes"]), actor_id=ctx.actor_id)
+    result = await lock_all_groups(
+        bot,
+        minutes=int(ctx.parameters["minutes"]),
+        actor_id=ctx.actor_id,
+        group_ids=_management_group_targets(management_group_id),
+    )
     outcome = "success" if not result.failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"success={len(result.succeeded)};failed={len(result.failed)};failed_groups={list(result.failed)[:10]}")
-    return f"已全局锁群：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
+    return f"已锁定分组 {management_group_name}：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
 
 
 async def confirm_blacklist_clear(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group_id = int(ctx.parameters["management_group_id"])
+    management_group_name = str(ctx.parameters["management_group_name"])
     await _start_write(ctx, "blacklist_clear")
-    deleted = await store.clear_blacklist()
+    deleted = await store.clear_blacklist(management_group_id)
     await policy_cache.safe_refresh(bot)
     await _finish_write(ctx, outcome="success", detail=f"deleted={deleted}")
-    return f"已清空全局黑名单：删除 {deleted} 条规则"
+    return f"已清空分组 {management_group_name} 黑名单：删除 {deleted} 条规则"
 
 
 HANDLERS: dict[str, Handler] = {
@@ -1503,6 +1882,7 @@ HANDLERS: dict[str, Handler] = {
     "scan_all": handle_scan_all,
     "switch_advice": handle_switch_advice,
     "groups": handle_groups,
+    "management_groups": handle_management_groups,
     "blacklist": handle_blacklist,
     "blacklist_clear": handle_blacklist_clear,
     "group_alias": handle_group_alias,

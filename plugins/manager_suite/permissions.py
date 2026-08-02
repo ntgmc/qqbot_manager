@@ -5,7 +5,7 @@ from typing import Any
 
 from nonebot.adapters.milky import Bot
 
-from .database import plugin_config, store
+from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import InputError, PermissionDenied, role_allows, role_is_above
 
 
@@ -24,6 +24,7 @@ class PermissionService:
             int(user_id) for user_id in plugin_config.super_admin_user_ids
         )
         self._aliases: dict[str, int] = {}
+        self._management_group_assignments: dict[int, int] = {}
         self._refresh_lock = asyncio.Lock()
         self._initialized = False
 
@@ -40,6 +41,9 @@ class PermissionService:
                 str(row["alias"]): int(row["group_id"])
                 for row in await store.list_group_aliases()
             }
+            self._management_group_assignments = (
+                await store.list_management_group_assignments()
+            )
             self._initialized = True
 
     async def ensure_initialized(self) -> None:
@@ -51,6 +55,15 @@ class PermissionService:
 
     async def refresh_aliases(self) -> None:
         await self.initialize()
+
+    async def refresh_management_groups(self) -> None:
+        await self.initialize()
+
+    def management_group_id_for(self, group_id: int) -> int:
+        return self._management_group_assignments.get(
+            group_id,
+            DEFAULT_MANAGEMENT_GROUP_ID,
+        )
 
     async def effective_super_admin_ids(self) -> frozenset[int]:
         await self.ensure_initialized()
@@ -142,11 +155,18 @@ class PermissionService:
         return target_role
 
 
-def target_group_ids() -> set[int]:
-    return {
+def target_group_ids(management_group_id: int | None = None) -> set[int]:
+    group_ids = {
         int(group_id)
         for group_id in plugin_config.managed_group_ids
         if int(group_id) != int(plugin_config.management_group_id)
+    }
+    if management_group_id is None:
+        return group_ids
+    return {
+        group_id
+        for group_id in group_ids
+        if permissions.management_group_id_for(group_id) == management_group_id
     }
 
 

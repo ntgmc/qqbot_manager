@@ -1,8 +1,8 @@
 # QQ Bot Manager
 
-基于 NoneBot 和 Milky 适配器的 QQ 群管理插件，提供多群统一短命令、消息归档、
-批量撤回、违规与违禁词、双模式入群验证、定时锁群、成员清理、分析导出和审计
-查询。
+基于 NoneBot 和 Milky 适配器的 QQ 群管理插件，提供按项目分组的多群统一短命令、
+分组策略与批量操作、消息归档、批量撤回、违规与违禁词、双模式入群验证、定时
+锁群、成员清理、分析导出和审计查询。
 
 管理套件的使用说明见
 [plugins/manager_suite/README.md](plugins/manager_suite/README.md)，公开发布与服务器部署

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from nonebot import get_bots, get_driver, logger
@@ -46,10 +47,11 @@ async def lock_all_groups(
     *,
     minutes: int,
     actor_id: int,
+    group_ids: Iterable[int] | None = None,
 ) -> BulkResult:
     succeeded: list[int] = []
     failed: list[int] = []
-    for group_id in sorted(target_group_ids()):
+    for group_id in sorted(target_group_ids() if group_ids is None else group_ids):
         try:
             await lock_group(
                 bot,
@@ -65,10 +67,14 @@ async def lock_all_groups(
     return BulkResult(tuple(succeeded), tuple(failed))
 
 
-async def unlock_all_groups(bot: Bot) -> BulkResult:
+async def unlock_all_groups(
+    bot: Bot,
+    *,
+    group_ids: Iterable[int] | None = None,
+) -> BulkResult:
     succeeded: list[int] = []
     failed: list[int] = []
-    for group_id in sorted(target_group_ids()):
+    for group_id in sorted(target_group_ids() if group_ids is None else group_ids):
         try:
             await unlock_group(bot, group_id=group_id)
         except Exception:
