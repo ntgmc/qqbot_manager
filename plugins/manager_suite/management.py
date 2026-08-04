@@ -880,7 +880,13 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
             group_id=int(ctx.target_group_id), start_time=start, end_time=end, messages=messages
         )
     except (LLMNotConfiguredError, LLMResponseError) as error:
-        raise PlatformFailure(str(error)) from error
+        logger.exception(
+            "大模型分析失败：operation_id={};error={}",
+            ctx.operation_id,
+            type(error).__name__,
+        )
+        message = str(error).rstrip("。")
+        raise PlatformFailure(f"{message}；操作编号 {ctx.operation_id}") from error
     report_id = await store.save_analysis_report(
         group_id=int(ctx.target_group_id), requested_by=ctx.actor_id,
         start_time=start, end_time=end, model=plugin_config.llm_model,
@@ -916,9 +922,10 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
 
     await asyncio.to_thread(write)
     try:
+        content = await asyncio.to_thread(path.read_bytes)
         await bot.upload_group_file(
             group_id=plugin_config.management_group_id,
-            path=path,
+            raw=content,
             file_name=path.name,
         )
     except Exception as error:
@@ -932,7 +939,10 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     await _finish_write(
         ctx,
         outcome="success",
-        detail=f"message_count={len(messages)};file_name={path.name}",
+        detail=(
+            f"message_count={len(messages)};file_name={path.name};"
+            f"file_size={len(content)}"
+        ),
     )
     return f"已导出 {len(messages)} 条消息（{label}）：{path.name}"
 

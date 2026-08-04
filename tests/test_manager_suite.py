@@ -37,6 +37,7 @@ from plugins.manager_suite.interaction import (
     ConfirmationDraft,
     ConfirmationStore,
     InputError,
+    PlatformFailure,
     build_help_text,
     parse_flat_command,
     parse_time_range,
@@ -44,10 +45,13 @@ from plugins.manager_suite.interaction import (
     role_is_above,
     validate_alias,
 )
+from plugins.manager_suite.llm_client import LLMClient, LLMResponseError
 from plugins.manager_suite.locks import lock_group, unlock_expired_groups
 from plugins.manager_suite.management import (
     confirmations,
     execute_confirmation,
+    handle_analysis,
+    handle_export,
     handle_global_forbidden_words,
     handle_global_welcome,
     handle_join_verification,
@@ -882,6 +886,7 @@ class FakeBot:
         self.mutes: list[dict[str, int]] = []
         self.recalls: list[dict[str, int]] = []
         self.kicks: list[dict[str, object]] = []
+        self.uploads: list[dict[str, object]] = []
 
     async def get_group_member_info(self, *, group_id: int, user_id: int, no_cache: bool):
         return SimpleNamespace(role=self.roles.get(user_id, "member"))
@@ -896,6 +901,10 @@ class FakeBot:
 
     async def kick_group_member(self, **kwargs):
         self.kicks.append(kwargs)
+
+    async def upload_group_file(self, **kwargs):
+        self.uploads.append(kwargs)
+        return "file-id"
 
 
 class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
@@ -1067,6 +1076,147 @@ class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(execution.selected), 25)
         self.assertEqual(len(execution.removed_user_ids), 25)
+
+    async def test_analysis_connection_error_includes_operation_id(self) -> None:
+        await self.database.save_message(
+            bot_id=99,
+            group_id=2101,
+            sender_id=30,
+            message_seq=1,
+            event_time=100,
+            plaintext="test",
+            segments_json="[]",
+        )
+        client = SimpleNamespace(
+            configured=True,
+            analyze=AsyncMock(side_effect=LLMResponseError("无法连接大模型接口。")),
+        )
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch("plugins.manager_suite.management.llm_client", client),
+            patch(
+                "plugins.manager_suite.management.parse_time_range",
+                return_value=(0, 200, "测试范围"),
+            ),
+            patch("plugins.manager_suite.management.logger.exception") as log_error,
+            self.assertRaisesRegex(PlatformFailure, "操作编号 ANALYSIS1"),
+        ):
+            await handle_analysis(
+                self.bot,
+                object(),
+                self.context("分析", "", operation_id="ANALYSIS1"),
+            )
+        log_error.assert_called_once()
+
+    async def test_export_uploads_content_instead_of_local_path(self) -> None:
+        await self.database.save_message(
+            bot_id=99,
+            group_id=2101,
+            sender_id=30,
+            message_seq=1,
+            event_time=100,
+            plaintext="test",
+            segments_json="[]",
+        )
+        export_directory = Path(self.temp_directory.name) / "exports"
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch.object(plugin_config, "export_directory", export_directory),
+            patch(
+                "plugins.manager_suite.management.parse_time_range",
+                return_value=(0, 200, "测试范围"),
+            ),
+        ):
+            result = await handle_export(
+                self.bot,
+                object(),
+                self.context("导出", "", operation_id="EXPORT1"),
+            )
+
+        self.assertIn("已导出 1 条消息", result)
+        self.assertEqual(len(self.bot.uploads), 1)
+        upload = self.bot.uploads[0]
+        self.assertEqual(upload["group_id"], plugin_config.management_group_id)
+        self.assertNotIn("path", upload)
+        self.assertIsInstance(upload["raw"], bytes)
+        self.assertTrue(upload["raw"].startswith(b"\xef\xbb\xbfgroup_id,"))
+
+
+class LLMClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connect_errors_are_retried_before_succeeding(self) -> None:
+        attempts = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise httpx.ConnectError("connection failed", request=request)
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": " result "}}]},
+            )
+
+        config = Config.model_validate(
+            {
+                "management_group_id": 1000,
+                "owner_user_id": 2000,
+                "llm_api_key": "secret",
+                "llm_model": "test-model",
+                "llm_connect_retries": 2,
+            }
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with (
+            patch(
+                "plugins.manager_suite.llm_client.httpx.AsyncClient",
+                return_value=client,
+            ),
+            patch(
+                "plugins.manager_suite.llm_client.asyncio.sleep",
+                AsyncMock(),
+            ) as sleep,
+        ):
+            result = await LLMClient(config)._chat("system", "user")
+
+        self.assertEqual(result, "result")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.await_count, 2)
+
+    async def test_connect_error_reports_retries_and_configuration_checks(self) -> None:
+        attempts = 0
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            raise httpx.ConnectError("connection failed", request=request)
+
+        config = Config.model_validate(
+            {
+                "management_group_id": 1000,
+                "owner_user_id": 2000,
+                "llm_api_key": "secret",
+                "llm_model": "test-model",
+                "llm_connect_retries": 1,
+            }
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        with (
+            patch(
+                "plugins.manager_suite.llm_client.httpx.AsyncClient",
+                return_value=client,
+            ),
+            patch(
+                "plugins.manager_suite.llm_client.asyncio.sleep",
+                AsyncMock(),
+            ),
+            self.assertRaisesRegex(
+                LLMResponseError,
+                "已尝试 2 次.*LLM_BASE_URL",
+            ),
+        ):
+            await LLMClient(config)._chat("system", "user")
+
+        self.assertEqual(attempts, 2)
 
 
 class LockTests(unittest.IsolatedAsyncioTestCase):

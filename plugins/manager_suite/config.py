@@ -25,6 +25,7 @@ class Config(BaseModel):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_model: str = ""
     llm_timeout_seconds: int = 120
+    llm_connect_retries: int = Field(default=2, ge=0, le=5)
     llm_chunk_chars: int = 24_000
 
     inactive_days_default: int = 30

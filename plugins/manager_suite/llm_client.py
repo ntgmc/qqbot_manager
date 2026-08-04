@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
@@ -69,22 +70,49 @@ class LLMClient:
             ],
         }
 
-        try:
-            async with httpx.AsyncClient(
-                timeout=self.config.llm_timeout_seconds
-            ) as client:
-                response = await client.post(
-                    endpoint,
-                    headers=headers,
-                    json=payload,
-                )
-                response.raise_for_status()
-        except httpx.HTTPStatusError as error:
-            raise LLMResponseError(
-                f"大模型接口返回 HTTP {error.response.status_code}。"
-            ) from error
-        except httpx.HTTPError as error:
-            raise LLMResponseError("无法连接大模型接口。") from error
+        async with httpx.AsyncClient(
+            timeout=self.config.llm_timeout_seconds
+        ) as client:
+            for attempt in range(self.config.llm_connect_retries + 1):
+                try:
+                    response = await client.post(
+                        endpoint,
+                        headers=headers,
+                        json=payload,
+                    )
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPStatusError as error:
+                    raise LLMResponseError(
+                        f"大模型接口返回 HTTP {error.response.status_code}。"
+                    ) from error
+                except (
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    httpx.ProxyError,
+                ) as error:
+                    if attempt < self.config.llm_connect_retries:
+                        await asyncio.sleep(2 ** attempt)
+                        continue
+                    attempts = self.config.llm_connect_retries + 1
+                    if isinstance(error, httpx.ProxyError):
+                        message = "无法通过代理连接大模型接口"
+                    elif isinstance(error, httpx.ConnectTimeout):
+                        message = "连接大模型接口超时"
+                    else:
+                        message = "无法连接大模型接口"
+                    raise LLMResponseError(
+                        f"{message}（已尝试 {attempts} 次）；"
+                        "请检查 LLM_BASE_URL、DNS、代理和服务网络。"
+                    ) from error
+                except httpx.TimeoutException as error:
+                    raise LLMResponseError(
+                        "等待大模型响应超时；请检查 LLM_TIMEOUT_SECONDS 或模型服务状态。"
+                    ) from error
+                except httpx.HTTPError as error:
+                    raise LLMResponseError(
+                        "大模型接口通信中断；请检查代理和模型服务状态。"
+                    ) from error
 
         try:
             data = response.json()
