@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Iterable
 from datetime import datetime
 
 from nonebot import get_plugin_config, logger, on_message
@@ -33,6 +34,29 @@ def match_keyword(text: str) -> str | None:
             return keyword
 
     return None
+
+
+async def get_management_group_mention_ids(
+    bot: Bot,
+    candidate_ids: Iterable[int],
+) -> list[int]:
+    """Return mention candidates who are current management-group members."""
+
+    management_group_id = int(plugin_config.management_group_id)
+    try:
+        members = await bot.get_group_member_list(
+            group_id=management_group_id,
+            no_cache=True,
+        )
+    except Exception:
+        logger.warning(
+            "获取管理群成员列表失败，跳过管理员 @：management_group={}",
+            management_group_id,
+        )
+        return []
+
+    member_ids = {int(member.user_id) for member in members}
+    return sorted(member_ids.intersection(int(user_id) for user_id in candidate_ids))
 
 
 @call_admin.handle()
@@ -88,9 +112,10 @@ async def handle_call_admin(bot: Bot, event: MessageEvent) -> None:
         f"消息序号：{event.data.message_seq}"
     )
     management_message: list[MessageSegment] = []
-    mention_ids = set(await permissions.effective_super_admin_ids())
-    mention_ids.add(int(plugin_config.owner_user_id))
-    for admin_id in sorted(mention_ids):
+    mention_candidates = set(await permissions.effective_super_admin_ids())
+    mention_candidates.add(int(plugin_config.owner_user_id))
+    mention_ids = await get_management_group_mention_ids(bot, mention_candidates)
+    for admin_id in mention_ids:
         management_message.extend(
             [
                 MessageSegment.mention(admin_id),
