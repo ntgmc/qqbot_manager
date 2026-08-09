@@ -22,6 +22,7 @@ from .interaction import (
     ConfirmationStore,
     InputError,
     ManagementError,
+    PermissionDenied,
     PlatformFailure,
     build_help_text,
     new_operation_id,
@@ -1756,6 +1757,21 @@ async def confirm_join_verification(
     mode = str(ctx.parameters["mode"])
     timeout_seconds = int(ctx.parameters["timeout_seconds"])
     reject_add_request = bool(ctx.parameters["reject_add_request"])
+    if mode != "off":
+        try:
+            bot_member = await bot.get_group_member_info(
+                group_id=group_id,
+                user_id=int(bot.self_id),
+                no_cache=True,
+            )
+        except Exception as error:
+            raise PlatformFailure(
+                "无法确认 Bot 在目标群的权限，未启用入群验证。"
+            ) from error
+        if str(getattr(bot_member, "role", "member")) not in {"owner", "admin"}:
+            raise PermissionDenied(
+                "Bot 必须是目标群管理员或群主，才能启用入群验证。"
+            )
     await _start_write(ctx, "join_verification_update")
     await store.set_verification_setting(
         group_id=group_id,

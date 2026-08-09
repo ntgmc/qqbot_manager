@@ -38,6 +38,7 @@ from plugins.manager_suite.interaction import (
     ConfirmationStore,
     InputError,
     PlatformFailure,
+    PermissionDenied,
     build_help_text,
     parse_flat_command,
     parse_time_range,
@@ -1681,6 +1682,41 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         setting = await self.database.get_verification_setting(2101)
         self.assertEqual(setting["mode"], "private")
         self.assertEqual(setting["timeout_seconds"], 300)
+
+    async def test_join_verification_requires_bot_group_admin_or_owner(self) -> None:
+        parsed = parse_flat_command(
+            "入群验证 私聊 5",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        ctx = CommandContext(
+            bot_id=99,
+            chat_group_id=2101,
+            actor_id=2_000,
+            actor_role="owner",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="VERIFY-BOT-ROLE",
+        )
+        await handle_join_verification(self.bot, object(), ctx)
+        draft = confirmations.pop(99, 2101, 2_000)
+        assert draft is not None
+
+        self.bot.roles[99] = "member"
+        with self.assertRaisesRegex(PermissionDenied, "Bot 必须是目标群管理员或群主"):
+            await execute_confirmation(self.bot, object(), draft)
+        setting = await self.database.get_verification_setting(2101)
+        self.assertEqual(setting["mode"], "off")
+
+        self.bot.roles[99] = "owner"
+        ctx.operation_id = "VERIFY-BOT-ROLE-OWNER"
+        await handle_join_verification(self.bot, object(), ctx)
+        owner_draft = confirmations.pop(99, 2101, 2_000)
+        assert owner_draft is not None
+        result = await execute_confirmation(self.bot, object(), owner_draft)
+        self.assertIn("私聊模式", result)
 
 
 class ManagementGroupPolicyTests(unittest.TestCase):
