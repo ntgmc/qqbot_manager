@@ -17,6 +17,14 @@ class Config(BaseModel):
     export_directory: Path = Path("data/exports")
     export_max_messages: int = 100_000
 
+    qa_image_directory: Path = Path("data/qa_images")
+    qa_image_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
+    qa_max_images: int = Field(default=3, ge=1, le=9)
+    qa_max_question_length: int = Field(default=200, ge=1, le=2_000)
+    qa_max_answer_length: int = Field(default=2_000, ge=1, le=20_000)
+    qa_max_regex_length: int = Field(default=300, ge=1, le=5_000)
+    qa_max_restricted_message_length: int = Field(default=100, ge=1, le=1_000)
+
     timezone: str = "Asia/Shanghai"
     analysis_max_range_days: int = 7
     analysis_max_messages: int = 5_000

@@ -18,4 +18,5 @@ from . import commands as commands
 from . import locks as locks
 from . import member_stats as member_stats
 from . import policy as policy
+from . import qa as qa
 from . import verification as verification

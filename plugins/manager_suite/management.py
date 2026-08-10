@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import json
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -48,6 +49,17 @@ from .member_stats import (
 )
 from .permissions import permissions, target_group_ids
 from .policy import normalize_forbidden_text, policy_cache
+from .qa import (
+    ACCESS_MODE_LABELS,
+    ACCESS_MODES,
+    MATCH_MODES,
+    MATCH_MODE_LABELS,
+    cleanup_image_filenames,
+    image_filenames,
+    normalize_qa_text,
+    save_uploaded_images,
+    validate_qa_payload,
+)
 from .utils import format_timestamp
 
 
@@ -981,6 +993,394 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     )
 
 
+def _qa_image_count(event: MessageEvent) -> int:
+    return sum(
+        1
+        for segment in getattr(event, "original_message", ())
+        if segment.type == "image"
+    )
+
+
+def _qa_list_text(
+    rows: list[dict[str, Any]],
+    *,
+    scope_label: str,
+) -> str:
+    if not rows:
+        return f"{scope_label}问答：暂无规则"
+    lines = [f"{scope_label}问答："]
+    for row in rows:
+        try:
+            image_count = len(image_filenames(str(row["answer_images_json"])))
+        except ValueError:
+            image_count = 0
+        answer_preview = str(row["answer_text"]).replace("\n", " ").strip()
+        if len(answer_preview) > 80:
+            answer_preview = f"{answer_preview[:80]}……"
+        if not answer_preview:
+            answer_preview = "（图片答案）"
+        lines.append(
+            f"#{row['id']} {MATCH_MODE_LABELS.get(str(row['match_mode']), row['match_mode'])} "
+            f"问：{row['question']} → {answer_preview}"
+            f"{'；图片 ' + str(image_count) + ' 张' if image_count else ''}"
+        )
+    return "\n".join(lines)
+
+
+def _parse_qa_upsert_arguments(
+    value: str,
+    *,
+    update: bool,
+) -> tuple[int | None, str, str, str]:
+    parts = value.strip().split(maxsplit=3 if update else 2)
+    expected_action = "改" if update else "加"
+    if not parts or parts[0] != expected_action:
+        raise InputError(
+            "问答格式无效。",
+            example=(
+                "@Bot 问答 改 <ID> 精确 <问题> => <答案>"
+                if update
+                else "@Bot 问答 加 精确 <问题> => <答案>"
+            ),
+        )
+    if update:
+        if len(parts) != 4 or not parts[1].isdecimal():
+            raise InputError("问答修改格式无效。")
+        entry_id = int(parts[1])
+        mode_label = parts[2]
+        remainder = parts[3]
+    else:
+        if len(parts) != 3:
+            raise InputError("问答新增格式无效。")
+        entry_id = None
+        mode_label = parts[1]
+        remainder = parts[2]
+    match_mode = MATCH_MODES.get(mode_label)
+    if match_mode is None:
+        raise InputError("匹配模式必须是精确、模糊或正则。")
+    question, separator, answer_text = remainder.partition("=>")
+    if not separator:
+        raise InputError("问答答案必须使用 => 分隔。")
+    return entry_id, match_mode, question.strip(), answer_text.strip()
+
+
+async def _qa_upsert(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+    *,
+    scope_type: str,
+    scope_id: int,
+    scope_label: str,
+    update: bool,
+    value: str,
+) -> str:
+    entry_id, match_mode, question, answer_text = _parse_qa_upsert_arguments(
+        value,
+        update=update,
+    )
+    image_count = _qa_image_count(event)
+    _, question, answer_text = validate_qa_payload(
+        match_mode=match_mode,
+        question=question,
+        answer_text=answer_text,
+        image_count=image_count,
+    )
+    normalized_question = normalize_qa_text(question)
+
+    previous: dict[str, Any] | None = None
+    if update:
+        assert entry_id is not None
+        previous = await store.get_qa_entry(entry_id)
+        if (
+            previous is None
+            or str(previous["scope_type"]) != scope_type
+            or int(previous["scope_id"]) != scope_id
+        ):
+            raise InputError("问答规则不存在，或不属于当前作用域。")
+
+    action = "qa_update" if update else "qa_add"
+    await _start_write(ctx, action)
+    new_images: list[str] = []
+    try:
+        new_images = await save_uploaded_images(bot, event)
+        images_json = json.dumps(new_images, ensure_ascii=False)
+        if update:
+            assert entry_id is not None
+            replaced = await store.update_qa_entry(
+                entry_id=entry_id,
+                scope_type=scope_type,
+                scope_id=scope_id,
+                match_mode=match_mode,
+                question=question,
+                normalized_question=normalized_question,
+                answer_text=answer_text,
+                answer_images_json=images_json,
+                actor_id=ctx.actor_id,
+            )
+            if replaced is None:
+                cleanup_image_filenames(new_images)
+                raise InputError("问答规则不存在，或不属于当前作用域。")
+            previous = replaced
+        else:
+            entry_id = await store.add_qa_entry(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                match_mode=match_mode,
+                question=question,
+                normalized_question=normalized_question,
+                answer_text=answer_text,
+                answer_images_json=images_json,
+                actor_id=ctx.actor_id,
+            )
+    except ManagementError as error:
+        cleanup_image_filenames(new_images)
+        await _finish_write(
+            ctx,
+            outcome=error.outcome,
+            detail=f"scope={scope_type}:{scope_id};error={type(error).__name__}",
+        )
+        raise
+    except ValueError as error:
+        cleanup_image_filenames(new_images)
+        await _finish_write(
+            ctx,
+            outcome="parameter_error",
+            detail=f"scope={scope_type}:{scope_id};error={type(error).__name__}",
+        )
+        raise InputError(str(error)) from error
+    except Exception as error:
+        cleanup_image_filenames(new_images)
+        await _finish_write(
+            ctx,
+            outcome="platform_failure",
+            detail=f"scope={scope_type}:{scope_id};error={type(error).__name__}",
+        )
+        raise PlatformFailure(f"问答写入失败；操作编号 {ctx.operation_id}") from error
+
+    if update and previous is not None:
+        try:
+            cleanup_image_filenames(image_filenames(str(previous["answer_images_json"])))
+        except ValueError:
+            logger.warning("旧问答图片记录无效：id={}", entry_id)
+    await _finish_write(
+        ctx,
+        outcome="success",
+        detail=(
+            f"scope={scope_type}:{scope_id};entry_id={entry_id};"
+            f"match_mode={match_mode};image_count={len(new_images)}"
+        ),
+    )
+    operation = "修改" if update else "新增"
+    return (
+        f"已{operation}{scope_label}问答 #{entry_id}：{question}"
+        f"（{MATCH_MODE_LABELS[match_mode]}，图片 {len(new_images)} 张）"
+    )
+
+
+async def _qa_delete(
+    ctx: CommandContext,
+    *,
+    scope_type: str,
+    scope_id: int,
+    scope_label: str,
+    value: str,
+) -> str:
+    parts = value.strip().split()
+    if len(parts) != 2 or parts[0] != "删" or not parts[1].isdecimal():
+        raise InputError("问答删除格式无效。", example="@Bot 问答 删 <ID>")
+    entry_id = int(parts[1])
+    current = await store.get_qa_entry(entry_id)
+    if (
+        current is None
+        or str(current["scope_type"]) != scope_type
+        or int(current["scope_id"]) != scope_id
+    ):
+        raise InputError("问答规则不存在，或不属于当前作用域。")
+
+    await _start_write(ctx, "qa_delete")
+    try:
+        deleted = await store.delete_qa_entry(
+            entry_id=entry_id,
+            scope_type=scope_type,
+            scope_id=scope_id,
+        )
+        if deleted is None:
+            raise InputError("问答规则不存在，或不属于当前作用域。")
+        try:
+            cleanup_image_filenames(
+                image_filenames(str(deleted["answer_images_json"]))
+            )
+        except ValueError:
+            logger.warning("被删除问答的图片记录无效：id={}", entry_id)
+    except ManagementError as error:
+        await _finish_write(
+            ctx,
+            outcome=error.outcome,
+            detail=f"scope={scope_type}:{scope_id};entry_id={entry_id}",
+        )
+        raise
+    except Exception as error:
+        await _finish_write(
+            ctx,
+            outcome="platform_failure",
+            detail=f"scope={scope_type}:{scope_id};entry_id={entry_id};error={type(error).__name__}",
+        )
+        raise PlatformFailure(f"问答删除失败；操作编号 {ctx.operation_id}") from error
+    await _finish_write(
+        ctx,
+        outcome="success",
+        detail=f"scope={scope_type}:{scope_id};entry_id={entry_id}",
+    )
+    return f"已删除{scope_label}问答 #{entry_id}"
+
+
+async def _qa_permission(
+    bot: Bot,
+    ctx: CommandContext,
+    *,
+    group_id: int,
+    value: str,
+) -> str:
+    await permissions.require_role(
+        bot,
+        user_id=ctx.actor_id,
+        minimum_role="super_admin",
+        group_id=group_id,
+    )
+    parts = value.strip().split(maxsplit=2)
+    current = await store.get_qa_group_setting(group_id)
+    if len(parts) == 1:
+        label = ACCESS_MODE_LABELS[str(current["access_mode"])]
+        message = str(current["restricted_message"]).strip() or "（静默）"
+        return f"问答权限：{label}；拦截提示：{message}"
+    mode = ACCESS_MODES.get(parts[1])
+    if mode is None:
+        raise InputError("问答权限只接受“仅管理”或“全员”。")
+    if mode == "all":
+        if len(parts) != 2:
+            raise InputError("全员模式不需要拦截提示。")
+        restricted_message = ""
+    else:
+        if len(parts) == 2:
+            restricted_message = "仅管理可用。"
+        else:
+            restricted_message = parts[2].strip()
+            if restricted_message == "-":
+                restricted_message = ""
+        if len(restricted_message) > int(plugin_config.qa_max_restricted_message_length):
+            raise InputError("问答拦截提示过长。")
+    await _start_write(ctx, "qa_permission")
+    try:
+        await store.update_qa_group_setting(
+            group_id=group_id,
+            access_mode=mode,
+            restricted_message=restricted_message,
+            actor_id=ctx.actor_id,
+        )
+    except Exception as error:
+        await _finish_write(
+            ctx,
+            outcome="platform_failure",
+            detail=f"group_id={group_id};error={type(error).__name__}",
+        )
+        raise PlatformFailure(f"问答权限保存失败；操作编号 {ctx.operation_id}") from error
+    await _finish_write(
+        ctx,
+        outcome="success",
+        detail=f"group_id={group_id};access_mode={mode}",
+    )
+    label = ACCESS_MODE_LABELS[mode]
+    return f"已将群 {group_id} 问答权限设为{label}"
+
+
+async def handle_qa(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    group_id = int(ctx.target_group_id)
+    value = ctx.command.arguments.strip()
+    if not value or value == "列表":
+        rows = await store.list_qa_entries(scope_type="group", scope_id=group_id)
+        return _qa_list_text(rows, scope_label=f"群 {group_id} ")
+    if value == "权限" or value.startswith("权限 "):
+        return await _qa_permission(bot, ctx, group_id=group_id, value=value)
+    if value == "加" or value.startswith("加 "):
+        return await _qa_upsert(
+            bot,
+            event,
+            ctx,
+            scope_type="group",
+            scope_id=group_id,
+            scope_label=f"群 {group_id} ",
+            update=False,
+            value=value,
+        )
+    if value == "改" or value.startswith("改 "):
+        return await _qa_upsert(
+            bot,
+            event,
+            ctx,
+            scope_type="group",
+            scope_id=group_id,
+            scope_label=f"群 {group_id} ",
+            update=True,
+            value=value,
+        )
+    if value == "删" or value.startswith("删 "):
+        return await _qa_delete(
+            ctx,
+            scope_type="group",
+            scope_id=group_id,
+            scope_label=f"群 {group_id} ",
+            value=value,
+        )
+    raise InputError("问答参数无效。", example="@Bot 问答 加 精确 <问题> => <答案>")
+
+
+async def handle_global_qa(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    management_group, value = await _split_management_scope(ctx.command.arguments)
+    management_group_id = int(management_group["id"])
+    scope_label = f"分组 {management_group['name']} "
+    if not value or value == "列表":
+        rows = await store.list_qa_entries(
+            scope_type="management_group",
+            scope_id=management_group_id,
+        )
+        return _qa_list_text(rows, scope_label=scope_label)
+    if value == "加" or value.startswith("加 "):
+        return await _qa_upsert(
+            bot,
+            event,
+            ctx,
+            scope_type="management_group",
+            scope_id=management_group_id,
+            scope_label=scope_label,
+            update=False,
+            value=value,
+        )
+    if value == "改" or value.startswith("改 "):
+        return await _qa_upsert(
+            bot,
+            event,
+            ctx,
+            scope_type="management_group",
+            scope_id=management_group_id,
+            scope_label=scope_label,
+            update=True,
+            value=value,
+        )
+    if value == "删" or value.startswith("删 "):
+        return await _qa_delete(
+            ctx,
+            scope_type="management_group",
+            scope_id=management_group_id,
+            scope_label=scope_label,
+            value=value,
+        )
+    raise InputError(
+        "全局问答参数无效。",
+        example="@Bot 全局问答 项目A 加 精确 <问题> => <答案>",
+    )
+
+
 async def handle_join_verification(
     bot: Bot,
     event: MessageEvent,
@@ -1892,12 +2292,14 @@ HANDLERS: dict[str, Handler] = {
     "scan": handle_scan,
     "analysis": handle_analysis,
     "export": handle_export,
+    "qa": handle_qa,
     "settings": handle_settings,
     "capacity": handle_capacity,
     "entry_group": handle_entry_group,
     "audit": handle_audit,
     "help": handle_help,
     "blacklist_remove": handle_blacklist_remove,
+    "global_qa": handle_global_qa,
     "global_forbidden_words": handle_global_forbidden_words,
     "global_sync": handle_global_sync,
     "global_lock": handle_global_lock,

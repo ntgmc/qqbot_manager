@@ -17,6 +17,7 @@ T = TypeVar("T")
 MIGRATION_V3 = "0003_flat_commands"
 MIGRATION_V4 = "0004_join_verification"
 MIGRATION_V5 = "0005_management_groups"
+MIGRATION_V7 = "0007_question_answers"
 DEFAULT_MANAGEMENT_GROUP_ID = 1
 DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
@@ -92,6 +93,7 @@ class Database:
                 self._migrate_default_management_group_data(connection)
                 self._create_verification_tables(connection)
                 self._upgrade_verification_columns(connection)
+                self._create_qa_tables(connection)
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V4, int(time.time())),
@@ -99,6 +101,10 @@ class Database:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V5, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V7, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -400,6 +406,57 @@ class Database:
             """,
             (int(time.time()),),
         )
+
+    @staticmethod
+    def _create_qa_tables(connection: sqlite3.Connection) -> None:
+        statements = (
+            """
+            CREATE TABLE IF NOT EXISTS qa_entries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scope_type TEXT NOT NULL CHECK(
+                    scope_type IN ('group', 'management_group')
+                ),
+                scope_id INTEGER NOT NULL CHECK(scope_id > 0),
+                match_mode TEXT NOT NULL CHECK(
+                    match_mode IN ('exact', 'fuzzy', 'regex')
+                ),
+                question TEXT NOT NULL,
+                normalized_question TEXT NOT NULL,
+                answer_text TEXT NOT NULL DEFAULT '',
+                answer_images_json TEXT NOT NULL DEFAULT '[]',
+                created_by INTEGER NOT NULL,
+                updated_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_qa_entries_scope
+            ON qa_entries(scope_type, scope_id, id)
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS idx_qa_entries_normalized
+            ON qa_entries(scope_type, scope_id, normalized_question)
+            """,
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_qa_entries_exact_unique
+            ON qa_entries(scope_type, scope_id, normalized_question)
+            WHERE match_mode = 'exact'
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS qa_group_settings (
+                group_id INTEGER PRIMARY KEY,
+                access_mode TEXT NOT NULL DEFAULT 'manager' CHECK(
+                    access_mode IN ('manager', 'all')
+                ),
+                restricted_message TEXT NOT NULL DEFAULT '仅管理可用。',
+                updated_by INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+        )
+        for statement in statements:
+            connection.execute(statement)
 
     @staticmethod
     def _create_management_group_tables(
@@ -712,6 +769,242 @@ class Database:
             ).rowcount
 
         return await self._write(delete)
+
+    async def list_qa_entries(
+        self,
+        *,
+        scope_type: str,
+        scope_id: int,
+    ) -> list[dict[str, Any]]:
+        if scope_type not in {"group", "management_group"}:
+            raise ValueError("invalid Q&A scope")
+
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = connection.execute(
+                """
+                SELECT * FROM qa_entries
+                WHERE scope_type = ? AND scope_id = ?
+                ORDER BY id ASC
+                """,
+                (scope_type, scope_id),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return await self._read(select)
+
+    async def get_qa_entry(self, entry_id: int) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM qa_entries WHERE id = ?",
+                (entry_id,),
+            ).fetchone()
+            return None if row is None else dict(row)
+
+        return await self._read(select)
+
+    async def add_qa_entry(
+        self,
+        *,
+        scope_type: str,
+        scope_id: int,
+        match_mode: str,
+        question: str,
+        normalized_question: str,
+        answer_text: str,
+        answer_images_json: str,
+        actor_id: int,
+    ) -> int:
+        if scope_type not in {"group", "management_group"}:
+            raise ValueError("invalid Q&A scope")
+        if match_mode not in {"exact", "fuzzy", "regex"}:
+            raise ValueError("invalid Q&A match mode")
+        now = int(time.time())
+
+        def insert(connection: sqlite3.Connection) -> int:
+            if match_mode == "exact":
+                duplicate = connection.execute(
+                    """
+                    SELECT 1 FROM qa_entries
+                    WHERE scope_type = ? AND scope_id = ?
+                      AND match_mode = 'exact'
+                      AND normalized_question = ?
+                    LIMIT 1
+                    """,
+                    (scope_type, scope_id, normalized_question),
+                ).fetchone()
+                if duplicate is not None:
+                    raise ValueError("同一作用域已存在相同的精确问题。")
+            cursor = connection.execute(
+                """
+                INSERT INTO qa_entries(
+                    scope_type, scope_id, match_mode, question,
+                    normalized_question, answer_text, answer_images_json,
+                    created_by, updated_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    scope_type,
+                    scope_id,
+                    match_mode,
+                    question,
+                    normalized_question,
+                    answer_text,
+                    answer_images_json,
+                    actor_id,
+                    actor_id,
+                    now,
+                    now,
+                ),
+            )
+            return int(cursor.lastrowid)
+
+        return await self._write(insert)
+
+    async def update_qa_entry(
+        self,
+        *,
+        entry_id: int,
+        scope_type: str,
+        scope_id: int,
+        match_mode: str,
+        question: str,
+        normalized_question: str,
+        answer_text: str,
+        answer_images_json: str,
+        actor_id: int,
+    ) -> dict[str, Any] | None:
+        if scope_type not in {"group", "management_group"}:
+            raise ValueError("invalid Q&A scope")
+        if match_mode not in {"exact", "fuzzy", "regex"}:
+            raise ValueError("invalid Q&A match mode")
+        now = int(time.time())
+
+        def update(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            current = connection.execute(
+                """
+                SELECT * FROM qa_entries
+                WHERE id = ? AND scope_type = ? AND scope_id = ?
+                """,
+                (entry_id, scope_type, scope_id),
+            ).fetchone()
+            if current is None:
+                return None
+            if match_mode == "exact":
+                duplicate = connection.execute(
+                    """
+                    SELECT 1 FROM qa_entries
+                    WHERE scope_type = ? AND scope_id = ?
+                      AND match_mode = 'exact'
+                      AND normalized_question = ? AND id <> ?
+                    LIMIT 1
+                    """,
+                    (scope_type, scope_id, normalized_question, entry_id),
+                ).fetchone()
+                if duplicate is not None:
+                    raise ValueError("同一作用域已存在相同的精确问题。")
+            connection.execute(
+                """
+                UPDATE qa_entries
+                SET match_mode = ?, question = ?, normalized_question = ?,
+                    answer_text = ?, answer_images_json = ?,
+                    updated_by = ?, updated_at = ?
+                WHERE id = ? AND scope_type = ? AND scope_id = ?
+                """,
+                (
+                    match_mode,
+                    question,
+                    normalized_question,
+                    answer_text,
+                    answer_images_json,
+                    actor_id,
+                    now,
+                    entry_id,
+                    scope_type,
+                    scope_id,
+                ),
+            )
+            return dict(current)
+
+        return await self._write(update)
+
+    async def delete_qa_entry(
+        self,
+        *,
+        entry_id: int,
+        scope_type: str,
+        scope_id: int,
+    ) -> dict[str, Any] | None:
+        if scope_type not in {"group", "management_group"}:
+            raise ValueError("invalid Q&A scope")
+
+        def delete(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            current = connection.execute(
+                """
+                SELECT * FROM qa_entries
+                WHERE id = ? AND scope_type = ? AND scope_id = ?
+                """,
+                (entry_id, scope_type, scope_id),
+            ).fetchone()
+            if current is None:
+                return None
+            connection.execute(
+                """
+                DELETE FROM qa_entries
+                WHERE id = ? AND scope_type = ? AND scope_id = ?
+                """,
+                (entry_id, scope_type, scope_id),
+            )
+            return dict(current)
+
+        return await self._write(delete)
+
+    async def get_qa_group_setting(self, group_id: int) -> dict[str, Any]:
+        def select(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = connection.execute(
+                "SELECT * FROM qa_group_settings WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "group_id": group_id,
+                    "access_mode": "manager",
+                    "restricted_message": "仅管理可用。",
+                    "updated_by": 0,
+                    "updated_at": 0,
+                }
+            return dict(row)
+
+        return await self._read(select)
+
+    async def update_qa_group_setting(
+        self,
+        *,
+        group_id: int,
+        access_mode: str,
+        restricted_message: str,
+        actor_id: int,
+    ) -> None:
+        if access_mode not in {"manager", "all"}:
+            raise ValueError("invalid Q&A access mode")
+        now = int(time.time())
+
+        def upsert(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                INSERT INTO qa_group_settings(
+                    group_id, access_mode, restricted_message,
+                    updated_by, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    access_mode = excluded.access_mode,
+                    restricted_message = excluded.restricted_message,
+                    updated_by = excluded.updated_by,
+                    updated_at = excluded.updated_at
+                """,
+                (group_id, access_mode, restricted_message, actor_id, now),
+            )
+
+        await self._write(upsert)
 
     async def save_analysis_report(
         self,
@@ -2225,6 +2518,7 @@ class Database:
             "global_blacklist", "forbidden_words",
             "management_groups", "management_group_members",
             "management_group_blacklist", "management_group_forbidden_words",
+            "qa_entries", "qa_group_settings",
         )
 
         def select(connection: sqlite3.Connection) -> dict[str, int]:
