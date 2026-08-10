@@ -1495,6 +1495,7 @@ async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
     return build_help_text(
         ctx.actor_role,
         management_entry=ctx.command.is_management_entry,
+        private_chat=bool(ctx.parameters.get("private_chat")),
         topic=ctx.command.arguments.strip(),
     )
 

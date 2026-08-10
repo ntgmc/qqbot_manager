@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
+from nonebot.adapters.milky.event import FriendMessageEvent
 
 
 nonebot.init(
@@ -30,6 +31,7 @@ from plugins.manager_suite.database import (
     Database,
     plugin_config,
 )
+from plugins.manager_suite import commands as manager_commands
 from plugins.manager_suite.config import Config
 from plugins.manager_suite.interaction import (
     COMMAND_SPECS,
@@ -175,7 +177,40 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(punctuation.action, "禁言")
         self.assertEqual(punctuation.arguments, "123456789 10")
 
-    def test_global_commands_only_parse_in_management_group(self) -> None:
+    def test_private_chat_is_management_entry_and_requires_target_group(self) -> None:
+        global_command = parse_flat_command(
+            "全局统计",
+            chat_group_id=2_000,
+            management_group_id=1_000,
+            managed_group_ids={2_101},
+            is_private=True,
+        )
+        assert global_command not in {None, "confirm"}
+        self.assertTrue(global_command.is_management_entry)
+        self.assertIsNone(global_command.target_group_id)
+
+        group_command = parse_flat_command(
+            "2101 状态",
+            chat_group_id=2_000,
+            management_group_id=1_000,
+            managed_group_ids={2_101},
+            is_private=True,
+        )
+        assert group_command not in {None, "confirm"}
+        self.assertTrue(group_command.is_management_entry)
+        self.assertEqual(group_command.target_group_id, 2_101)
+
+        self.assertIsNone(
+            parse_flat_command(
+                "状态",
+                chat_group_id=2_000,
+                management_group_id=1_000,
+                managed_group_ids={2_101},
+                is_private=True,
+            )
+        )
+
+    def test_global_commands_do_not_parse_in_managed_group(self) -> None:
         global_command = parse_flat_command(
             "全局统计",
             chat_group_id=1000,
@@ -245,6 +280,11 @@ class ParserTests(unittest.TestCase):
         owner_help = build_help_text("owner", management_entry=True)
         self.assertIn("@Bot 全局统计", owner_help)
         self.assertIn("@Bot <群> 清理", owner_help)
+        private_help = build_help_text(
+            "owner", management_entry=True, private_chat=True
+        )
+        self.assertIn("全局统计", private_help)
+        self.assertNotIn("@Bot", private_help)
 
     def test_join_verification_is_group_owner_confirmed_command(self) -> None:
         spec = get_spec("入群验证")
@@ -283,6 +323,94 @@ class ParserTests(unittest.TestCase):
             "Asia/Shanghai",
         )
         self.assertEqual(exact_end - exact_start, 3600)
+
+
+class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_private_message_dispatches_without_mention(self) -> None:
+        event = FriendMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": 2_000,
+                    "message_seq": 7,
+                    "sender_id": 2_000,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "全局统计"}}
+                    ],
+                },
+            }
+        )
+
+        class PrivateBot:
+            self_id = "99"
+
+            def __init__(self) -> None:
+                self.sent: list[object] = []
+
+            async def send(self, _event, message) -> None:
+                self.sent.append(message)
+
+        bot = PrivateBot()
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                manager_commands.permissions,
+                "require_role",
+                new=AsyncMock(return_value="owner"),
+            ),
+            patch.object(
+                manager_commands,
+                "execute_command",
+                new=AsyncMock(return_value="已处理"),
+            ) as execute,
+        ):
+            manager_commands.confirmations.clear_all()
+            await manager_commands.handle_admin_command(bot, event)
+
+        self.assertEqual(bot.sent, ["已处理"])
+        context = execute.call_args.args[2]
+        self.assertEqual(context.chat_group_id, -2_000)
+        self.assertTrue(context.command.is_management_entry)
+        self.assertTrue(context.parameters["private_chat"])
+
+    async def test_unrecognized_private_text_is_left_for_other_handlers(self) -> None:
+        event = FriendMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": 2_000,
+                    "message_seq": 8,
+                    "sender_id": 2_000,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "42"}}
+                    ],
+                },
+            }
+        )
+
+        class PrivateBot:
+            self_id = "99"
+
+            async def send(self, *_args) -> None:
+                raise AssertionError("unrecognized private text must be ignored")
+
+        with patch.object(
+            manager_commands.permissions,
+            "alias_map",
+            new=AsyncMock(return_value={}),
+        ) as alias_map:
+            await manager_commands.handle_admin_command(PrivateBot(), event)
+        alias_map.assert_not_awaited()
 
 
 class ConfirmationTests(unittest.TestCase):

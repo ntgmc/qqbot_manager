@@ -228,8 +228,9 @@ def parse_flat_command(
     management_group_id: int,
     managed_group_ids: set[int],
     aliases: dict[str, int] | None = None,
+    is_private: bool = False,
 ) -> ParsedCommand | Literal["confirm"] | None:
-    """Parse only canonical V3 commands; unknown chat returns ``None``."""
+    """Parse only canonical V3 commands; private chat is a management entry."""
 
     value = normalize_spacing(text)
     if not value:
@@ -238,7 +239,7 @@ def parse_flat_command(
         return "confirm"
     alias_map = aliases or {}
 
-    if chat_group_id == management_group_id:
+    if is_private or chat_group_id == management_group_id:
         head, arguments = _split_head(value)
         global_spec = GLOBAL_SPECS.get(head)
         if global_spec is not None:
@@ -288,6 +289,7 @@ def build_help_text(
     role: str,
     *,
     management_entry: bool,
+    private_chat: bool = False,
     topic: str = "",
 ) -> str:
     specs = [
@@ -304,7 +306,7 @@ def build_help_text(
     }
     lines = ["可用命令："]
     for spec in unique.values():
-        prefix = "@Bot "
+        prefix = "" if private_chat else "@Bot "
         if management_entry and spec.scope == "group":
             prefix += "<群> "
         lines.append(f"{prefix}{spec.usage} — {spec.description}")
