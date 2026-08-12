@@ -26,7 +26,6 @@ from plugins.manager_suite.interaction import COMMAND_SPECS, InputError, parse_f
 from plugins.manager_suite.qa import (
     build_qa_message,
     image_filenames,
-    is_qa_maintenance_text,
     match_entry,
     message_mentions_bot,
     normalize_qa_text,
@@ -81,8 +80,6 @@ class QAMatchingTests(unittest.TestCase):
         )
         self.assertTrue(message_mentions_bot(event, 1234))
         self.assertFalse(message_mentions_bot(event, 9999))
-        self.assertTrue(is_qa_maintenance_text("问答 加 精确 A => B"))
-        self.assertFalse(is_qa_maintenance_text("今天问答吗"))
 
     def test_payload_validation(self) -> None:
         self.assertEqual(

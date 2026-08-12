@@ -1093,6 +1093,7 @@ class Database:
         group_id: int | None = None,
         actor_id: int | None = None,
         action: str | None = None,
+        operation_id: str | None = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -1107,6 +1108,9 @@ class Database:
             if action:
                 clauses.append("action = ?")
                 parameters.append(action)
+            if operation_id is not None:
+                clauses.append("operation_id = ?")
+                parameters.append(operation_id)
             where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
             parameters.append(max(1, min(limit, 100)))
             rows = connection.execute(

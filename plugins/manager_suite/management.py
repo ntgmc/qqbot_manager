@@ -148,6 +148,7 @@ def _member_target(
     ctx: CommandContext,
     *,
     allow_remainder: bool,
+    allow_qq: bool = False,
 ) -> tuple[int, str]:
     arguments = ctx.command.arguments.strip()
     if ctx.command.is_management_entry:
@@ -162,6 +163,12 @@ def _member_target(
         if not allow_remainder and remainder.strip():
             raise InputError("此命令不接受额外参数。")
         return int(head), remainder.strip() if separator else ""
+    if allow_qq and arguments:
+        head, separator, remainder = arguments.partition(" ")
+        if head.isdecimal():
+            if not allow_remainder and remainder.strip():
+                raise InputError("此命令不接受额外参数。")
+            return int(head), remainder.strip() if separator else ""
     if len(ctx.mentions) != 1:
         raise InputError(
             "必须且只能 @ 一名目标成员。",
@@ -189,6 +196,35 @@ async def _validate_target(
     ctx.target_user_id = target_user_id
     ctx.target_role = target_role
     return target_role
+
+
+async def _validate_blacklist_target(
+    bot: Bot,
+    ctx: CommandContext,
+    target_user_id: int,
+) -> None:
+    if target_user_id == int(bot.self_id):
+        raise InputError("不能操作 Bot 自身。")
+    if target_user_id == ctx.actor_id:
+        raise InputError("不能操作自己。")
+    if target_user_id == int(plugin_config.owner_user_id):
+        raise InputError("不能操作主人。")
+    if (
+        target_user_id in await permissions.effective_super_admin_ids()
+        and not role_is_above(ctx.actor_role, "super_admin")
+    ):
+        raise PermissionDenied("只能操作权限低于自己的成员。")
+    try:
+        target_role = await permissions.role_for_group(
+            bot,
+            user_id=target_user_id,
+            group_id=ctx.target_group_id,
+        )
+    except PermissionDenied:
+        target_role = None
+    if target_role is not None and not role_is_above(ctx.actor_role, target_role):
+        raise PermissionDenied("只能操作权限低于自己的成员。")
+    ctx.target_user_id = target_user_id
 
 
 async def _start_write(ctx: CommandContext, action: str | None = None) -> None:
@@ -538,8 +574,8 @@ async def handle_kick(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
 
 
 async def handle_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    user_id, reason = _member_target(ctx, allow_remainder=True)
-    await _validate_target(bot, ctx, user_id)
+    user_id, reason = _member_target(ctx, allow_remainder=True, allow_qq=True)
+    await _validate_blacklist_target(bot, ctx, user_id)
     management_group_id = await store.management_group_for_group(
         int(ctx.target_group_id)
     )
@@ -1480,6 +1516,21 @@ async def handle_entry_group(bot: Bot, event: MessageEvent, ctx: CommandContext)
 
 async def handle_audit(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     value = ctx.command.arguments.strip()
+    if value and len(value) == 12 and all(c in "0123456789ABCDEFabcdef" for c in value):
+        rows = await store.list_audit_logs(operation_id=value.upper(), limit=1)
+        if not rows:
+            return "没有找到该操作编号的审计记录。"
+        row = rows[0]
+        detail = str(row.get("detail") or "").strip()
+        return "\n".join(
+            (
+                f"操作编号：{row['operation_id']}",
+                f"动作：{row['action']} · 结果：{row['outcome']}",
+                f"操作者：{row['actor_id']} · 目标群：{row['target_group_id'] or '无'}",
+                f"时间：{format_timestamp(int(row['created_at']), plugin_config.timezone)}",
+                f"详情：{detail or '无'}",
+            )
+        )
     limit = 20 if not value else _parse_int(value, name="审计数量", minimum=1, maximum=50)
     rows = await store.list_audit_logs(group_id=ctx.target_group_id, limit=limit)
     if not rows:

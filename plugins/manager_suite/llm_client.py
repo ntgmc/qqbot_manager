@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from urllib.parse import urlparse
 from typing import Any
 
 import httpx
+from nonebot import logger
 
 from .config import Config
 from .utils import format_timestamp
@@ -56,7 +59,24 @@ class LLMClient:
             )
 
         assert self.config.llm_api_key is not None
-        endpoint = f"{self.config.llm_base_url.rstrip('/')}/chat/completions"
+        base_url = self.config.llm_base_url.rstrip("/")
+        endpoint = (
+            base_url
+            if base_url.endswith("/chat/completions")
+            else f"{base_url}/chat/completions"
+        )
+        host = urlparse(endpoint).hostname or self.config.llm_base_url
+        proxy_names = (
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        )
+        proxy_label = (
+            "已设置" if any(os.environ.get(name) for name in proxy_names) else "未设置"
+        )
         headers = {
             "Authorization": f"Bearer {self.config.llm_api_key.get_secret_value()}",
             "Content-Type": "application/json",
@@ -92,6 +112,13 @@ class LLMClient:
                     httpx.ProxyError,
                 ) as error:
                     if attempt < self.config.llm_connect_retries:
+                        logger.warning(
+                            "大模型连接失败：host={};attempt={}/{};error={}",
+                            host,
+                            attempt + 1,
+                            self.config.llm_connect_retries + 1,
+                            type(error).__name__,
+                        )
                         await asyncio.sleep(2 ** attempt)
                         continue
                     attempts = self.config.llm_connect_retries + 1
@@ -103,7 +130,8 @@ class LLMClient:
                         message = "无法连接大模型接口"
                     raise LLMResponseError(
                         f"{message}（已尝试 {attempts} 次）；"
-                        "请检查 LLM_BASE_URL、DNS、代理和服务网络。"
+                        f"请检查 LLM_BASE_URL（{host}）、DNS、代理（当前{proxy_label}）"
+                        "和服务网络。"
                     ) from error
                 except httpx.TimeoutException as error:
                     raise LLMResponseError(

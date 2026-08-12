@@ -158,7 +158,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [@成员] <数量>", "撤回回复消息或最近消息"),
     CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <@成员> [分钟]", "禁言或解禁成员"),
     CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <@成员>", "踢出成员"),
-    CommandSpec("拉黑", "group", "super_admin", "member", True, "blacklist_add", "拉黑 <@成员> [原因]", "全局拉黑成员"),
+    CommandSpec("拉黑", "group", "super_admin", "qq", True, "blacklist_add", "拉黑 <QQ号|@成员> [原因]", "全局拉黑成员"),
     CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <@成员>", "设置群管理员"),
     CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <@成员>", "撤销群管理员"),
     CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <@成员> [原因]", "记录一次违规"),
@@ -180,8 +180,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("设置", "group", "admin", "none", False, "settings", "设置", "查看群设置"),
     CommandSpec("容量", "group", "group_owner", "none", False, "capacity", "容量 <人数>", "设置容量阈值"),
     CommandSpec("入口", "group", "super_admin", "none", True, "entry_group", "<群> 入口", "设置唯一入口群", management_only=True),
-    CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量]", "查看群审计"),
-    CommandSpec("帮助", "group", "admin", "none", False, "help", "帮助 [动作]", "查看群命令帮助"),
+    CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量|操作编号]", "查看群审计"),
+    CommandSpec("帮助", "group", "admin", "none", False, "help", "帮助 [分类]", "查看群命令帮助"),
     CommandSpec("解黑", "global", "super_admin", "qq", True, "blacklist_remove", "解黑 [分组] <QQ号>", "移出分组黑名单"),
     CommandSpec("全局问答", "global", "super_admin", "none", False, "global_qa", "全局问答 [分组] [列表|加|改|删 ...]", "管理分组全局问答"),
     CommandSpec("全局违禁词", "global", "super_admin", "none", False, "global_forbidden_words", "全局违禁词 [分组] [+|- <词>]", "管理分组统一违禁词"),
@@ -199,13 +199,72 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("群别名", "global", "super_admin", "none", True, "group_alias", "群别名 [<群号> <别名>|删 <群号>]", "管理群别名"),
     CommandSpec("管理分组", "global", "super_admin", "none", False, "management_groups", "管理分组 [新建 <名称>|删除 <名称>|加群 <名称> <群>|移群 <群>]", "管理项目分组及群归属"),
     CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号>]", "管理动态超管"),
-    CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量]", "查看全局审计"),
-    CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [动作]", "查看可用命令"),
+    CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量|操作编号]", "查看全局审计"),
+    CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类]", "查看可用命令"),
 )
 
 GROUP_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "group"}
 GLOBAL_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "global"}
 CANONICAL_WORDS = frozenset({spec.word for spec in COMMAND_SPECS} | {"确认"})
+
+HELP_CATEGORIES: tuple[str, ...] = (
+    "消息管理",
+    "成员管理",
+    "内容管理",
+    "黑名单",
+    "群设置",
+    "查询分析",
+    "问答",
+    "全局管理",
+    "系统",
+)
+
+HELP_CATEGORY_BY_WORD: dict[str, str] = {
+    "撤回": "消息管理",
+    "禁言": "成员管理",
+    "踢": "成员管理",
+    "设管": "成员管理",
+    "撤管": "成员管理",
+    "警告": "成员管理",
+    "违规": "成员管理",
+    "撤警": "成员管理",
+    "违禁词": "内容管理",
+    "白名单": "内容管理",
+    "全局违禁词": "内容管理",
+    "全局同步": "内容管理",
+    "拉黑": "黑名单",
+    "解黑": "黑名单",
+    "黑名单": "黑名单",
+    "清空黑名单": "黑名单",
+    "锁群": "群设置",
+    "解锁群": "群设置",
+    "清理": "群设置",
+    "自动清理": "群设置",
+    "入群验证": "群设置",
+    "容量": "群设置",
+    "入口": "群设置",
+    "全局锁群": "群设置",
+    "全局解锁": "群设置",
+    "全局欢迎": "群设置",
+    "入口告警": "群设置",
+    "状态": "查询分析",
+    "成员": "查询分析",
+    "扫描": "查询分析",
+    "分析": "查询分析",
+    "导出": "查询分析",
+    "设置": "查询分析",
+    "审计": "查询分析",
+    "全局统计": "查询分析",
+    "全扫": "查询分析",
+    "换群": "查询分析",
+    "群组": "查询分析",
+    "问答": "问答",
+    "全局问答": "问答",
+    "群别名": "全局管理",
+    "管理分组": "全局管理",
+    "超管": "全局管理",
+    "帮助": "系统",
+}
 
 
 def normalize_spacing(text: str) -> str:
@@ -297,19 +356,54 @@ def build_help_text(
         for spec in COMMAND_SPECS
         if role_allows(role, spec.minimum_role)
         and (management_entry or spec.scope == "group")
-        and (not topic or spec.word == topic)
+        and (
+            not topic
+            or spec.word == topic
+            or HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == topic
+        )
     ]
     if not specs:
         return "没有匹配且当前角色可执行的规范命令。"
     unique: dict[tuple[str, str], CommandSpec] = {
         (spec.scope, spec.word): spec for spec in specs
     }
-    lines = ["可用命令："]
-    for spec in unique.values():
+
+    def command_line(spec: CommandSpec) -> str:
         prefix = "" if private_chat else "@Bot "
         if management_entry and spec.scope == "group":
             prefix += "<群> "
-        lines.append(f"{prefix}{spec.usage} — {spec.description}")
+        return f"{prefix}{spec.usage} — {spec.description}"
+
+    if not topic:
+        categories: list[str] = []
+        for category in HELP_CATEGORIES:
+            count = sum(
+                1
+                for spec in unique.values()
+                if HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == category
+            )
+            if count:
+                categories.append(f"{category}（{count} 条）")
+        if not categories:
+            return "没有匹配且当前角色可执行的命令分类。"
+        lines = ["可用分类："]
+        lines.extend(f"{index}. {category}" for index, category in enumerate(categories, 1))
+        hint = "帮助 <分类>" if private_chat else "@Bot 帮助 <分类>"
+        lines.append(f"发送 {hint} 查看命令。")
+        return "\n".join(lines)
+
+    category_specs = [
+        spec
+        for spec in unique.values()
+        if HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == topic
+    ]
+    word_specs = [spec for spec in unique.values() if spec.word == topic]
+    selected = category_specs or word_specs
+    if not selected:
+        hint = "帮助" if private_chat else "@Bot 帮助"
+        return f"没有找到分类或命令：{topic}；发送 {hint} 查看可用分类。"
+    lines = [f"{topic}："]
+    lines.extend(command_line(spec) for spec in selected)
     return "\n".join(lines)
 
 

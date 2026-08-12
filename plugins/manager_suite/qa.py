@@ -270,11 +270,6 @@ def message_mentions_bot(event: GroupMessageEvent, bot_id: int) -> bool:
     )
 
 
-def is_qa_maintenance_text(text: str) -> bool:
-    normalized = normalize_qa_text(text)
-    return normalized == "问答" or normalized.startswith("问答 ")
-
-
 def build_qa_message(entry: dict[str, Any]) -> Message:
     message = Message()
     answer_text = str(entry.get("answer_text", ""))
@@ -331,7 +326,7 @@ async def handle_qa_trigger(bot: Bot, event: GroupMessageEvent) -> None:
         return
 
     text = event.get_plaintext().strip()
-    if not text or is_qa_maintenance_text(text):
+    if not text:
         return
 
     try:

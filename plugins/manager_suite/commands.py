@@ -69,11 +69,13 @@ async def _audit_error(
     already_started: bool = False,
 ) -> None:
     try:
+        message = str(error).replace("\n", " ").strip()
+        detail = f"error={type(error).__name__};message={message[:200]}"
         if already_started:
             await store.update_audit(
                 operation_id,
                 outcome=error.outcome,
-                detail=f"error={type(error).__name__}",
+                detail=detail,
             )
         elif parsed is not None or error.action is not None:
             await store.record_audit(
@@ -90,7 +92,7 @@ async def _audit_error(
                 ),
                 target_user_id=target_user_id,
                 outcome=error.outcome,
-                detail=f"error={type(error).__name__}",
+                detail=detail,
             )
     except Exception:
         logger.exception("记录命令失败审计失败：operation_id={}", operation_id)

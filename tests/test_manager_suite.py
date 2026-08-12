@@ -51,8 +51,10 @@ from plugins.manager_suite.interaction import (
 from plugins.manager_suite.llm_client import LLMClient, LLMResponseError
 from plugins.manager_suite.locks import lock_group, unlock_expired_groups
 from plugins.manager_suite.management import (
+    _member_target,
     confirmations,
     execute_confirmation,
+    handle_audit,
     handle_analysis,
     handle_export,
     handle_global_forbidden_words,
@@ -272,19 +274,60 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(role_is_above("super_admin", "group_owner"))
         self.assertFalse(role_is_above("admin", "admin"))
 
-    def test_help_filters_by_role_and_context(self) -> None:
+    def test_help_is_categorized_second_level_menu(self) -> None:
         group_help = build_help_text("admin", management_entry=False)
-        self.assertIn("@Bot 撤回 [", group_help)
+        self.assertIn("可用分类：", group_help)
+        self.assertIn("消息管理", group_help)
+        self.assertNotIn("@Bot 撤回 [", group_help)
         self.assertNotIn("全局锁群", group_help)
         self.assertNotIn("违禁词", group_help)
+
+        group_members = build_help_text(
+            "admin", management_entry=False, topic="成员管理"
+        )
+        self.assertIn("@Bot 禁言 <@成员>", group_members)
+        self.assertIn("@Bot 警告 <@成员>", group_members)
+        self.assertNotIn("全局锁群", group_members)
+
         owner_help = build_help_text("owner", management_entry=True)
-        self.assertIn("@Bot 全局统计", owner_help)
-        self.assertIn("@Bot <群> 清理", owner_help)
+        self.assertIn("可用分类：", owner_help)
+        self.assertIn("全局管理", owner_help)
+        self.assertNotIn("@Bot 全局统计", owner_help)
+
+        owner_query = build_help_text(
+            "owner", management_entry=True, topic="查询分析"
+        )
+        self.assertIn("@Bot 全局统计", owner_query)
+        owner_settings = build_help_text(
+            "owner", management_entry=True, topic="群设置"
+        )
+        self.assertIn("@Bot <群> 清理", owner_settings)
+
         private_help = build_help_text(
             "owner", management_entry=True, private_chat=True
         )
-        self.assertIn("全局统计", private_help)
+        self.assertIn("帮助 <分类>", private_help)
         self.assertNotIn("@Bot", private_help)
+
+    def test_blacklist_accepts_qq_number_in_group(self) -> None:
+        parsed = parse_flat_command(
+            "拉黑 3937762649 广告",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        self.assertNotIn(parsed, (None, "confirm"))
+        ctx = CommandContext(
+            bot_id=9999,
+            chat_group_id=2101,
+            actor_id=2000,
+            actor_role="super_admin",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="OP",
+        )
+        user_id, reason = _member_target(ctx, allow_remainder=True, allow_qq=True)
+        self.assertEqual((user_id, reason), (3937762649, "广告"))
 
     def test_join_verification_is_group_owner_confirmed_command(self) -> None:
         spec = get_spec("入群验证")
@@ -442,6 +485,55 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self.temp_directory.cleanup()
+
+    async def test_audit_lookup_by_operation_id(self) -> None:
+        await self.database.record_audit(
+            operation_id="FEA25F571E13",
+            actor_id=200,
+            actor_role="super_admin",
+            action="analysis",
+            target_group_id=2101,
+            outcome="platform_failure",
+            detail="error=LLMResponseError;message=连接大模型接口超时",
+        )
+        rows = await self.database.list_audit_logs(
+            operation_id="FEA25F571E13",
+            limit=1,
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["operation_id"], "FEA25F571E13")
+        self.assertIn("连接大模型接口超时", rows[0]["detail"])
+
+    async def test_handle_audit_lookup_by_operation_id(self) -> None:
+        await self.database.record_audit(
+            operation_id="FEA25F571E13",
+            actor_id=200,
+            actor_role="super_admin",
+            action="analysis",
+            target_group_id=2101,
+            outcome="platform_failure",
+            detail="error=LLMResponseError;message=连接大模型接口超时",
+        )
+        parsed = parse_flat_command(
+            "审计 FEA25F571E13",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        self.assertNotIn(parsed, (None, "confirm"))
+        ctx = CommandContext(
+            bot_id=99,
+            chat_group_id=2101,
+            actor_id=200,
+            actor_role="super_admin",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="OP",
+        )
+        with patch("plugins.manager_suite.management.store", self.database):
+            result = await handle_audit(SimpleNamespace(), SimpleNamespace(), ctx)
+        self.assertIn("FEA25F571E13", result)
+        self.assertIn("连接大模型接口超时", result)
 
     async def test_v3_tables_and_settings_exist(self) -> None:
         with closing(sqlite3.connect(self.database.path)) as connection:
