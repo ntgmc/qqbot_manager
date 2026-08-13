@@ -9,7 +9,8 @@ from typing import Any, Awaitable, Callable
 
 from nonebot import logger
 from nonebot.adapters.milky import Bot
-from nonebot.adapters.milky.event import MessageEvent
+from nonebot.adapters.milky.event import FriendMessageEvent, GroupMessageEvent, MessageEvent
+from nonebot.adapters.milky.message import MessageSegment
 
 from .database import (
     DEFAULT_MANAGEMENT_GROUP_ID,
@@ -60,6 +61,7 @@ from .qa import (
     save_uploaded_images,
     validate_qa_payload,
 )
+from .report_renderer import render_markdown_to_png
 from .utils import format_timestamp
 
 
@@ -941,7 +943,32 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         start_time=start, end_time=end, model=plugin_config.llm_model,
         message_count=len(messages), report=report,
     )
-    return f"分析报告 #{report_id}（{label}，{len(messages)} 条）\n{report}"
+    timestamp = int(time.time())
+    markdown_path = (
+        _analysis_report_directory()
+        / f"analysis_{ctx.target_group_id}_{start}_{end}_{timestamp}.md"
+    )
+    png_path = markdown_path.with_suffix(".png")
+    try:
+        await asyncio.to_thread(markdown_path.write_text, report, encoding="utf-8")
+        await asyncio.to_thread(
+            render_markdown_to_png,
+            report,
+            png_path,
+            font_path=plugin_config.analysis_report_font_path,
+        )
+        await _send_report_files(bot, event, markdown_path, png_path)
+    except Exception as error:
+        logger.exception(
+            "分析报告发送失败：operation_id={};error={}",
+            ctx.operation_id,
+            type(error).__name__,
+        )
+        raise PlatformFailure(
+            f"分析报告已生成但发送失败；操作编号 {ctx.operation_id}"
+        ) from error
+
+    return f"分析报告 #{report_id}（{label}，{len(messages)} 条）已生成：Markdown 文件和 PNG 已发送。"
 
 
 def _export_directory() -> Path:
@@ -949,6 +976,35 @@ def _export_directory() -> Path:
     directory = path if path.is_absolute() else Path.cwd() / path
     directory.mkdir(parents=True, exist_ok=True)
     return directory
+
+
+def _analysis_report_directory() -> Path:
+    path = plugin_config.analysis_report_directory
+    directory = path if path.is_absolute() else Path.cwd() / path
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+async def _send_report_files(
+    bot: Bot,
+    event: MessageEvent,
+    markdown_path: Path,
+    png_path: Path,
+) -> None:
+    content = await asyncio.to_thread(markdown_path.read_bytes)
+    if isinstance(event, GroupMessageEvent):
+        await bot.upload_group_file(
+            group_id=int(event.data.peer_id),
+            raw=content,
+            file_name=markdown_path.name,
+        )
+    else:
+        await bot.upload_private_file(
+            user_id=int(event.get_user_id()),
+            raw=content,
+            file_name=markdown_path.name,
+        )
+    await bot.send(event, MessageSegment.image(path=str(png_path)))
 
 
 async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:

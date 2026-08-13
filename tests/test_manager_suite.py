@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
-from nonebot.adapters.milky.event import FriendMessageEvent
+from nonebot.adapters.milky.event import FriendMessageEvent, GroupMessageEvent
 
 
 nonebot.init(
@@ -1108,6 +1108,7 @@ class FakeBot:
         self.recalls: list[dict[str, int]] = []
         self.kicks: list[dict[str, object]] = []
         self.uploads: list[dict[str, object]] = []
+        self.sent: list[object] = []
 
     async def get_group_member_info(self, *, group_id: int, user_id: int, no_cache: bool):
         return SimpleNamespace(role=self.roles.get(user_id, "member"))
@@ -1122,6 +1123,9 @@ class FakeBot:
 
     async def kick_group_member(self, **kwargs):
         self.kicks.append(kwargs)
+
+    async def send(self, _event, message):
+        self.sent.append(message)
 
     async def upload_group_file(self, **kwargs):
         self.uploads.append(kwargs)
@@ -1328,6 +1332,63 @@ class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
                 self.context("分析", "", operation_id="ANALYSIS1"),
             )
         log_error.assert_called_once()
+
+    async def test_analysis_sends_markdown_and_png(self) -> None:
+        await self.database.save_message(
+            bot_id=99,
+            group_id=2101,
+            sender_id=30,
+            message_seq=1,
+            event_time=100,
+            plaintext="test",
+            segments_json="[]",
+        )
+        client = SimpleNamespace(
+            configured=True,
+            analyze=AsyncMock(return_value="# 测试报告\n\n- 结论：通过"),
+        )
+        report_dir = Path(self.temp_directory.name) / "reports"
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2101,
+                    "message_seq": 100,
+                    "sender_id": 20,
+                    "time": 1,
+                    "segments": [],
+                },
+            }
+        )
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch("plugins.manager_suite.management.llm_client", client),
+            patch(
+                "plugins.manager_suite.management.parse_time_range",
+                return_value=(0, 200, "测试范围"),
+            ),
+            patch.object(
+                plugin_config,
+                "analysis_report_directory",
+                report_dir,
+            ),
+        ):
+            result = await handle_analysis(
+                self.bot,
+                event,
+                self.context("分析", "", operation_id="ANALYSIS2"),
+            )
+        self.assertTrue(result.startswith("分析报告"))
+        self.assertEqual(len(self.bot.uploads), 1)
+        self.assertTrue(self.bot.uploads[0]["file_name"].endswith(".md"))
+        self.assertEqual(len(self.bot.sent), 1)
+        self.assertIn("image", str(self.bot.sent[0]))
+        self.assertTrue((report_dir / self.bot.uploads[0]["file_name"]).is_file())
+        self.assertTrue(
+            (report_dir / self.bot.uploads[0]["file_name"]).with_suffix(".png").is_file()
+        )
 
     async def test_export_uploads_content_instead_of_local_path(self) -> None:
         await self.database.save_message(

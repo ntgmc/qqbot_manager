@@ -16,6 +16,8 @@ class Config(BaseModel):
     message_retention_days: int = 90
     export_directory: Path = Path("data/exports")
     export_max_messages: int = 100_000
+    analysis_report_directory: Path = Path("data/analysis_reports")
+    analysis_report_font_path: Path | None = None
 
     qa_image_directory: Path = Path("data/qa_images")
     qa_image_max_bytes: int = Field(default=10 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
