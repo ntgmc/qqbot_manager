@@ -488,8 +488,8 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
             )
         else:
             instruction = (
-                f"\n入群验证：{question.prompt}\n请在 {timeout_seconds // 60} 分钟内"
-                "直接发送答案、@Bot 发送、回复本消息，或私聊 Bot 作答。"
+                f"\n入群验证：{question.prompt}\n"
+                f"请在 {timeout_seconds // 60} 分钟内通过群内或私聊发送答案。"
             )
         response = await bot.send_group_message(
             group_id=group_id,

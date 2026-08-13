@@ -1871,6 +1871,10 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_mode_wrong_then_correct_recalls_all_group_messages(self) -> None:
         await self.configure(2101, mode="group", answer="Answer")
         self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        self.assertIn(
+            "通过群内或私聊发送答案",
+            str(self.bot.group_messages[0]["message"]),
+        )
         challenge = await self.database.find_verification_challenge(
             bot_id=99, group_id=2101, user_id=30
         )
