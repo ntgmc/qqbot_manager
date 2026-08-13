@@ -162,6 +162,15 @@ async def handle_admin_command(
                 # other private workflows; only recognized commands belong to
                 # this handler.
                 return
+            try:
+                await permissions.require_role(
+                    bot,
+                    user_id=actor_id,
+                    minimum_role="admin",
+                    group_id=chat_group_id,
+                )
+            except ManagementError:
+                return
             await bot.send(event, "命令未识别。示例：@Bot 帮助")
             return
         if parsed_value == "confirm":

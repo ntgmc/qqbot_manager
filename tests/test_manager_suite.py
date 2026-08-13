@@ -455,6 +455,92 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             await manager_commands.handle_admin_command(PrivateBot(), event, {})
         alias_map.assert_not_awaited()
 
+    async def test_unrecognized_group_text_is_silent_without_admin(self) -> None:
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2101,
+                    "message_seq": 9,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        {"type": "mention", "data": {"user_id": 99}},
+                        {"type": "text", "data": {"text": "随便"}},
+                    ],
+                },
+            }
+        )
+
+        class GroupBot:
+            self_id = "99"
+
+            async def send(self, *_args) -> None:
+                raise AssertionError("unrecognized group text must be silent")
+
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                manager_commands.permissions,
+                "require_role",
+                new=AsyncMock(
+                    side_effect=PermissionDenied("此命令需要管理权限。")
+                ),
+            ) as require_role,
+        ):
+            await manager_commands.handle_admin_command(GroupBot(), event, {})
+        require_role.assert_awaited_once()
+
+    async def test_unrecognized_group_text_keeps_hint_for_admin(self) -> None:
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2101,
+                    "message_seq": 10,
+                    "sender_id": 20,
+                    "time": 1,
+                    "segments": [
+                        {"type": "mention", "data": {"user_id": 99}},
+                        {"type": "text", "data": {"text": "随便"}},
+                    ],
+                },
+            }
+        )
+
+        class GroupBot:
+            self_id = "99"
+
+            def __init__(self) -> None:
+                self.sent: list[object] = []
+
+            async def send(self, _event, message) -> None:
+                self.sent.append(message)
+
+        bot = GroupBot()
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                manager_commands.permissions,
+                "require_role",
+                new=AsyncMock(return_value="admin"),
+            ),
+        ):
+            await manager_commands.handle_admin_command(bot, event, {})
+        self.assertEqual(bot.sent, ["命令未识别。示例：@Bot 帮助"])
+
 
 class ConfirmationTests(unittest.TestCase):
     def test_drafts_are_isolated_replace_and_expire(self) -> None:
