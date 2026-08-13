@@ -415,7 +415,7 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             ) as execute,
         ):
             manager_commands.confirmations.clear_all()
-            await manager_commands.handle_admin_command(bot, event)
+            await manager_commands.handle_admin_command(bot, event, {})
 
         self.assertEqual(bot.sent, ["已处理"])
         context = execute.call_args.args[2]
@@ -452,7 +452,7 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             "alias_map",
             new=AsyncMock(return_value={}),
         ) as alias_map:
-            await manager_commands.handle_admin_command(PrivateBot(), event)
+            await manager_commands.handle_admin_command(PrivateBot(), event, {})
         alias_map.assert_not_awaited()
 
 
@@ -1561,6 +1561,7 @@ class VerificationBot:
         self.mutes: list[dict[str, object]] = []
         self.recalls: list[dict[str, int]] = []
         self.kicks: list[dict[str, object]] = []
+        self.admin_sent: list[object] = []
         self.fail_next_group_message = False
         self.fail_next_kick = False
 
@@ -1579,6 +1580,9 @@ class VerificationBot:
         self.private_messages.append(kwargs)
         self.next_message_seq += 1
         return SimpleNamespace(message_seq=self.next_message_seq)
+
+    async def send(self, _event, message):
+        self.admin_sent.append(message)
 
     async def set_group_member_mute(self, **kwargs):
         self.mutes.append(kwargs)
@@ -1678,11 +1682,11 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.bot.mutes, [])
 
         await handle_group_verification_answer(
-            self.bot, self.message_event(2101, 30, 201, "wrong")
+            self.bot, self.message_event(2101, 30, 201, "wrong"), {}
         )
         self.assertIn("回答错误", str(self.bot.group_messages[-1]["message"]))
         await handle_group_verification_answer(
-            self.bot, self.message_event(2101, 30, 202, "  ａｎｓｗｅｒ ")
+            self.bot, self.message_event(2101, 30, 202, "  ａｎｓｗｅｒ "), {}
         )
         self.assertIsNone(
             await self.database.find_verification_challenge(
@@ -1696,6 +1700,32 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         audit = (await self.database.list_audit_logs(action="join_verification"))[0]
         self.assertEqual(audit["outcome"], "passed")
         self.assertIn("wrong_attempts=1", audit["detail"])
+
+    async def test_group_answer_does_not_trigger_unrecognized_command(self) -> None:
+        await self.configure(2101, mode="group", answer="15")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2101,
+                    "message_seq": 203,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        {"type": "mention", "data": {"user_id": 99}},
+                        {"type": "text", "data": {"text": "15"}},
+                    ],
+                },
+            }
+        )
+        state: dict[str, object] = {}
+        await handle_group_verification_answer(self.bot, event, state)
+        self.assertTrue(state["verification_answer_handled"])
+        await manager_commands.handle_admin_command(self.bot, event, state)
+        self.assertEqual(self.bot.admin_sent, [])
 
     async def test_private_mode_mutes_replies_and_unmutes_on_success(self) -> None:
         await self.configure(2101, mode="private", answer="42")
@@ -1781,7 +1811,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             return_value=int(challenge["expires_at"]),
         ):
             await handle_group_verification_answer(
-                self.bot, self.message_event(2101, 30, 201, "x")
+                self.bot, self.message_event(2101, 30, 201, "x"), {}
             )
         self.assertEqual(len(self.bot.kicks), 1)
         self.assertIsNone(

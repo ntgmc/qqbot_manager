@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from nonebot import logger, on_message
+from nonebot.typing import T_State
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
@@ -99,7 +100,9 @@ async def _audit_error(
 
 
 @admin_commands.handle()
-async def handle_admin_command(bot: Bot, event: MessageEvent) -> None:
+async def handle_admin_command(
+    bot: Bot, event: MessageEvent, state: T_State
+) -> None:
     if not isinstance(event, (GroupMessageEvent, FriendMessageEvent)):
         return
     is_private = isinstance(event, FriendMessageEvent)
@@ -122,6 +125,8 @@ async def handle_admin_command(bot: Bot, event: MessageEvent) -> None:
     )
     actor_id = int(event.get_user_id())
     operation_id = new_operation_id()
+    if state.get("verification_answer_handled"):
+        return
     parsed: ParsedCommand | None = None
     ctx: CommandContext | None = None
 

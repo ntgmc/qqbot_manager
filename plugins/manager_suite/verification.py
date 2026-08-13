@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from nonebot import get_bots, get_driver, logger, on_type
+from nonebot.typing import T_State
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
@@ -564,7 +565,7 @@ member_decrease = on_type(GroupMemberDecreaseEvent, priority=2, block=False)
 
 @group_answers.handle()
 async def handle_group_verification_answer(
-    bot: Bot, event: GroupMessageEvent
+    bot: Bot, event: GroupMessageEvent, state: T_State
 ) -> None:
     group_id = int(event.data.peer_id)
     user_id = int(event.data.sender_id)
@@ -575,6 +576,7 @@ async def handle_group_verification_answer(
         return
     if challenge["mode"] != "group":
         return
+    state["verification_answer_handled"] = True
     try:
         await _register_group_attempt(challenge, event)
     except Exception as error:
