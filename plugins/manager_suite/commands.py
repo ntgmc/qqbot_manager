@@ -125,7 +125,7 @@ async def handle_admin_command(
     )
     actor_id = int(event.get_user_id())
     operation_id = new_operation_id()
-    if state.get("verification_answer_handled"):
+    if getattr(event, "_verification_answer_handled", False):
         return
     parsed: ParsedCommand | None = None
     ctx: CommandContext | None = None
@@ -185,6 +185,13 @@ async def handle_admin_command(
             return
 
         parsed = parsed_value
+        logger.info(
+            "管理命令已识别：operation_id={}, action={}, actor_id={}, private={}",
+            operation_id,
+            parsed.action,
+            actor_id,
+            is_private,
+        )
         confirmations.clear(int(bot.self_id), chat_scope_id, actor_id)
         actor_role = await permissions.require_role(
             bot,
@@ -210,6 +217,11 @@ async def handle_admin_command(
         )
         result = await execute_command(bot, event, ctx)
         await bot.send(event, result)
+        logger.info(
+            "管理命令执行成功：operation_id={}, action={}",
+            operation_id,
+            ctx.command.action,
+        )
     except ManagementError as error:
         actor_role = ctx.actor_role if ctx is not None else None
         await _audit_error(

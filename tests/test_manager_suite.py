@@ -464,6 +464,42 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             await manager_commands.handle_admin_command(PrivateBot(), event, {})
+
+    async def test_verification_handled_event_attr_skips_private_command(
+        self,
+    ) -> None:
+        event = FriendMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": 2_000,
+                    "message_seq": 9,
+                    "sender_id": 2_000,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "15"}}
+                    ],
+                },
+            }
+        )
+        setattr(event, "_verification_answer_handled", True)
+
+        class PrivateBot:
+            self_id = "99"
+
+            async def send(self, *_args) -> None:
+                raise AssertionError("verification answer must not be a command")
+
+        with patch.object(
+            manager_commands.permissions,
+            "alias_map",
+            new=AsyncMock(return_value={}),
+        ) as alias_map:
+            await manager_commands.handle_admin_command(
+                PrivateBot(), event, {}
+            )
         alias_map.assert_not_awaited()
 
     async def test_unrecognized_private_text_keeps_hint_for_owner(self) -> None:
@@ -1881,10 +1917,13 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
                 },
             }
         )
-        state: dict[str, object] = {}
-        await handle_group_verification_answer(self.bot, event, state)
-        self.assertTrue(state["verification_answer_handled"])
-        await manager_commands.handle_admin_command(self.bot, event, state)
+        verification_state: dict[str, object] = {}
+        await handle_group_verification_answer(
+            self.bot, event, verification_state
+        )
+        self.assertTrue(verification_state["verification_answer_handled"])
+        self.assertTrue(getattr(event, "_verification_answer_handled"))
+        await manager_commands.handle_admin_command(self.bot, event, {})
         self.assertEqual(self.bot.admin_sent, [])
 
     async def test_private_mode_mutes_replies_and_unmutes_on_success(self) -> None:
@@ -1898,6 +1937,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         state: dict[str, object] = {}
         await handle_private_verification_message(self.bot, wrong, state)
         self.assertTrue(state["verification_answer_handled"])
+        self.assertTrue(getattr(wrong, "_verification_answer_handled"))
         self.assertIn("回答错误", str(self.bot.private_messages[-1]["message"]))
         right = SimpleNamespace(
             data=SimpleNamespace(sender_id=30, peer_id=30),

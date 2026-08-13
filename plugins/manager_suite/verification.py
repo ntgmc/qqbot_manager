@@ -577,6 +577,7 @@ async def handle_group_verification_answer(
     if challenge["mode"] != "group":
         return
     state["verification_answer_handled"] = True
+    setattr(event, "_verification_answer_handled", True)
     try:
         await _register_group_attempt(challenge, event)
     except Exception as error:
@@ -762,6 +763,7 @@ async def handle_private_verification_message(
     if not candidates:
         return
     state["verification_answer_handled"] = True
+    setattr(event, "_verification_answer_handled", True)
 
     now = int(time.time())
     active_candidates: list[dict[str, object]] = []
