@@ -746,6 +746,7 @@ async def _handle_question_command(
 async def handle_private_verification_message(
     bot: Bot,
     event: FriendMessageEvent | TempMessageEvent,
+    state: T_State,
 ) -> None:
     text = event.get_plaintext().strip()
     if await _handle_question_command(bot, event, text):
@@ -760,6 +761,7 @@ async def handle_private_verification_message(
     )
     if not candidates:
         return
+    state["verification_answer_handled"] = True
 
     now = int(time.time())
     active_candidates: list[dict[str, object]] = []

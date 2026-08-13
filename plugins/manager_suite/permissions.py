@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from nonebot.adapters.milky import Bot
 
 from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import InputError, PermissionDenied, role_allows, role_is_above
+
+
+ROLE_HINT_CACHE_TTL_SECONDS = 30.0
 
 
 def map_group_role(role: Any) -> str:
@@ -25,6 +29,7 @@ class PermissionService:
         )
         self._aliases: dict[str, int] = {}
         self._management_group_assignments: dict[int, int] = {}
+        self._hint_cache: dict[tuple[int | None, int], tuple[float, bool]] = {}
         self._refresh_lock = asyncio.Lock()
         self._initialized = False
 
@@ -112,6 +117,33 @@ class PermissionService:
             if role == "admin":
                 best = role
         return best
+
+    async def can_use_help_hint(
+        self,
+        bot: Bot,
+        *,
+        user_id: int,
+        group_id: int | None,
+    ) -> bool:
+        if user_id == int(plugin_config.owner_user_id):
+            return True
+        if user_id in await self.effective_super_admin_ids():
+            return True
+        cache_key = (group_id, user_id)
+        now = time.monotonic()
+        cached = self._hint_cache.get(cache_key)
+        if cached is not None and now - cached[0] < ROLE_HINT_CACHE_TTL_SECONDS:
+            return cached[1]
+        if group_id is None:
+            role = await self.role_for_global(bot, user_id)
+        else:
+            try:
+                role = await self.role_for_group(bot, user_id, group_id)
+            except PermissionDenied:
+                role = "member"
+        allowed = role in ("admin", "group_owner")
+        self._hint_cache[cache_key] = (now, allowed)
+        return allowed
 
     async def require_role(
         self,

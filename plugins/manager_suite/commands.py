@@ -157,19 +157,11 @@ async def handle_admin_command(
         else:
             parsed_value = parse_with_aliases(await permissions.alias_map())
         if parsed_value is None:
-            if is_private:
-                # Friend messages are also used for verification answers and
-                # other private workflows; only recognized commands belong to
-                # this handler.
-                return
-            try:
-                await permissions.require_role(
-                    bot,
-                    user_id=actor_id,
-                    minimum_role="admin",
-                    group_id=chat_group_id,
-                )
-            except ManagementError:
+            if not await permissions.can_use_help_hint(
+                bot,
+                user_id=actor_id,
+                group_id=None if is_private else chat_group_id,
+            ):
                 return
             await bot.send(event, "命令未识别。示例：@Bot 帮助")
             return

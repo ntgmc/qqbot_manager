@@ -83,7 +83,11 @@ from plugins.manager_suite.policy import (
     normalize_forbidden_text,
     policy_cache,
 )
-from plugins.manager_suite.permissions import permissions, target_group_ids
+from plugins.manager_suite.permissions import (
+    PermissionService,
+    permissions,
+    target_group_ids,
+)
 from plugins.manager_suite.verification import (
     cancel_group_verifications,
     generate_arithmetic_question,
@@ -447,13 +451,56 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             async def send(self, *_args) -> None:
                 raise AssertionError("unrecognized private text must be ignored")
 
-        with patch.object(
-            manager_commands.permissions,
-            "alias_map",
-            new=AsyncMock(return_value={}),
-        ) as alias_map:
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ) as alias_map,
+            patch.object(
+                manager_commands.permissions,
+                "can_use_help_hint",
+                new=AsyncMock(return_value=False),
+            ),
+        ):
             await manager_commands.handle_admin_command(PrivateBot(), event, {})
         alias_map.assert_not_awaited()
+
+    async def test_unrecognized_private_text_keeps_hint_for_owner(self) -> None:
+        event = FriendMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": 2_000,
+                    "message_seq": 11,
+                    "sender_id": 2_000,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "42"}}
+                    ],
+                },
+            }
+        )
+
+        class PrivateBot:
+            self_id = "99"
+
+            def __init__(self) -> None:
+                self.sent: list[object] = []
+
+            async def send(self, _event, message) -> None:
+                self.sent.append(message)
+
+        bot = PrivateBot()
+        with patch.object(
+            manager_commands.permissions,
+            "can_use_help_hint",
+            new=AsyncMock(return_value=True),
+        ):
+            await manager_commands.handle_admin_command(bot, event, {})
+        self.assertEqual(bot.sent, ["命令未识别。示例：@Bot 帮助"])
 
     async def test_unrecognized_group_text_is_silent_without_admin(self) -> None:
         event = GroupMessageEvent.model_validate(
@@ -488,14 +535,12 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 manager_commands.permissions,
-                "require_role",
-                new=AsyncMock(
-                    side_effect=PermissionDenied("此命令需要管理权限。")
-                ),
-            ) as require_role,
+                "can_use_help_hint",
+                new=AsyncMock(return_value=False),
+            ) as can_use,
         ):
             await manager_commands.handle_admin_command(GroupBot(), event, {})
-        require_role.assert_awaited_once()
+        can_use.assert_awaited_once()
 
     async def test_unrecognized_group_text_keeps_hint_for_admin(self) -> None:
         event = GroupMessageEvent.model_validate(
@@ -534,12 +579,41 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             ),
             patch.object(
                 manager_commands.permissions,
-                "require_role",
-                new=AsyncMock(return_value="admin"),
+                "can_use_help_hint",
+                new=AsyncMock(return_value=True),
             ),
         ):
             await manager_commands.handle_admin_command(bot, event, {})
         self.assertEqual(bot.sent, ["命令未识别。示例：@Bot 帮助"])
+
+class PermissionHintCacheTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hint_cache_reuses_role_result(self) -> None:
+        service = PermissionService()
+        service._initialized = True
+        service._super_admins = frozenset()
+        role_for_group = AsyncMock(
+            side_effect=lambda bot, user_id, group_id: (
+                "admin" if user_id == 30 else "member"
+            )
+        )
+        bot = SimpleNamespace(self_id="99")
+        with patch.object(service, "role_for_group", role_for_group):
+            self.assertTrue(
+                await service.can_use_help_hint(
+                    bot, user_id=30, group_id=2101
+                )
+            )
+            self.assertTrue(
+                await service.can_use_help_hint(
+                    bot, user_id=30, group_id=2101
+                )
+            )
+            self.assertFalse(
+                await service.can_use_help_hint(
+                    bot, user_id=31, group_id=2101
+                )
+            )
+        self.assertEqual(role_for_group.await_count, 2)
 
 
 class ConfirmationTests(unittest.TestCase):
@@ -1821,13 +1895,15 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             data=SimpleNamespace(sender_id=30, peer_id=30),
             get_plaintext=lambda: "41",
         )
-        await handle_private_verification_message(self.bot, wrong)
+        state: dict[str, object] = {}
+        await handle_private_verification_message(self.bot, wrong, state)
+        self.assertTrue(state["verification_answer_handled"])
         self.assertIn("回答错误", str(self.bot.private_messages[-1]["message"]))
         right = SimpleNamespace(
             data=SimpleNamespace(sender_id=30, peer_id=30),
             get_plaintext=lambda: "42",
         )
-        await handle_private_verification_message(self.bot, right)
+        await handle_private_verification_message(self.bot, right, state)
         self.assertEqual(self.bot.mutes[-1]["duration"], 0)
         self.assertIn("验证通过", str(self.bot.private_messages[-1]["message"]))
         self.assertIsNone(
@@ -1968,7 +2044,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             data=SimpleNamespace(sender_id=30, peer_id=30),
             get_plaintext=lambda: "alpha",
         )
-        await handle_private_verification_message(self.bot, event)
+        await handle_private_verification_message(self.bot, event, {})
         self.assertIsNone(
             await self.database.find_verification_challenge(
                 bot_id=99, group_id=2101, user_id=30
@@ -2031,7 +2107,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
             get_plaintext=lambda: f"验证题 2101 + 自定义问题 => {secret_answer} | 备用",
         )
-        await handle_private_verification_message(self.bot, event)
+        await handle_private_verification_message(self.bot, event, {})
         rows = await self.database.list_verification_questions(2101)
         self.assertEqual(len(rows), 1)
         self.assertNotIn(secret_answer, rows[0]["answer_hashes_json"])
@@ -2041,7 +2117,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
             get_plaintext=lambda: "验证题 2101",
         )
-        await handle_private_verification_message(self.bot, query)
+        await handle_private_verification_message(self.bot, query, {})
         self.assertNotIn(secret_answer, str(self.bot.private_messages[-1]["message"]))
         self.assertIn("2 个答案", str(self.bot.private_messages[-1]["message"]))
 
@@ -2049,7 +2125,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             data=SimpleNamespace(sender_id=2_000, peer_id=2_000),
             get_plaintext=lambda: "验证题 2101 + 问题 | 其他 => 答案",
         )
-        await handle_private_verification_message(self.bot, invalid)
+        await handle_private_verification_message(self.bot, invalid, {})
         self.assertIn("保留分隔符", str(self.bot.private_messages[-1]["message"]))
         self.assertEqual(await self.database.count_verification_questions(2101), 1)
 
