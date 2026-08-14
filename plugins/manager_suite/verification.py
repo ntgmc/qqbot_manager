@@ -15,11 +15,9 @@ from nonebot import get_bots, get_driver, logger, on_type
 from nonebot.typing import T_State
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import (
-    FriendMessageEvent,
     GroupMemberDecreaseEvent,
     GroupMessageEvent,
     MessageEvent,
-    TempMessageEvent,
 )
 from nonebot.adapters.milky.message import MessageSegment
 
@@ -31,7 +29,6 @@ from .permissions import permissions, target_group_ids
 
 VerificationMode = Literal["off", "group", "private"]
 ACTIVE_STATES = ("initializing", "pending", "passing", "timing_out", "cancelling")
-PRIVATE_EVENTS = (FriendMessageEvent, TempMessageEvent)
 _last_alert_at = 0.0
 
 
@@ -558,8 +555,19 @@ async def _timeout_if_expired(
     return True
 
 
+def _is_private_message_event(event: MessageEvent) -> bool:
+    """Match private and temporary messages even when the adapter keeps the base type."""
+
+    return getattr(event.data, "message_scene", None) in {"friend", "temp"}
+
+
 group_answers = on_type(GroupMessageEvent, priority=3, block=False)
-private_answers = on_type(PRIVATE_EVENTS, priority=3, block=False)
+private_answers = on_type(
+    MessageEvent,
+    rule=_is_private_message_event,
+    priority=3,
+    block=False,
+)
 member_decrease = on_type(GroupMemberDecreaseEvent, priority=2, block=False)
 
 
@@ -746,14 +754,18 @@ async def _handle_question_command(
 @private_answers.handle()
 async def handle_private_verification_message(
     bot: Bot,
-    event: FriendMessageEvent | TempMessageEvent,
+    event: MessageEvent,
     state: T_State,
 ) -> None:
     text = event.get_plaintext().strip()
     if await _handle_question_command(bot, event, text):
         return
     user_id = int(event.data.sender_id)
-    group_id = int(event.data.peer_id) if isinstance(event, TempMessageEvent) else None
+    group_id = (
+        int(event.data.peer_id)
+        if getattr(event.data, "message_scene", None) == "temp"
+        else None
+    )
     candidates = await store.list_verification_challenges(
         bot_id=int(bot.self_id),
         group_id=group_id,

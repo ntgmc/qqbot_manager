@@ -14,7 +14,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import nonebot
-from nonebot.adapters.milky.event import FriendMessageEvent, GroupMessageEvent
+from nonebot.adapters.milky.event import (
+    FriendMessageEvent,
+    GroupMessageEvent,
+    MessageEvent,
+)
 
 
 nonebot.init(
@@ -1950,6 +1954,33 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         await handle_private_verification_message(self.bot, right, state)
         self.assertEqual(self.bot.mutes[-1]["duration"], 0)
         self.assertIn("验证通过", str(self.bot.private_messages[-1]["message"]))
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_private_answer_accepts_base_message_event(self) -> None:
+        await self.configure(2101, mode="private", answer="42")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        event = MessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": 30,
+                    "message_seq": 201,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "42"}}
+                    ],
+                },
+            }
+        )
+        await handle_private_verification_message(self.bot, event, {})
+        self.assertEqual(self.bot.mutes[-1]["duration"], 0)
         self.assertIsNone(
             await self.database.find_verification_challenge(
                 bot_id=99, group_id=2101, user_id=30
