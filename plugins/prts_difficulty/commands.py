@@ -1,0 +1,228 @@
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from nonebot import on_message
+from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
+from nonebot.rule import Rule
+from nonebot.typing import T_State
+
+from plugins.manager_suite.database import plugin_config as manager_config
+from plugins.manager_suite.permissions import permissions
+
+from .models import StageScore, SyncStatus
+from .runtime import get_service, plugin_config
+from .scoring import difficulty_label
+
+
+COMMANDS = (
+    "关卡难度",
+    "难度排行",
+    "低配排行",
+    "作业数据状态",
+    "刷新作业数据",
+)
+
+
+def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
+    for segment in event.original_message:
+        if segment.type != "mention":
+            continue
+        if int(segment.data.get("user_id", 0)) == int(bot.self_id):
+            return True
+    reply = getattr(event, "reply", None)
+    return reply is not None and int(reply.sender_id) == int(bot.self_id)
+
+
+def _recognized_command(text: str) -> str | None:
+    normalized = text.strip()
+    for command in COMMANDS:
+        if normalized == command:
+            return normalized
+        if command in {"作业数据状态", "刷新作业数据"}:
+            continue
+        remainder = normalized[len(command) :] if normalized.startswith(command) else ""
+        if remainder[:1].isspace():
+            return normalized
+    return None
+
+
+async def prts_command_rule(
+    bot: Bot,
+    event: MessageEvent,
+    state: T_State,
+) -> bool:
+    if (
+        not isinstance(event, GroupMessageEvent)
+        or
+        not plugin_config.prts_difficulty_enabled
+        or int(event.data.peer_id) not in plugin_config.prts_difficulty_group_ids
+        or not _mentions_bot(bot, event)
+    ):
+        return False
+    command = _recognized_command(event.get_plaintext())
+    if command is None:
+        return False
+    state["prts_command"] = command
+    return True
+
+
+prts_commands = on_message(
+    rule=Rule(prts_command_rule),
+    priority=7,
+    block=True,
+)
+
+
+def _format_stage(score: StageScore) -> str:
+    notes: list[str] = []
+    if score.insufficient_samples:
+        notes.append("样本不足")
+    if score.low_score_fallback:
+        notes.append("低配样本不足")
+    note = f"（{'，'.join(notes)}）" if notes else ""
+    return (
+        f"{score.mode}：典型 {score.typical_score:.1f} "
+        f"{difficulty_label(score.typical_score)}（P{score.typical_percentile:.0f}）\n"
+        f"可信低配：{score.low_score:.1f} "
+        f"{difficulty_label(score.low_score)}（P{score.low_percentile:.0f}）{note}\n"
+        f"置信度：{score.confidence:.1f}｜作业 {score.sample_count}｜"
+        f"详情 {score.enriched_count}/{score.sample_count}\n"
+        f"构成：人数 {score.roster_score:.1f}｜星级 {score.rarity_score:.1f}｜"
+        f"培养 {score.training_score:.1f}｜操作 {score.execution_score:.1f}"
+    )
+
+
+def _format_timestamp(value: int | None) -> str:
+    if value is None:
+        return "无"
+    return datetime.fromtimestamp(value, ZoneInfo(plugin_config.timezone)).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
+
+def _format_status(status: SyncStatus) -> str:
+    state = "刷新中" if status.running else (status.last_status or "未初始化")
+    lines = [
+        "【PRTS 作业数据状态】",
+        f"状态：{state}",
+        f"最近开始：{_format_timestamp(status.last_started_at)}",
+        f"最近完成：{_format_timestamp(status.last_finished_at)}",
+        f"摘要：{status.summaries}｜可评分：{status.eligible}｜"
+        f"详情新增：{status.details_fetched}｜关卡分数：{status.stages}",
+    ]
+    if status.error:
+        lines.append(f"最近错误：{status.error[:200]}")
+    return "\n".join(lines)
+
+
+def _parse_ranking_arguments(tail: str) -> tuple[str, str | None, int]:
+    tokens = tail.split()
+    mode = "普通"
+    if tokens and tokens[0] in {"普通", "突袭"}:
+        mode = tokens.pop(0)
+    page = 1
+    if tokens and tokens[-1].isdigit():
+        page = max(1, int(tokens.pop()))
+    category = " ".join(tokens).strip() or None
+    return mode, category, page
+
+
+async def _handle_stage_query(command: str) -> str:
+    service = get_service()
+    if service is None:
+        return "PRTS 难度服务正在启动，请稍后再试。"
+    tail = command[len("关卡难度") :].strip()
+    if not tail:
+        return "用法：@Bot 关卡难度 <关卡代号或名称> [普通|突袭]"
+    tokens = tail.split()
+    mode: str | None = None
+    if tokens and tokens[-1] in {"普通", "突袭"}:
+        mode = tokens.pop()
+    query = " ".join(tokens).strip()
+    if not query:
+        return "请提供关卡代号或名称。"
+    rows = await service.get_stage_scores(query, mode)
+    if not rows:
+        return f"没有找到关卡或该模式暂无可评分作业：{query}"
+    stage_ids = {row.stage_id for row in rows}
+    if len(stage_ids) > 1:
+        candidates: dict[str, StageScore] = {}
+        for row in rows:
+            candidates.setdefault(row.stage_id, row)
+        lines = ["匹配到多个关卡，请改用关卡代号："]
+        for row in list(candidates.values())[:5]:
+            lines.append(f"- {row.stage_id} {row.stage_name}（{row.cat_one}/{row.cat_two}）")
+        return "\n".join(lines)
+    first = rows[0]
+    heading = (
+        f"【PRTS 关卡难度】{first.stage_id} {first.stage_name}\n"
+        f"分类：{first.cat_one}/{first.cat_two}/{first.cat_three}"
+    )
+    return heading + "\n\n" + "\n\n".join(_format_stage(row) for row in rows)
+
+
+async def _handle_ranking(command: str, *, low: bool) -> str:
+    service = get_service()
+    if service is None:
+        return "PRTS 难度服务正在启动，请稍后再试。"
+    keyword = "低配排行" if low else "难度排行"
+    mode, category, page = _parse_ranking_arguments(command[len(keyword) :].strip())
+    result = await service.rank_stages(
+        mode=mode,
+        metric="low" if low else "typical",
+        category=category,
+        page=page,
+    )
+    if not result.items:
+        return "当前筛选条件没有可用的关卡难度数据。"
+    title = "可信低配排行" if low else "典型难度排行"
+    lines = [
+        f"【PRTS {title}】{mode}"
+        + (f"｜{category}" if category else ""),
+    ]
+    offset = (result.page - 1) * 10
+    for index, row in enumerate(result.items, start=offset + 1):
+        value = row.low_score if low else row.typical_score
+        lines.append(
+            f"{index}. {row.stage_id} {row.stage_name}｜{value:.1f} "
+            f"{difficulty_label(value)}｜置信 {row.confidence:.0f}"
+        )
+    lines.append(f"第 {result.page}/{result.page_count} 页，共 {result.total} 个关卡")
+    return "\n".join(lines)
+
+
+@prts_commands.handle()
+async def handle_prts_command(
+    bot: Bot,
+    event: GroupMessageEvent,
+    state: T_State,
+) -> None:
+    command = str(state["prts_command"])
+    if command.startswith("关卡难度"):
+        await prts_commands.finish(await _handle_stage_query(command))
+    if command.startswith("难度排行"):
+        await prts_commands.finish(await _handle_ranking(command, low=False))
+    if command.startswith("低配排行"):
+        await prts_commands.finish(await _handle_ranking(command, low=True))
+
+    service = get_service()
+    if command == "作业数据状态":
+        if service is None:
+            await prts_commands.finish("PRTS 难度服务正在启动，请稍后再试。")
+        await prts_commands.finish(_format_status(await service.get_sync_status()))
+
+    if command == "刷新作业数据":
+        actor_id = int(event.get_user_id())
+        allowed = actor_id == int(manager_config.owner_user_id) or actor_id in (
+            await permissions.effective_super_admin_ids()
+        )
+        if not allowed:
+            await prts_commands.finish("此命令需要主人或超管权限。")
+        if service is None:
+            await prts_commands.finish("PRTS 难度服务正在启动，请稍后再试。")
+        if not service.schedule_refresh(force=True):
+            await prts_commands.finish("作业数据刷新已在运行。")
+        await prts_commands.finish("已开始刷新 PRTS 作业数据，可用“作业数据状态”查看进度。")

@@ -1,0 +1,362 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+from nonebot import logger
+
+from .client import PrtsClient
+from .config import Config
+from .database import DifficultyDatabase
+from .models import (
+    MODE_CHALLENGE,
+    MODE_NORMAL,
+    HomeworkScore,
+    HomeworkSummary,
+    RankingPage,
+    RefreshResult,
+    StageInfo,
+    StageScore,
+    SyncStatus,
+)
+from .parsing import (
+    OperatorCatalog,
+    StageCatalog,
+    mode_mask_for_content,
+    normalize_text,
+)
+from .scoring import aggregate_stage_scores, percentile, score_homework
+
+
+class RefreshAlreadyRunning(RuntimeError):
+    pass
+
+
+class DifficultyService:
+    def __init__(
+        self,
+        config: Config,
+        database: DifficultyDatabase,
+        client: PrtsClient,
+        bundled_operator_path: Path,
+        operator_cache_path: Path,
+    ):
+        self.config = config
+        self.database = database
+        self.client = client
+        self.bundled_operator_path = bundled_operator_path
+        self.operator_cache_path = operator_cache_path
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[RefreshResult] | None = None
+
+    @property
+    def is_refreshing(self) -> bool:
+        return self._refresh_lock.locked() or (
+            self._refresh_task is not None and not self._refresh_task.done()
+        )
+
+    async def _operator_catalog(self) -> OperatorCatalog:
+        try:
+            payload = await self.client.fetch_operator_payload()
+            catalog = OperatorCatalog.from_payload(payload)
+            self.operator_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            self.operator_cache_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return catalog
+        except Exception as error:
+            logger.warning(
+                "更新 PRTS 干员元数据失败，使用本地缓存：error_type={}",
+                type(error).__name__,
+            )
+        for path in (self.operator_cache_path, self.bundled_operator_path):
+            try:
+                if path.is_file():
+                    return OperatorCatalog.from_file(path)
+            except (OSError, ValueError, json.JSONDecodeError):
+                logger.warning("读取 PRTS 干员元数据失败：path={}", path)
+        raise RuntimeError("没有可用的 PRTS 干员元数据")
+
+    @staticmethod
+    def _eligible_summary(
+        summary: HomeworkSummary,
+        stage_catalog: StageCatalog,
+    ) -> tuple[StageInfo, int] | None:
+        content = summary.content
+        if str(content.get("type", "COPILOT")) == "SSS":
+            return None
+        stage_name = str(content.get("stage_name", "")).strip()
+        if not stage_name or "easy" in stage_name.lower():
+            return None
+        stage = stage_catalog.resolve(stage_name)
+        if stage is None:
+            return None
+        return stage, mode_mask_for_content(content)
+
+    async def refresh(self, *, force: bool = False) -> RefreshResult:
+        if self._refresh_lock.locked():
+            raise RefreshAlreadyRunning("作业数据刷新已在运行")
+        async with self._refresh_lock:
+            if not force and not await self.database.is_stale(self.config.prts_stale_hours):
+                status = await self.get_sync_status()
+                return RefreshResult(
+                    run_id=status.active_snapshot_id or 0,
+                    status="fresh",
+                    summaries=status.summaries,
+                    eligible=status.eligible,
+                    details_fetched=0,
+                    stages=status.stages,
+                )
+            run_id = await self.database.start_sync()
+            summaries_count = 0
+            eligible_count = 0
+            details_fetched = 0
+            stage_score_count = 0
+            try:
+                stage_rows, summaries, operators = await asyncio.gather(
+                    self.client.fetch_stages(),
+                    self.client.fetch_homework_summaries(),
+                    self._operator_catalog(),
+                )
+                summaries_count = len(summaries)
+                stage_catalog = StageCatalog(stage_rows)
+                stages_by_id = {stage.stage_id: stage for stage in stage_rows}
+                eligible: list[tuple[HomeworkSummary, StageInfo, int]] = []
+                for summary in summaries:
+                    resolved = self._eligible_summary(summary, stage_catalog)
+                    if resolved is None:
+                        continue
+                    stage, mode_mask = resolved
+                    eligible.append((summary, stage, mode_mask))
+                eligible_count = len(eligible)
+                if not eligible:
+                    raise RuntimeError("PRTS Plus 没有返回可评分作业")
+
+                p95_views = percentile([item[0].views for item in eligible], 0.95, 100)
+                p95_votes = percentile(
+                    [item[0].likes + item[0].dislikes for item in eligible],
+                    0.95,
+                    10,
+                )
+                scores_by_id: dict[int, HomeworkScore] = {}
+                source_by_id: dict[int, tuple[HomeworkSummary, StageInfo, int]] = {}
+                for summary, stage, mode_mask in eligible:
+                    score = score_homework(
+                        summary,
+                        stage=stage,
+                        mode_mask=mode_mask,
+                        catalog=operators,
+                        p95_views=p95_views,
+                        p95_votes=p95_votes,
+                    )
+                    scores_by_id[summary.homework_id] = score
+                    source_by_id[summary.homework_id] = (summary, stage, mode_mask)
+
+                detail_ids = self._detail_candidates(list(scores_by_id.values()))
+                delay = 1 / self.config.prts_detail_requests_per_second
+                last_request_at = 0.0
+                for homework_id in detail_ids:
+                    summary, stage, mode_mask = source_by_id[homework_id]
+                    detail = await self.database.get_detail_cache(
+                        homework_id,
+                        summary.summary_hash,
+                    )
+                    if detail is None:
+                        wait = delay - (time.monotonic() - last_request_at)
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        try:
+                            detail = await self.client.fetch_detail(homework_id)
+                            last_request_at = time.monotonic()
+                            await self.database.save_detail_cache(
+                                homework_id,
+                                summary.summary_hash,
+                                detail,
+                            )
+                            details_fetched += 1
+                        except Exception as error:
+                            logger.warning(
+                                "补全 PRTS 作业详情失败：homework_id={};error_type={}",
+                                homework_id,
+                                type(error).__name__,
+                            )
+                            continue
+                    scores_by_id[homework_id] = score_homework(
+                        summary,
+                        stage=stage,
+                        mode_mask=mode_mask,
+                        catalog=operators,
+                        p95_views=p95_views,
+                        p95_votes=p95_votes,
+                        detail_content=detail,
+                    )
+
+                homework_scores = list(scores_by_id.values())
+                stage_scores = aggregate_stage_scores(
+                    homework_scores,
+                    stages_by_id,
+                    computed_at=int(time.time()),
+                )
+                stage_score_count = len(stage_scores)
+                await self.database.replace_snapshot(run_id, homework_scores, stage_scores)
+                await self.database.finish_sync(
+                    run_id,
+                    status="success",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                    details_fetched=details_fetched,
+                    stages=stage_score_count,
+                )
+                logger.info(
+                    "PRTS 难度数据刷新完成：summaries={};eligible={};details={};stages={}",
+                    summaries_count,
+                    eligible_count,
+                    details_fetched,
+                    stage_score_count,
+                )
+                return RefreshResult(
+                    run_id=run_id,
+                    status="success",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                    details_fetched=details_fetched,
+                    stages=stage_score_count,
+                )
+            except asyncio.CancelledError:
+                await self.database.finish_sync(
+                    run_id,
+                    status="cancelled",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                    details_fetched=details_fetched,
+                    stages=stage_score_count,
+                    error="任务已取消",
+                )
+                raise
+            except Exception as error:
+                await self.database.finish_sync(
+                    run_id,
+                    status="failed",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                    details_fetched=details_fetched,
+                    stages=stage_score_count,
+                    error=f"{type(error).__name__}: {error}",
+                )
+                logger.exception("PRTS 难度数据刷新失败")
+                return RefreshResult(
+                    run_id=run_id,
+                    status="failed",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                    details_fetched=details_fetched,
+                    stages=stage_score_count,
+                    error=str(error),
+                )
+
+    def _detail_candidates(self, scores: list[HomeworkScore]) -> list[int]:
+        buckets: dict[tuple[str, int], list[HomeworkScore]] = defaultdict(list)
+        for score in scores:
+            if score.confidence <= 0:
+                continue
+            if score.mode_mask & MODE_NORMAL:
+                buckets[(score.stage_id, MODE_NORMAL)].append(score)
+            if score.mode_mask & MODE_CHALLENGE:
+                buckets[(score.stage_id, MODE_CHALLENGE)].append(score)
+        selected: set[int] = set()
+        limit = self.config.prts_detail_samples_per_bucket
+        for members in buckets.values():
+            members.sort(key=lambda item: item.confidence, reverse=True)
+            selected.update(member.homework_id for member in members[:limit])
+        confidence_by_id = scores_by_confidence(scores)
+        return sorted(
+            selected,
+            key=lambda item: confidence_by_id.get(item, 0),
+            reverse=True,
+        )
+
+    def schedule_refresh(self, *, force: bool = False) -> bool:
+        if self.is_refreshing:
+            return False
+        self._refresh_task = asyncio.create_task(
+            self.refresh(force=force),
+            name="qqbot-prts-difficulty-refresh",
+        )
+        return True
+
+    async def cancel_refresh(self) -> None:
+        task = self._refresh_task
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._refresh_task = None
+
+    async def get_stage_scores(
+        self,
+        query: str,
+        mode: str | None = None,
+    ) -> list[StageScore]:
+        rows = await self.database.list_stage_scores(mode)
+        key = normalize_text(query)
+        exact = [row for row in rows if normalize_text(row.stage_id) == key]
+        if exact:
+            return sorted(exact, key=lambda row: row.mode)
+        aliases = [
+            row
+            for row in rows
+            if key in {
+                normalize_text(row.stage_name),
+                normalize_text(row.cat_three),
+            }
+        ]
+        unique: dict[tuple[str, str], StageScore] = {
+            (row.stage_id, row.mode): row for row in aliases
+        }
+        return sorted(unique.values(), key=lambda row: (row.stage_id, row.mode))
+
+    async def rank_stages(
+        self,
+        *,
+        mode: str = "普通",
+        metric: str = "typical",
+        category: str | None = None,
+        page: int = 1,
+    ) -> RankingPage:
+        rows = await self.database.list_stage_scores(mode)
+        if category:
+            key = normalize_text(category)
+            rows = [
+                row
+                for row in rows
+                if key
+                in {
+                    normalize_text(row.cat_one),
+                    normalize_text(row.cat_two),
+                    normalize_text(row.cat_three),
+                }
+            ]
+        attribute = "low_score" if metric == "low" else "typical_score"
+        rows.sort(key=lambda row: getattr(row, attribute), reverse=True)
+        total = len(rows)
+        page_count = max(1, math.ceil(total / 10))
+        page = max(1, min(page, page_count))
+        start = (page - 1) * 10
+        return RankingPage(tuple(rows[start : start + 10]), page, page_count, total)
+
+    async def get_sync_status(self) -> SyncStatus:
+        return await self.database.get_sync_status(running=self.is_refreshing)
+
+
+def scores_by_confidence(scores: list[HomeworkScore]) -> dict[int, float]:
+    return {score.homework_id: score.confidence for score in scores}

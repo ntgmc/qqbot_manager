@@ -1,0 +1,719 @@
+from __future__ import annotations
+
+import base64
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+import httpx
+import nonebot
+
+
+nonebot.init(
+    driver="~none",
+    management_group_id=1_000,
+    owner_user_id=2_000,
+    super_admin_user_ids={2_001},
+    managed_group_ids={2_101, 2_102},
+    prts_difficulty_enabled=False,
+)
+
+from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
+from plugins.prts_difficulty.commands import (
+    _parse_ranking_arguments,
+    _recognized_command,
+)
+from plugins.prts_difficulty.config import Config
+from plugins.prts_difficulty.database import DifficultyDatabase
+from plugins.prts_difficulty.models import (
+    MODE_CHALLENGE,
+    MODE_NORMAL,
+    HomeworkScore,
+    HomeworkSummary,
+    StageInfo,
+    StageScore,
+)
+from plugins.prts_difficulty.parsing import (
+    OperatorCatalog,
+    StageCatalog,
+    extract_text_requirement,
+    mode_mask_for_content,
+    parse_text_requirements,
+    resolve_requirement,
+)
+from plugins.prts_difficulty.runtime import seconds_until_refresh
+from plugins.prts_difficulty.scoring import (
+    aggregate_stage_scores,
+    confidence_score,
+    execution_cost,
+    score_homework,
+    weighted_quantile,
+)
+from plugins.prts_difficulty.service import DifficultyService
+
+
+def make_summary(
+    homework_id: int,
+    content: dict[str, object],
+    *,
+    views: int = 1_000,
+    likes: int = 100,
+    dislikes: int = 2,
+) -> HomeworkSummary:
+    content_json = json.dumps(content, ensure_ascii=False)
+    return HomeworkSummary(
+        homework_id=homework_id,
+        upload_time="2026-08-15T10:00:00",
+        uploader="tester",
+        views=views,
+        likes=likes,
+        dislikes=dislikes,
+        rating_level=10,
+        rating_ratio=0.98,
+        not_enough_rating=False,
+        content=content,
+        content_json=content_json,
+        summary_hash=f"hash-{homework_id}",
+    )
+
+
+def make_homework_score(
+    homework_id: int,
+    difficulty: float,
+    *,
+    stage_id: str = "main_01-01",
+    mode_mask: int = MODE_NORMAL,
+    confidence: float = 100,
+    data_quality: float = 1,
+    enriched: bool = True,
+) -> HomeworkScore:
+    return HomeworkScore(
+        homework_id=homework_id,
+        stage_id=stage_id,
+        mode_mask=mode_mask,
+        upload_time="2026-08-15T10:00:00",
+        uploader="tester",
+        views=100,
+        likes=10,
+        dislikes=0,
+        rating_level=10,
+        rating_ratio=1,
+        not_enough_rating=False,
+        confidence=confidence,
+        roster_score=difficulty,
+        rarity_score=difficulty,
+        training_score=difficulty,
+        execution_score=difficulty if enriched else None,
+        difficulty_score=difficulty,
+        data_quality=data_quality,
+        metadata_coverage=1,
+        detail_enriched=enriched,
+        low_reliability=confidence < 30 or data_quality < 0.8,
+        requirement_sources=("default",),
+        summary_hash=f"hash-{homework_id}",
+    )
+
+
+def make_stage_score(
+    score: float,
+    *,
+    stage_id: str = "main_01-01",
+    mode: str = "普通",
+) -> StageScore:
+    return StageScore(
+        stage_id=stage_id,
+        stage_name="1-1",
+        cat_one="主题曲",
+        cat_two="第一章",
+        cat_three="1-1",
+        mode=mode,
+        typical_score=score,
+        low_score=max(0, score - 5),
+        confidence=80,
+        sample_count=3,
+        enriched_count=2,
+        detail_coverage=2 / 3,
+        roster_score=20,
+        rarity_score=30,
+        training_score=40,
+        execution_score=50,
+        computed_at=1_786_787_200,
+    )
+
+
+class ConfigTests(unittest.TestCase):
+    def test_enabled_plugin_requires_groups(self) -> None:
+        with self.assertRaisesRegex(ValueError, "目标群"):
+            Config(prts_difficulty_enabled=True)
+
+    def test_refresh_time_and_local_http_validation(self) -> None:
+        config = Config(
+            prts_difficulty_enabled=True,
+            prts_difficulty_group_ids={123},
+            prts_api_base_url="http://localhost:8080/",
+            prts_refresh_time="4:05",
+        )
+        self.assertEqual(config.prts_api_base_url, "http://localhost:8080")
+        self.assertEqual(config.prts_refresh_time, "04:05")
+
+
+class ParsingTests(unittest.TestCase):
+    def test_mode_mapping(self) -> None:
+        self.assertEqual(mode_mask_for_content({"difficulty": 1}), MODE_NORMAL)
+        self.assertEqual(mode_mask_for_content({"difficulty": 2}), MODE_CHALLENGE)
+        self.assertEqual(
+            mode_mask_for_content({"difficulty": 3}),
+            MODE_NORMAL | MODE_CHALLENGE,
+        )
+        self.assertEqual(
+            mode_mask_for_content({"stage_name": "main_14-01#f#"}),
+            MODE_CHALLENGE,
+        )
+        self.assertEqual(mode_mask_for_content({"stage_name": "1-1"}), MODE_NORMAL)
+
+    def test_stage_catalog_exact_and_unique_alias(self) -> None:
+        stages = [
+            StageInfo("main_01-01", "孤岛", "主题曲", "第一章", "1-1"),
+            StageInfo("act_01", "孤岛", "活动", "活动一", "A-1"),
+        ]
+        catalog = StageCatalog(stages)
+        self.assertEqual(catalog.resolve("MAIN_01-01#f#"), stages[0])
+        self.assertEqual(catalog.resolve("A-1"), stages[1])
+        self.assertIsNone(catalog.resolve("孤岛"))
+
+    def test_compact_and_module_text(self) -> None:
+        values = extract_text_requirement(
+            "自测全员练度2803一级模组",
+            allow_compact=True,
+        )
+        self.assertEqual(
+            values,
+            {
+                "elite": 2,
+                "level": 80,
+                "skill_level": 10,
+                "module": 1,
+            },
+        )
+
+    def test_operator_and_global_text_are_separated(self) -> None:
+        operator, global_values = parse_text_requirements(
+            "全员精二60技能7\n泥岩精二90专三模三",
+            ["泥岩", "山"],
+        )
+        self.assertEqual(global_values["elite"], 2)
+        self.assertEqual(global_values["level"], 60)
+        self.assertEqual(operator["泥岩"]["level"], 90)
+        self.assertEqual(operator["泥岩"]["skill_level"], 10)
+        self.assertNotIn("山", operator)
+
+    def test_structured_requirement_has_highest_priority(self) -> None:
+        requirement = resolve_requirement(
+            {
+                "name": "泥岩",
+                "requirements": {
+                    "elite": 1,
+                    "level": 50,
+                    "skill_level": 7,
+                    "module": 0,
+                    "potentiality": 1,
+                },
+            },
+            6,
+            {"elite": 2, "level": 90, "skill_level": 10},
+            {},
+        )
+        self.assertEqual((requirement.elite, requirement.level), (1, 50))
+        self.assertEqual(requirement.skill_level, 7)
+        self.assertIn("structured", requirement.sources)
+
+    def test_all_zero_structured_requirement_uses_default(self) -> None:
+        requirement = resolve_requirement(
+            {
+                "requirements": {
+                    "elite": 0,
+                    "level": 0,
+                    "skill_level": 0,
+                    "module": 0,
+                    "potentiality": 0,
+                }
+            },
+            6,
+            None,
+            {},
+        )
+        self.assertEqual(
+            (requirement.elite, requirement.level, requirement.skill_level),
+            (2, 60, 10),
+        )
+
+
+class ScoringTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.catalog = OperatorCatalog.from_payload(
+            {
+                "OPERATORS": [
+                    {"id": "six", "name": "六星", "rarity": 6},
+                    {"id": "three", "name": "三星", "rarity": 3},
+                    {"id": "other", "name": "另一六星", "rarity": 6},
+                ]
+            }
+        )
+        cls.stage = StageInfo("main_01-01", "1-1", "主题曲", "第一章", "1-1")
+
+    def test_confidence_rewards_volume_and_discounts_dislikes(self) -> None:
+        sparse = confidence_score(
+            views=10,
+            likes=1,
+            dislikes=0,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        trusted = confidence_score(
+            views=1_000,
+            likes=100,
+            dislikes=0,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        disputed = confidence_score(
+            views=1_000,
+            likes=50,
+            dislikes=50,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        self.assertGreater(trusted, sparse)
+        self.assertGreater(trusted, disputed)
+
+    def test_execution_cost_increases_with_actions(self) -> None:
+        simple = execution_cost([{"type": "Deploy", "name": "六星"}])
+        complex_actions = [
+            {"type": "Deploy", "name": "六星", "costs": 20},
+            {"type": "Skill", "name": "六星", "kills": 10},
+            {"type": "Retreat", "name": "六星"},
+            {"type": "Deploy", "name": "六星", "pre_delay": 500},
+        ]
+        self.assertIsNotNone(simple)
+        self.assertGreater(execution_cost(complex_actions), simple)
+        self.assertIsNone(execution_cost(None))
+
+    def test_high_rarity_roster_and_training_raise_difficulty(self) -> None:
+        low = make_summary(
+            1,
+            {
+                "stage_name": "main_01-01",
+                "doc": {},
+                "opers": [{"name": "三星"}],
+                "groups": [],
+                "actions": [{"type": "Deploy", "name": "三星"}],
+            },
+        )
+        high = make_summary(
+            2,
+            {
+                "stage_name": "main_01-01",
+                "doc": {"details": "全员练度2803一级模组"},
+                "opers": [{"name": "六星"}, {"name": "另一六星"}],
+                "groups": [],
+                "actions": [
+                    {"type": "Deploy", "name": "六星", "costs": 30},
+                    {"type": "Skill", "name": "六星", "kills": 10},
+                    {"type": "Retreat", "name": "六星"},
+                    {"type": "Deploy", "name": "六星", "pre_delay": 100},
+                ],
+            },
+        )
+        low_score = score_homework(
+            low,
+            stage=self.stage,
+            mode_mask=MODE_NORMAL,
+            catalog=self.catalog,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        high_score = score_homework(
+            high,
+            stage=self.stage,
+            mode_mask=MODE_NORMAL,
+            catalog=self.catalog,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        self.assertGreater(high_score.roster_score, low_score.roster_score)
+        self.assertGreater(high_score.rarity_score, low_score.rarity_score)
+        self.assertGreater(high_score.training_score, low_score.training_score)
+        self.assertGreater(high_score.difficulty_score, low_score.difficulty_score)
+
+    def test_group_selects_lowest_cost_candidate(self) -> None:
+        summary = make_summary(
+            3,
+            {
+                "stage_name": "main_01-01",
+                "doc": {},
+                "opers": [],
+                "groups": [
+                    {"name": "任选", "opers": [{"name": "六星"}, {"name": "三星"}]}
+                ],
+            },
+        )
+        score = score_homework(
+            summary,
+            stage=self.stage,
+            mode_mask=MODE_NORMAL,
+            catalog=self.catalog,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        self.assertAlmostEqual(score.rarity_score, 40)
+        self.assertEqual(score.roster_score, round(100 / 12, 4))
+
+    def test_weighted_quantiles_and_stage_aggregation(self) -> None:
+        self.assertEqual(
+            weighted_quantile([(10, 1), (50, 1), (90, 1)], 0.5),
+            50,
+        )
+        stage = self.stage
+        result = aggregate_stage_scores(
+            [
+                make_homework_score(1, 10),
+                make_homework_score(2, 50),
+                make_homework_score(3, 90),
+            ],
+            {stage.stage_id: stage},
+            computed_at=123,
+        )[0]
+        self.assertEqual(result.typical_score, 50)
+        self.assertEqual(result.low_score, 10)
+        self.assertFalse(result.low_score_fallback)
+        self.assertFalse(result.insufficient_samples)
+
+    def test_zero_engagement_keeps_difficulty_but_zero_confidence(self) -> None:
+        result = aggregate_stage_scores(
+            [
+                make_homework_score(1, 30, confidence=0),
+                make_homework_score(2, 60, confidence=0),
+            ],
+            {self.stage.stage_id: self.stage},
+            computed_at=123,
+        )[0]
+        self.assertEqual(result.typical_score, 30)
+        self.assertEqual(result.confidence, 0)
+        self.assertTrue(result.insufficient_samples)
+
+
+class ClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_paginated_query_and_detail(self) -> None:
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            requests.append(request)
+            if request.url.path == "/copilot/query":
+                page = int(request.url.params["page"])
+                rows = [
+                    {
+                        "id": page,
+                        "type": "PRTS",
+                        "status": "PUBLIC",
+                        "available": True,
+                        "upload_time": "2026-08-15T10:00:00",
+                        "uploader": "tester",
+                        "views": 10,
+                        "like": 2,
+                        "dislike": 0,
+                        "content": json.dumps(
+                            {
+                                "stage_name": "main_01-01",
+                                "opers": [],
+                                "groups": [],
+                            }
+                        ),
+                    }
+                ]
+                return httpx.Response(
+                    200,
+                    json={
+                        "status_code": 200,
+                        "data": {
+                            "has_next": page == 1,
+                            "page": page,
+                            "total": 2,
+                            "data": rows,
+                        },
+                    },
+                )
+            if request.url.path == "/copilot/get/1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status_code": 200,
+                        "data": {"content": json.dumps({"actions": []})},
+                    },
+                )
+            raise AssertionError(request.url)
+
+        config = Config(prts_request_retries=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = PrtsClient(config, http)
+            summaries = await client.fetch_homework_summaries()
+            detail = await client.fetch_detail(1)
+
+        self.assertEqual([summary.homework_id for summary in summaries], [1, 2])
+        self.assertEqual(detail, {"actions": []})
+        query_requests = [request for request in requests if request.url.path == "/copilot/query"]
+        self.assertEqual(query_requests[0].url.params["limit"], "50")
+        self.assertEqual(query_requests[0].url.params["type"], "PRTS")
+
+    async def test_retries_transient_http_failure(self) -> None:
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(503)
+            return httpx.Response(
+                200,
+                json={
+                    "status_code": 200,
+                    "data": [
+                        {
+                            "stage_id": "main_01-01",
+                            "name": "1-1",
+                            "cat_one": "主题曲",
+                            "cat_two": "第一章",
+                            "cat_three": "1-1",
+                        }
+                    ],
+                },
+            )
+
+        config = Config(prts_request_retries=1)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = PrtsClient(config, http)
+            with patch("plugins.prts_difficulty.client.asyncio.sleep", AsyncMock()):
+                stages = await client.fetch_stages()
+        self.assertEqual(calls, 2)
+        self.assertEqual(stages[0].stage_id, "main_01-01")
+
+    async def test_invalid_api_status_raises(self) -> None:
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"status_code": 500, "data": None})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = PrtsClient(Config(prts_request_retries=0), http)
+            with self.assertRaises(PrtsApiError):
+                await client.fetch_stages()
+
+    async def test_decodes_github_operator_content(self) -> None:
+        source = json.dumps(
+            {"OPERATORS": [{"id": "one", "name": "测试", "rarity": 6}]}
+        ).encode()
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "encoding": "base64",
+                    "content": base64.b64encode(source).decode(),
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = PrtsClient(Config(prts_request_retries=0), http)
+            payload = await client.fetch_operator_payload()
+        self.assertEqual(payload["OPERATORS"][0]["name"], "测试")
+
+
+class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "difficulty.sqlite3"
+        self.database = DifficultyDatabase(self.path)
+        await self.database.initialize()
+
+    async def asyncTearDown(self) -> None:
+        self.temp.cleanup()
+
+    async def test_atomic_snapshot_and_detail_cache(self) -> None:
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(
+            run_id,
+            [make_homework_score(1, 40)],
+            [make_stage_score(40)],
+        )
+        await self.database.finish_sync(
+            run_id,
+            status="success",
+            summaries=1,
+            eligible=1,
+            stages=1,
+        )
+        await self.database.save_detail_cache(1, "hash-1", {"actions": []})
+
+        failed_run = await self.database.start_sync()
+        await self.database.finish_sync(failed_run, status="failed", error="boom")
+
+        self.assertEqual(await self.database.active_snapshot_id(), run_id)
+        rows = await self.database.list_stage_scores("普通")
+        self.assertEqual(rows[0].typical_score, 40)
+        self.assertEqual(
+            await self.database.get_detail_cache(1, "hash-1"),
+            {"actions": []},
+        )
+        self.assertIsNone(await self.database.get_detail_cache(1, "changed"))
+
+    async def test_service_failure_preserves_active_snapshot(self) -> None:
+        initial_run = await self.database.start_sync()
+        await self.database.replace_snapshot(
+            initial_run,
+            [make_homework_score(1, 40)],
+            [make_stage_score(40)],
+        )
+        await self.database.finish_sync(initial_run, status="success", stages=1)
+
+        class FailingClient:
+            async def fetch_stages(self):
+                raise RuntimeError("upstream down")
+
+            async def fetch_homework_summaries(self):
+                raise RuntimeError("upstream down")
+
+            async def fetch_operator_payload(self):
+                raise RuntimeError("upstream down")
+
+        bundled = Path("plugins/prts_difficulty/resources/operators.json")
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            FailingClient(),  # type: ignore[arg-type]
+            bundled,
+            Path(self.temp.name) / "operators.json",
+        )
+        result = await service.refresh(force=True)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(await self.database.active_snapshot_id(), initial_run)
+
+    async def test_service_refresh_builds_queryable_snapshot(self) -> None:
+        content = {
+            "stage_name": "main_01-01",
+            "difficulty": 1,
+            "doc": {"details": "全员精二60技能7"},
+            "opers": [{"name": "测试六星"}],
+            "groups": [],
+        }
+
+        class SuccessfulClient:
+            async def fetch_stages(self):
+                return [
+                    StageInfo(
+                        "main_01-01",
+                        "1-1",
+                        "主题曲",
+                        "第一章",
+                        "1-1",
+                    )
+                ]
+
+            async def fetch_homework_summaries(self):
+                return [
+                    make_summary(index, content, views=1_000 * index, likes=20 * index)
+                    for index in range(1, 4)
+                ]
+
+            async def fetch_operator_payload(self):
+                return {
+                    "OPERATORS": [
+                        {"id": "six", "name": "测试六星", "rarity": 6}
+                    ]
+                }
+
+            async def fetch_detail(self, _homework_id: int):
+                return {
+                    **content,
+                    "actions": [
+                        {"type": "Deploy", "name": "测试六星", "costs": 20},
+                        {"type": "Skill", "name": "测试六星", "kills": 10},
+                    ],
+                }
+
+        service = DifficultyService(
+            Config(
+                prts_difficulty_database_path=self.path,
+                prts_detail_samples_per_bucket=1,
+            ),
+            self.database,
+            SuccessfulClient(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        result = await service.refresh(force=True)
+        rows = await service.get_stage_scores("main_01-01", "普通")
+        ranking = await service.rank_stages(mode="普通")
+
+        self.assertEqual(result.status, "success")
+        self.assertEqual(result.eligible, 3)
+        self.assertEqual(result.details_fetched, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertGreater(rows[0].typical_score, 0)
+        self.assertEqual(ranking.items[0].stage_id, "main_01-01")
+
+    async def test_detail_candidates_are_per_mode_and_confidence_sorted(self) -> None:
+        class UnusedClient:
+            pass
+
+        service = DifficultyService(
+            Config(
+                prts_difficulty_database_path=self.path,
+                prts_detail_samples_per_bucket=1,
+            ),
+            self.database,
+            UnusedClient(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        scores = [
+            make_homework_score(1, 20, confidence=20),
+            make_homework_score(2, 30, confidence=90),
+            make_homework_score(
+                3,
+                40,
+                stage_id="act_01",
+                mode_mask=MODE_CHALLENGE,
+                confidence=80,
+            ),
+        ]
+        self.assertEqual(service._detail_candidates(scores), [2, 3])
+
+
+class CommandAndRuntimeTests(unittest.TestCase):
+    def test_command_recognition_and_ranking_arguments(self) -> None:
+        self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
+        self.assertIsNone(_recognized_command("作业数据状态 多余"))
+        self.assertIsNone(_recognized_command("难度排行榜"))
+        self.assertEqual(
+            _parse_ranking_arguments("突袭 活动 3"),
+            ("突袭", "活动", 3),
+        )
+        self.assertEqual(_parse_ranking_arguments(""), ("普通", None, 1))
+
+    def test_seconds_until_daily_refresh(self) -> None:
+        config = Config(prts_refresh_time="04:30", timezone="Asia/Shanghai")
+        before = datetime(2026, 8, 15, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        after = datetime(2026, 8, 15, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
+        self.assertEqual(seconds_until_refresh(config, before), 30 * 60)
+        self.assertEqual(seconds_until_refresh(config, after), 23.5 * 3600)
+
+
+class BundledOperatorTests(unittest.TestCase):
+    def test_bundled_operator_snapshot_is_populated(self) -> None:
+        catalog = OperatorCatalog.from_file(
+            Path("plugins/prts_difficulty/resources/operators.json")
+        )
+        self.assertGreater(len(catalog.by_name), 500)
+        self.assertEqual(catalog.get("维什戴尔")[0].rarity, 6)

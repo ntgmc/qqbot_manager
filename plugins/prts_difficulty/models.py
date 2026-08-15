@@ -1,0 +1,141 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+MODE_NORMAL = 1
+MODE_CHALLENGE = 2
+
+
+@dataclass(frozen=True, slots=True)
+class StageInfo:
+    stage_id: str
+    name: str
+    cat_one: str
+    cat_two: str
+    cat_three: str
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorInfo:
+    name: str
+    rarity: int
+    operator_id: str = ""
+
+
+@dataclass(slots=True)
+class Requirement:
+    elite: int = 0
+    level: int = 1
+    skill_level: int = 1
+    module: int = 0
+    potentiality: int = 1
+    sources: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True, slots=True)
+class HomeworkSummary:
+    homework_id: int
+    upload_time: str
+    uploader: str
+    views: int
+    likes: int
+    dislikes: int
+    rating_level: int
+    rating_ratio: float
+    not_enough_rating: bool
+    content: dict[str, Any]
+    content_json: str
+    summary_hash: str
+
+
+@dataclass(slots=True)
+class HomeworkScore:
+    homework_id: int
+    stage_id: str
+    mode_mask: int
+    upload_time: str
+    uploader: str
+    views: int
+    likes: int
+    dislikes: int
+    rating_level: int
+    rating_ratio: float
+    not_enough_rating: bool
+    confidence: float
+    roster_score: float
+    rarity_score: float
+    training_score: float
+    execution_score: float | None
+    difficulty_score: float
+    data_quality: float
+    metadata_coverage: float
+    detail_enriched: bool
+    low_reliability: bool
+    requirement_sources: tuple[str, ...]
+    summary_hash: str
+
+    @property
+    def aggregation_weight(self) -> float:
+        detail_factor = 1.0 if self.detail_enriched else 0.8
+        coverage_factor = 0.5 + 0.5 * self.metadata_coverage
+        return self.confidence / 100 * coverage_factor * detail_factor
+
+
+@dataclass(slots=True)
+class StageScore:
+    stage_id: str
+    stage_name: str
+    cat_one: str
+    cat_two: str
+    cat_three: str
+    mode: str
+    typical_score: float
+    low_score: float
+    confidence: float
+    sample_count: int
+    enriched_count: int
+    detail_coverage: float
+    roster_score: float
+    rarity_score: float
+    training_score: float
+    execution_score: float
+    typical_percentile: float = 0
+    low_percentile: float = 0
+    insufficient_samples: bool = False
+    low_score_fallback: bool = False
+    computed_at: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshResult:
+    run_id: int
+    status: str
+    summaries: int
+    eligible: int
+    details_fetched: int
+    stages: int
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class SyncStatus:
+    running: bool
+    last_status: str | None
+    last_started_at: int | None
+    last_finished_at: int | None
+    summaries: int
+    eligible: int
+    details_fetched: int
+    stages: int
+    error: str
+    active_snapshot_id: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class RankingPage:
+    items: tuple[StageScore, ...]
+    page: int
+    page_count: int
+    total: int
