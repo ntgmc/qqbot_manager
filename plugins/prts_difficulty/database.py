@@ -58,10 +58,16 @@ class DifficultyDatabase:
                 CREATE TABLE IF NOT EXISTS sync_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     status TEXT NOT NULL,
+                    phase TEXT NOT NULL DEFAULT 'starting',
                     started_at INTEGER NOT NULL,
                     finished_at INTEGER,
+                    updated_at INTEGER NOT NULL DEFAULT 0,
                     summaries INTEGER NOT NULL DEFAULT 0,
+                    summary_pages INTEGER NOT NULL DEFAULT 0,
+                    summary_total INTEGER NOT NULL DEFAULT 0,
                     eligible INTEGER NOT NULL DEFAULT 0,
+                    details_processed INTEGER NOT NULL DEFAULT 0,
+                    details_total INTEGER NOT NULL DEFAULT 0,
                     details_fetched INTEGER NOT NULL DEFAULT 0,
                     stages INTEGER NOT NULL DEFAULT 0,
                     error TEXT NOT NULL DEFAULT ''
@@ -93,6 +99,23 @@ class DifficultyDatabase:
                 ON stage_scores(snapshot_id, mode);
                 """
             )
+            columns = {
+                str(row["name"])
+                for row in connection.execute("PRAGMA table_info(sync_runs)")
+            }
+            migrations = {
+                "phase": "TEXT NOT NULL DEFAULT 'starting'",
+                "updated_at": "INTEGER NOT NULL DEFAULT 0",
+                "summary_pages": "INTEGER NOT NULL DEFAULT 0",
+                "summary_total": "INTEGER NOT NULL DEFAULT 0",
+                "details_processed": "INTEGER NOT NULL DEFAULT 0",
+                "details_total": "INTEGER NOT NULL DEFAULT 0",
+            }
+            for column, definition in migrations.items():
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE sync_runs ADD COLUMN {column} {definition}"
+                    )
 
         await self._write(run)
 
@@ -101,12 +124,64 @@ class DifficultyDatabase:
 
         def run(connection: sqlite3.Connection) -> int:
             cursor = connection.execute(
-                "INSERT INTO sync_runs(status, started_at) VALUES ('running', ?)",
-                (now,),
+                """
+                INSERT INTO sync_runs(status, phase, started_at, updated_at)
+                VALUES ('running', 'starting', ?, ?)
+                """,
+                (now, now),
             )
             return int(cursor.lastrowid)
 
         return await self._write(run)
+
+    async def update_sync_progress(
+        self,
+        run_id: int,
+        *,
+        phase: str | None = None,
+        summaries: int | None = None,
+        summary_pages: int | None = None,
+        summary_total: int | None = None,
+        eligible: int | None = None,
+        details_processed: int | None = None,
+        details_total: int | None = None,
+        details_fetched: int | None = None,
+        stages: int | None = None,
+    ) -> None:
+        now = int(time.time())
+
+        def run(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                UPDATE sync_runs
+                SET phase = COALESCE(?, phase),
+                    summaries = COALESCE(?, summaries),
+                    summary_pages = COALESCE(?, summary_pages),
+                    summary_total = COALESCE(?, summary_total),
+                    eligible = COALESCE(?, eligible),
+                    details_processed = COALESCE(?, details_processed),
+                    details_total = COALESCE(?, details_total),
+                    details_fetched = COALESCE(?, details_fetched),
+                    stages = COALESCE(?, stages),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    phase,
+                    summaries,
+                    summary_pages,
+                    summary_total,
+                    eligible,
+                    details_processed,
+                    details_total,
+                    details_fetched,
+                    stages,
+                    now,
+                    run_id,
+                ),
+            )
+
+        await self._write(run)
 
     async def finish_sync(
         self,
@@ -114,7 +189,11 @@ class DifficultyDatabase:
         *,
         status: str,
         summaries: int = 0,
+        summary_pages: int = 0,
+        summary_total: int = 0,
         eligible: int = 0,
+        details_processed: int = 0,
+        details_total: int = 0,
         details_fetched: int = 0,
         stages: int = 0,
         error: str = "",
@@ -125,15 +204,23 @@ class DifficultyDatabase:
             connection.execute(
                 """
                 UPDATE sync_runs
-                SET status = ?, finished_at = ?, summaries = ?, eligible = ?,
+                SET status = ?, phase = ?, finished_at = ?, updated_at = ?,
+                    summaries = ?, summary_pages = ?, summary_total = ?,
+                    eligible = ?, details_processed = ?, details_total = ?,
                     details_fetched = ?, stages = ?, error = ?
                 WHERE id = ?
                 """,
                 (
                     status,
+                    status,
+                    now,
                     now,
                     summaries,
+                    summary_pages,
+                    summary_total,
                     eligible,
+                    details_processed,
+                    details_total,
                     details_fetched,
                     stages,
                     error[:1000],
@@ -299,10 +386,16 @@ class DifficultyDatabase:
                 return SyncStatus(
                     running=running,
                     last_status=None,
+                    phase="idle",
                     last_started_at=None,
                     last_finished_at=None,
+                    updated_at=None,
                     summaries=0,
+                    summary_pages=0,
+                    summary_total=0,
                     eligible=0,
+                    details_processed=0,
+                    details_total=0,
                     details_fetched=0,
                     stages=0,
                     error="",
@@ -311,12 +404,18 @@ class DifficultyDatabase:
             return SyncStatus(
                 running=running,
                 last_status=str(row["status"]),
+                phase=str(row["phase"]),
                 last_started_at=int(row["started_at"]),
                 last_finished_at=(
                     int(row["finished_at"]) if row["finished_at"] is not None else None
                 ),
+                updated_at=int(row["updated_at"]) if row["updated_at"] else None,
                 summaries=int(row["summaries"]),
+                summary_pages=int(row["summary_pages"]),
+                summary_total=int(row["summary_total"]),
                 eligible=int(row["eligible"]),
+                details_processed=int(row["details_processed"]),
+                details_total=int(row["details_total"]),
                 details_fetched=int(row["details_fetched"]),
                 stages=int(row["stages"]),
                 error=str(row["error"]),

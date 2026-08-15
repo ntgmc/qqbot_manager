@@ -25,6 +25,22 @@ COMMANDS = (
     "刷新作业数据",
 )
 
+PHASE_LABELS = {
+    "starting": "准备数据",
+    "fetching_summaries": "抓取摘要",
+    "scoring_summaries": "解析摘要",
+    "fetching_details": "补全详情",
+    "aggregating": "汇总关卡",
+    "writing_snapshot": "写入快照",
+}
+
+STATUS_LABELS = {
+    "success": "成功",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "fresh": "数据有效",
+}
+
 
 def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
     for segment in event.original_message:
@@ -95,6 +111,15 @@ def _format_stage(score: StageScore) -> str:
     )
 
 
+def _format_stage_identity(score: StageScore) -> str:
+    code = score.cat_three.strip() or score.stage_id
+    name = score.stage_name.strip()
+    hidden_names = {code.casefold(), score.stage_id.strip().casefold()}
+    if not name or name.casefold() in hidden_names:
+        return code
+    return f"{code} {name}"
+
+
 def _format_timestamp(value: int | None) -> str:
     if value is None:
         return "无"
@@ -104,15 +129,53 @@ def _format_timestamp(value: int | None) -> str:
 
 
 def _format_status(status: SyncStatus) -> str:
-    state = "刷新中" if status.running else (status.last_status or "未初始化")
+    if status.running:
+        phase = PHASE_LABELS.get(status.phase)
+        state = f"刷新中（{phase}）" if phase else "刷新中"
+    elif status.last_status == "running":
+        state = "异常中断"
+    else:
+        state = STATUS_LABELS.get(
+            status.last_status or "",
+            status.last_status or "未初始化",
+        )
     lines = [
         "【PRTS 作业数据状态】",
         f"状态：{state}",
         f"最近开始：{_format_timestamp(status.last_started_at)}",
         f"最近完成：{_format_timestamp(status.last_finished_at)}",
-        f"摘要：{status.summaries}｜可评分：{status.eligible}｜"
-        f"详情新增：{status.details_fetched}｜关卡分数：{status.stages}",
     ]
+    if status.running:
+        lines.append(f"最近进度：{_format_timestamp(status.updated_at)}")
+    summary = f"摘要：{status.summaries}｜可评分：{status.eligible}"
+    if status.running and status.phase == "fetching_summaries":
+        if status.summary_total > 0:
+            total_pages = max(
+                1,
+                (status.summary_total + plugin_config.prts_page_size - 1)
+                // plugin_config.prts_page_size,
+            )
+            page_percent = min(100, status.summary_pages / total_pages * 100)
+            summary += (
+                f"｜分页：{status.summary_pages}/{total_pages}"
+                f"（{page_percent:.1f}%）"
+            )
+        elif status.summary_pages:
+            summary += f"｜分页：{status.summary_pages}"
+    lines.append(summary)
+    if status.details_total > 0 or status.phase == "fetching_details":
+        detail_percent = (
+            min(100, status.details_processed / status.details_total * 100)
+            if status.details_total
+            else 0
+        )
+        lines.append(
+            f"详情进度：{status.details_processed}/{status.details_total}"
+            f"（{detail_percent:.1f}%）｜本次新增：{status.details_fetched}"
+        )
+    else:
+        lines.append(f"详情新增：{status.details_fetched}")
+    lines.append(f"关卡分数：{status.stages}")
     if status.error:
         lines.append(f"最近错误：{status.error[:200]}")
     return "\n".join(lines)
@@ -154,12 +217,15 @@ async def _handle_stage_query(command: str) -> str:
             candidates.setdefault(row.stage_id, row)
         lines = ["匹配到多个关卡，请改用关卡代号："]
         for row in list(candidates.values())[:5]:
-            lines.append(f"- {row.stage_id} {row.stage_name}（{row.cat_one}/{row.cat_two}）")
+            lines.append(
+                f"- {_format_stage_identity(row)}"
+                f"（{row.cat_one}/{row.cat_two}）"
+            )
         return "\n".join(lines)
     first = rows[0]
     heading = (
-        f"【PRTS 关卡难度】{first.stage_id} {first.stage_name}\n"
-        f"分类：{first.cat_one}/{first.cat_two}/{first.cat_three}"
+        f"【PRTS 关卡难度】{_format_stage_identity(first)}\n"
+        f"分类：{first.cat_one}/{first.cat_two}"
     )
     return heading + "\n\n" + "\n\n".join(_format_stage(row) for row in rows)
 
@@ -187,10 +253,13 @@ async def _handle_ranking(command: str, *, low: bool) -> str:
     for index, row in enumerate(result.items, start=offset + 1):
         value = row.low_score if low else row.typical_score
         lines.append(
-            f"{index}. {row.stage_id} {row.stage_name}｜{value:.1f} "
+            f"{index}. {_format_stage_identity(row)}｜{value:.1f} "
             f"{difficulty_label(value)}｜置信 {row.confidence:.0f}"
         )
-    lines.append(f"第 {result.page}/{result.page_count} 页，共 {result.total} 个关卡")
+    lines.append(
+        f"第 {result.page}/{result.page_count} 页，共 {result.total} 个关卡"
+        "｜按置信度校正排序"
+    )
     return "\n".join(lines)
 
 

@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -75,7 +76,11 @@ class PrtsClient:
             raise PrtsApiError("PRTS Plus 未返回可用关卡")
         return stages
 
-    async def fetch_homework_summaries(self) -> list[HomeworkSummary]:
+    async def fetch_homework_summaries(
+        self,
+        *,
+        progress: Callable[[int, int, int | None], Awaitable[None]] | None = None,
+    ) -> list[HomeworkSummary]:
         page = 1
         summaries: list[HomeworkSummary] = []
         seen_ids: set[int] = set()
@@ -105,6 +110,13 @@ class PrtsClient:
                 seen_ids.add(summary.homework_id)
                 summaries.append(summary)
                 new_ids += 1
+            total: int | None = None
+            try:
+                total = max(0, int(page_data["total"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+            if progress is not None:
+                await progress(page, len(summaries), total)
             has_next = bool(page_data.get("has_next"))
             if not has_next:
                 break

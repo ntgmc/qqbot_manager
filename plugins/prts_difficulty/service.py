@@ -115,13 +115,38 @@ class DifficultyService:
                 )
             run_id = await self.database.start_sync()
             summaries_count = 0
+            summary_pages = 0
+            summary_total = 0
             eligible_count = 0
+            details_processed = 0
+            details_total = 0
             details_fetched = 0
             stage_score_count = 0
+
+            async def report_summary_progress(
+                page: int,
+                count: int,
+                total: int | None,
+            ) -> None:
+                nonlocal summaries_count, summary_pages, summary_total
+                summaries_count = count
+                summary_pages = page
+                if total is not None:
+                    summary_total = total
+                await self.database.update_sync_progress(
+                    run_id,
+                    phase="fetching_summaries",
+                    summaries=summaries_count,
+                    summary_pages=summary_pages,
+                    summary_total=summary_total,
+                )
+
             try:
                 stage_rows, summaries, operators = await asyncio.gather(
                     self.client.fetch_stages(),
-                    self.client.fetch_homework_summaries(),
+                    self.client.fetch_homework_summaries(
+                        progress=report_summary_progress
+                    ),
                     self._operator_catalog(),
                 )
                 summaries_count = len(summaries)
@@ -135,6 +160,12 @@ class DifficultyService:
                     stage, mode_mask = resolved
                     eligible.append((summary, stage, mode_mask))
                 eligible_count = len(eligible)
+                await self.database.update_sync_progress(
+                    run_id,
+                    phase="scoring_summaries",
+                    summaries=summaries_count,
+                    eligible=eligible_count,
+                )
                 if not eligible:
                     raise RuntimeError("PRTS Plus 没有返回可评分作业")
 
@@ -159,9 +190,18 @@ class DifficultyService:
                     source_by_id[summary.homework_id] = (summary, stage, mode_mask)
 
                 detail_ids = self._detail_candidates(list(scores_by_id.values()))
+                details_total = len(detail_ids)
+                await self.database.update_sync_progress(
+                    run_id,
+                    phase="fetching_details",
+                    details_processed=0,
+                    details_total=details_total,
+                    details_fetched=0,
+                )
                 delay = 1 / self.config.prts_detail_requests_per_second
                 last_request_at = 0.0
-                for homework_id in detail_ids:
+                last_progress_at = time.monotonic()
+                for index, homework_id in enumerate(detail_ids, start=1):
                     summary, stage, mode_mask = source_by_id[homework_id]
                     detail = await self.database.get_detail_cache(
                         homework_id,
@@ -186,30 +226,62 @@ class DifficultyService:
                                 homework_id,
                                 type(error).__name__,
                             )
-                            continue
-                    scores_by_id[homework_id] = score_homework(
-                        summary,
-                        stage=stage,
-                        mode_mask=mode_mask,
-                        catalog=operators,
-                        p95_views=p95_views,
-                        p95_votes=p95_votes,
-                        detail_content=detail,
-                    )
+                            detail = None
+                    if detail is not None:
+                        scores_by_id[homework_id] = score_homework(
+                            summary,
+                            stage=stage,
+                            mode_mask=mode_mask,
+                            catalog=operators,
+                            p95_views=p95_views,
+                            p95_votes=p95_votes,
+                            detail_content=detail,
+                        )
+                    details_processed = index
+                    now = time.monotonic()
+                    if (
+                        index == details_total
+                        or index % 25 == 0
+                        or now - last_progress_at >= 5
+                    ):
+                        await self.database.update_sync_progress(
+                            run_id,
+                            phase="fetching_details",
+                            details_processed=details_processed,
+                            details_total=details_total,
+                            details_fetched=details_fetched,
+                        )
+                        last_progress_at = now
 
                 homework_scores = list(scores_by_id.values())
+                await self.database.update_sync_progress(
+                    run_id,
+                    phase="aggregating",
+                    details_processed=details_processed,
+                    details_total=details_total,
+                    details_fetched=details_fetched,
+                )
                 stage_scores = aggregate_stage_scores(
                     homework_scores,
                     stages_by_id,
                     computed_at=int(time.time()),
                 )
                 stage_score_count = len(stage_scores)
+                await self.database.update_sync_progress(
+                    run_id,
+                    phase="writing_snapshot",
+                    stages=stage_score_count,
+                )
                 await self.database.replace_snapshot(run_id, homework_scores, stage_scores)
                 await self.database.finish_sync(
                     run_id,
                     status="success",
                     summaries=summaries_count,
+                    summary_pages=summary_pages,
+                    summary_total=summary_total,
                     eligible=eligible_count,
+                    details_processed=details_processed,
+                    details_total=details_total,
                     details_fetched=details_fetched,
                     stages=stage_score_count,
                 )
@@ -233,7 +305,11 @@ class DifficultyService:
                     run_id,
                     status="cancelled",
                     summaries=summaries_count,
+                    summary_pages=summary_pages,
+                    summary_total=summary_total,
                     eligible=eligible_count,
+                    details_processed=details_processed,
+                    details_total=details_total,
                     details_fetched=details_fetched,
                     stages=stage_score_count,
                     error="任务已取消",
@@ -244,7 +320,11 @@ class DifficultyService:
                     run_id,
                     status="failed",
                     summaries=summaries_count,
+                    summary_pages=summary_pages,
+                    summary_total=summary_total,
                     eligible=eligible_count,
+                    details_processed=details_processed,
+                    details_total=details_total,
                     details_fetched=details_fetched,
                     stages=stage_score_count,
                     error=f"{type(error).__name__}: {error}",
@@ -347,7 +427,17 @@ class DifficultyService:
                 }
             ]
         attribute = "low_score" if metric == "low" else "typical_score"
-        rows.sort(key=lambda row: getattr(row, attribute), reverse=True)
+        rows.sort(
+            key=lambda row: (
+                confidence_adjusted_rank_score(
+                    getattr(row, attribute),
+                    row.confidence,
+                ),
+                row.confidence,
+                getattr(row, attribute),
+            ),
+            reverse=True,
+        )
         total = len(rows)
         page_count = max(1, math.ceil(total / 10))
         page = max(1, min(page, page_count))
@@ -360,3 +450,8 @@ class DifficultyService:
 
 def scores_by_confidence(scores: list[HomeworkScore]) -> dict[int, float]:
     return {score.homework_id: score.confidence for score in scores}
+
+
+def confidence_adjusted_rank_score(score: float, confidence: float) -> float:
+    reliability = min(100.0, max(0.0, confidence)) / 100
+    return 50 + (score - 50) * reliability

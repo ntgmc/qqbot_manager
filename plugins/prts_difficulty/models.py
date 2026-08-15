@@ -123,10 +123,16 @@ class RefreshResult:
 class SyncStatus:
     running: bool
     last_status: str | None
+    phase: str
     last_started_at: int | None
     last_finished_at: int | None
+    updated_at: int | None
     summaries: int
+    summary_pages: int
+    summary_total: int
     eligible: int
+    details_processed: int
+    details_total: int
     details_fetched: int
     stages: int
     error: str

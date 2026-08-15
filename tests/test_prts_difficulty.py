@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
@@ -24,6 +26,8 @@ nonebot.init(
 
 from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
 from plugins.prts_difficulty.commands import (
+    _format_stage_identity,
+    _format_status,
     _parse_ranking_arguments,
     _recognized_command,
 )
@@ -36,6 +40,7 @@ from plugins.prts_difficulty.models import (
     HomeworkSummary,
     StageInfo,
     StageScore,
+    SyncStatus,
 )
 from plugins.prts_difficulty.parsing import (
     OperatorCatalog,
@@ -53,7 +58,10 @@ from plugins.prts_difficulty.scoring import (
     score_homework,
     weighted_quantile,
 )
-from plugins.prts_difficulty.service import DifficultyService
+from plugins.prts_difficulty.service import (
+    DifficultyService,
+    confidence_adjusted_rank_score,
+)
 
 
 def make_summary(
@@ -122,18 +130,21 @@ def make_stage_score(
     score: float,
     *,
     stage_id: str = "main_01-01",
+    stage_name: str = "1-1",
+    cat_three: str = "1-1",
     mode: str = "普通",
+    confidence: float = 80,
 ) -> StageScore:
     return StageScore(
         stage_id=stage_id,
-        stage_name="1-1",
+        stage_name=stage_name,
         cat_one="主题曲",
         cat_two="第一章",
-        cat_three="1-1",
+        cat_three=cat_three,
         mode=mode,
         typical_score=score,
         low_score=max(0, score - 5),
-        confidence=80,
+        confidence=confidence,
         sample_count=3,
         enriched_count=2,
         detail_coverage=2 / 3,
@@ -410,6 +421,10 @@ class ScoringTests(unittest.TestCase):
 class ClientTests(unittest.IsolatedAsyncioTestCase):
     async def test_paginated_query_and_detail(self) -> None:
         requests: list[httpx.Request] = []
+        progress_updates: list[tuple[int, int, int | None]] = []
+
+        async def report_progress(page: int, count: int, total: int | None) -> None:
+            progress_updates.append((page, count, total))
 
         def handler(request: httpx.Request) -> httpx.Response:
             requests.append(request)
@@ -460,10 +475,13 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         config = Config(prts_request_retries=0)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
             client = PrtsClient(config, http)
-            summaries = await client.fetch_homework_summaries()
+            summaries = await client.fetch_homework_summaries(
+                progress=report_progress
+            )
             detail = await client.fetch_detail(1)
 
         self.assertEqual([summary.homework_id for summary in summaries], [1, 2])
+        self.assertEqual(progress_updates, [(1, 1, 2), (2, 2, 2)])
         self.assertEqual(detail, {"actions": []})
         query_requests = [request for request in requests if request.url.path == "/copilot/query"]
         self.assertEqual(query_requests[0].url.params["limit"], "50")
@@ -568,6 +586,51 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await self.database.get_detail_cache(1, "changed"))
 
+    async def test_sync_progress_and_legacy_schema_migration(self) -> None:
+        legacy_path = Path(self.temp.name) / "legacy.sqlite3"
+        with sqlite3.connect(legacy_path) as connection:
+            connection.execute(
+                """
+                CREATE TABLE sync_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    status TEXT NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    finished_at INTEGER,
+                    summaries INTEGER NOT NULL DEFAULT 0,
+                    eligible INTEGER NOT NULL DEFAULT 0,
+                    details_fetched INTEGER NOT NULL DEFAULT 0,
+                    stages INTEGER NOT NULL DEFAULT 0,
+                    error TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+
+        database = DifficultyDatabase(legacy_path)
+        await database.initialize()
+        run_id = await database.start_sync()
+        await database.update_sync_progress(
+            run_id,
+            phase="fetching_details",
+            summaries=100,
+            summary_pages=2,
+            summary_total=120,
+            eligible=80,
+            details_processed=25,
+            details_total=50,
+            details_fetched=20,
+        )
+        status = await database.get_sync_status(running=True)
+
+        self.assertEqual(status.phase, "fetching_details")
+        self.assertEqual(status.summaries, 100)
+        self.assertEqual(status.summary_pages, 2)
+        self.assertEqual(status.summary_total, 120)
+        self.assertEqual(status.eligible, 80)
+        self.assertEqual(status.details_processed, 25)
+        self.assertEqual(status.details_total, 50)
+        self.assertEqual(status.details_fetched, 20)
+        self.assertIsNotNone(status.updated_at)
+
     async def test_service_failure_preserves_active_snapshot(self) -> None:
         initial_run = await self.database.start_sync()
         await self.database.replace_snapshot(
@@ -581,7 +644,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             async def fetch_stages(self):
                 raise RuntimeError("upstream down")
 
-            async def fetch_homework_summaries(self):
+            async def fetch_homework_summaries(self, *, progress=None):
                 raise RuntimeError("upstream down")
 
             async def fetch_operator_payload(self):
@@ -620,11 +683,14 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                     )
                 ]
 
-            async def fetch_homework_summaries(self):
-                return [
+            async def fetch_homework_summaries(self, *, progress=None):
+                summaries = [
                     make_summary(index, content, views=1_000 * index, likes=20 * index)
                     for index in range(1, 4)
                 ]
+                if progress is not None:
+                    await progress(1, len(summaries), len(summaries))
+                return summaries
 
             async def fetch_operator_payload(self):
                 return {
@@ -659,6 +725,10 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "success")
         self.assertEqual(result.eligible, 3)
         self.assertEqual(result.details_fetched, 1)
+        status = await service.get_sync_status()
+        self.assertEqual(status.phase, "success")
+        self.assertEqual(status.details_processed, 1)
+        self.assertEqual(status.details_total, 1)
         self.assertEqual(len(rows), 1)
         self.assertGreater(rows[0].typical_score, 0)
         self.assertEqual(ranking.items[0].stage_id, "main_01-01")
@@ -690,6 +760,105 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(service._detail_candidates(scores), [2, 3])
 
+    async def test_stage_ranking_shrinks_low_confidence_extremes(self) -> None:
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(
+            run_id,
+            [],
+            [
+                make_stage_score(
+                    95,
+                    stage_id="internal_low_confidence",
+                    cat_three="TO-EX-8",
+                    confidence=12,
+                ),
+                make_stage_score(
+                    85,
+                    stage_id="internal_reliable",
+                    cat_three="JT8-3",
+                    confidence=97,
+                ),
+            ],
+        )
+        await self.database.finish_sync(run_id, status="success", stages=2)
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+
+        ranking = await service.rank_stages(mode="普通")
+
+        self.assertEqual(
+            [row.stage_id for row in ranking.items],
+            ["internal_reliable", "internal_low_confidence"],
+        )
+        self.assertGreater(
+            confidence_adjusted_rank_score(85, 97),
+            confidence_adjusted_rank_score(95, 12),
+        )
+
+    async def test_service_exposes_live_detail_progress(self) -> None:
+        content = {
+            "stage_name": "main_01-01",
+            "difficulty": 1,
+            "opers": [{"name": "测试六星"}],
+            "groups": [],
+        }
+        detail_started = asyncio.Event()
+        release_detail = asyncio.Event()
+
+        class ProgressClient:
+            async def fetch_stages(self):
+                return [
+                    StageInfo("main_01-01", "1-1", "主题曲", "第一章", "1-1")
+                ]
+
+            async def fetch_homework_summaries(self, *, progress=None):
+                summaries = [make_summary(1, content, views=1_000, likes=100)]
+                if progress is not None:
+                    await progress(1, 1, 1)
+                return summaries
+
+            async def fetch_operator_payload(self):
+                return {
+                    "OPERATORS": [
+                        {"id": "six", "name": "测试六星", "rarity": 6}
+                    ]
+                }
+
+            async def fetch_detail(self, _homework_id: int):
+                detail_started.set()
+                await release_detail.wait()
+                return {**content, "actions": []}
+
+        service = DifficultyService(
+            Config(
+                prts_difficulty_database_path=self.path,
+                prts_detail_samples_per_bucket=1,
+            ),
+            self.database,
+            ProgressClient(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        refresh_task = asyncio.create_task(service.refresh(force=True))
+        await asyncio.wait_for(detail_started.wait(), timeout=2)
+        status = await service.get_sync_status()
+
+        self.assertTrue(status.running)
+        self.assertEqual(status.phase, "fetching_details")
+        self.assertEqual(status.summaries, 1)
+        self.assertEqual(status.eligible, 1)
+        self.assertEqual(status.details_processed, 0)
+        self.assertEqual(status.details_total, 1)
+
+        release_detail.set()
+        result = await asyncio.wait_for(refresh_task, timeout=2)
+        self.assertEqual(result.status, "success")
+
 
 class CommandAndRuntimeTests(unittest.TestCase):
     def test_command_recognition_and_ranking_arguments(self) -> None:
@@ -708,6 +877,61 @@ class CommandAndRuntimeTests(unittest.TestCase):
         after = datetime(2026, 8, 15, 5, 0, tzinfo=ZoneInfo("Asia/Shanghai"))
         self.assertEqual(seconds_until_refresh(config, before), 30 * 60)
         self.assertEqual(seconds_until_refresh(config, after), 23.5 * 3600)
+
+    def test_status_format_shows_live_progress(self) -> None:
+        status = SyncStatus(
+            running=True,
+            last_status="running",
+            phase="fetching_details",
+            last_started_at=1_776_444_342,
+            last_finished_at=None,
+            updated_at=1_776_449_742,
+            summaries=39_913,
+            summary_pages=799,
+            summary_total=39_913,
+            eligible=12_845,
+            details_processed=3_151,
+            details_total=6_302,
+            details_fetched=3_000,
+            stages=0,
+            error="",
+            active_snapshot_id=None,
+        )
+        output = _format_status(status)
+        self.assertIn("状态：刷新中（补全详情）", output)
+        self.assertIn("摘要：39913｜可评分：12845", output)
+        self.assertIn("详情进度：3151/6302（50.0%）｜本次新增：3000", output)
+
+    def test_stage_identity_prefers_cat_three_without_duplicate_name(self) -> None:
+        named = make_stage_score(
+            80,
+            stage_id="act25side_ex08",
+            stage_name="寂寥的光",
+            cat_three="TO-EX-8",
+        )
+        duplicate = make_stage_score(
+            80,
+            stage_id="main_08-17",
+            stage_name="JT8-3",
+            cat_three="JT8-3",
+        )
+        internal_name = make_stage_score(
+            80,
+            stage_id="level_rune_02-04",
+            stage_name="level_rune_02-04",
+            cat_three="符文试炼-4",
+        )
+        fallback = make_stage_score(
+            80,
+            stage_id="custom_stage",
+            stage_name="自定义关卡",
+            cat_three="",
+        )
+
+        self.assertEqual(_format_stage_identity(named), "TO-EX-8 寂寥的光")
+        self.assertEqual(_format_stage_identity(duplicate), "JT8-3")
+        self.assertEqual(_format_stage_identity(internal_name), "符文试炼-4")
+        self.assertEqual(_format_stage_identity(fallback), "custom_stage 自定义关卡")
 
 
 class BundledOperatorTests(unittest.TestCase):
