@@ -33,6 +33,7 @@ from plugins.prts_difficulty.commands import (
     _handle_event_ranking,
     _handle_operator_query,
     _handle_operator_ranking,
+    _handle_ranking,
     _mentions_bot,
     _parse_ranking_arguments,
     _parse_operator_ranking_arguments,
@@ -62,6 +63,7 @@ from plugins.prts_difficulty.parsing import (
     mode_mask_for_content,
     parse_text_requirements,
     resolve_requirement,
+    stage_aliases,
 )
 from plugins.prts_difficulty.runtime import seconds_until_refresh
 from plugins.prts_difficulty.scoring import (
@@ -216,6 +218,22 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(catalog.resolve("MAIN_01-01#f#"), stages[0])
         self.assertEqual(catalog.resolve("A-1"), stages[1])
         self.assertIsNone(catalog.resolve("孤岛"))
+
+    def test_stage_alias_accepts_standard_qualifier(self) -> None:
+        stage = StageInfo(
+            "hard_13-04",
+            "湍流行动-4",
+            "活动关卡",
+            "湍流行动",
+            "H13-4（标准）",
+        )
+        catalog = StageCatalog([stage])
+        self.assertEqual(catalog.resolve("H13-4"), stage)
+        self.assertEqual(catalog.resolve("H13-4（标准）"), stage)
+        self.assertEqual(
+            stage_aliases("H13-4（标准）"),
+            {"h13-4", "h13-4(标准)"},
+        )
 
     def test_compact_and_module_text(self) -> None:
         values = extract_text_requirement(
@@ -463,6 +481,25 @@ class ScoringTests(unittest.TestCase):
         small = aggregate_operator_scores(scores[:2], stages, mode="普通")
         self.assertTrue(small[0].low_sample)
         self.assertIsNone(small[0].difficulty_correlation)
+
+    def test_operator_aggregation_skips_malformed_legacy_values(self) -> None:
+        score = make_homework_score(
+            1,
+            50,
+            operator_observations=(
+                OperatorObservation(
+                    name="六星",
+                    occurrence_weight="not-a-number",  # type: ignore[arg-type]
+                ),
+            ),
+        )
+        score.confidence = "not-a-number"  # type: ignore[assignment]
+        rows = aggregate_operator_scores(
+            [score],
+            {self.stage.stage_id: self.stage},
+            mode="普通",
+        )
+        self.assertEqual(rows, [])
 
     def test_operator_mode_and_category_filters(self) -> None:
         activity = StageInfo("activity-1", "活动一", "活动关卡", "孤星", "CW-1")
@@ -1340,6 +1377,25 @@ class CommandAndRuntimeTests(unittest.TestCase):
 
 
 class EventCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_operator_commands_report_aggregation_failure(self) -> None:
+        class Service:
+            async def rank_operators(self, **kwargs):
+                raise TypeError("legacy operator payload")
+
+            async def get_operator_stats(self, *args, **kwargs):
+                raise TypeError("legacy operator payload")
+
+        service = Service()
+        with patch(
+            "plugins.prts_difficulty.commands.get_service",
+            return_value=service,
+        ):
+            ranking = await _handle_operator_ranking("干员排行")
+            query = await _handle_operator_query("干员统计 史尔特尔")
+
+        self.assertIn("干员统计暂时不可用", ranking)
+        self.assertIn("干员统计暂时不可用", query)
+
     async def test_event_ranking_output(self) -> None:
         class Service:
             async def rank_events(self, *, page: int):

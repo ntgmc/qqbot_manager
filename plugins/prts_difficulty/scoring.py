@@ -144,6 +144,14 @@ def _operator_values(
     return rarity, training_cost(info.rarity, requirement), known, requirement.sources
 
 
+def _finite_float(value: Any, default: float | None = None) -> float | None:
+    try:
+        result = float(value)
+    except (TypeError, ValueError):
+        return default
+    return result if math.isfinite(result) else default
+
+
 def extract_operator_observations(
     content: dict[str, Any],
     catalog: OperatorCatalog,
@@ -550,25 +558,42 @@ def aggregate_operator_scores(
         stage = stages.get(score.stage_id)
         if stage is None or not matches(stage):
             continue
-        base_weight = score.aggregation_weight
+        try:
+            raw_weight = score.aggregation_weight
+        except (TypeError, ValueError, ZeroDivisionError):
+            continue
+        base_weight = _finite_float(raw_weight, 0.0) or 0.0
         if base_weight <= 0:
             continue
+        try:
+            score_mode_mask = int(score.mode_mask)
+        except (TypeError, ValueError):
+            continue
+        difficulty_score = _finite_float(score.difficulty_score, 0.0) or 0.0
+        roster_score = _finite_float(score.roster_score, 0.0) or 0.0
+        execution_score = _finite_float(score.execution_score)
         for mode_bit, mode_factor in mode_factors:
-            if not score.mode_mask & mode_bit:
+            if not score_mode_mask & mode_bit:
                 continue
             weight = base_weight * mode_factor
             if weight <= 0:
                 continue
             scope_total["weight"] += weight
             scope_total["weight_sq"] += weight * weight
-            scope_total["difficulty"] += weight * score.difficulty_score
-            scope_total["difficulty_sq"] += weight * score.difficulty_score**2
-            for observation in score.operator_observations:
-                occurrence = min(1.0, max(0.0, observation.occurrence_weight))
+            scope_total["difficulty"] += weight * difficulty_score
+            scope_total["difficulty_sq"] += weight * difficulty_score**2
+            for observation in score.operator_observations or ():
+                observation_name = str(observation.name or "").strip()
+                if not observation_name:
+                    continue
+                occurrence = min(
+                    1.0,
+                    max(0.0, _finite_float(observation.occurrence_weight, 0.0) or 0.0),
+                )
                 if occurrence <= 0:
                     continue
                 item = accumulators.setdefault(
-                    observation.name,
+                    observation_name,
                     {
                         "operator_id": observation.operator_id,
                         "rarity": observation.rarity,
@@ -590,19 +615,23 @@ def aggregate_operator_scores(
                 presence_weight = weight * occurrence
                 item["presence"] += presence_weight
                 item["presence_sq"] += presence_weight * presence_weight
-                if observation.fixed:
+                if bool(observation.fixed):
                     item["fixed"] += presence_weight
-                item["difficulty"] += presence_weight * score.difficulty_score
-                item["roster"] += presence_weight * score.roster_score
-                item["rarity_score"] += presence_weight * observation.rarity_score
-                item["training_score"] += presence_weight * observation.training_score
-                if score.execution_score is not None:
-                    item["execution_score"] += presence_weight * score.execution_score
+                item["difficulty"] += presence_weight * difficulty_score
+                item["roster"] += presence_weight * roster_score
+                item["rarity_score"] += presence_weight * (
+                    _finite_float(observation.rarity_score, 0.0) or 0.0
+                )
+                item["training_score"] += presence_weight * (
+                    _finite_float(observation.training_score, 0.0) or 0.0
+                )
+                if execution_score is not None:
+                    item["execution_score"] += presence_weight * execution_score
                     item["execution_weight"] += presence_weight
                     item["detail_quality"] += presence_weight
                 else:
                     item["detail_quality"] += presence_weight * 0.8
-                item["known"] += presence_weight * (1 if observation.known else 0)
+                item["known"] += presence_weight * (1 if bool(observation.known) else 0)
                 item["homework_ids"].add(score.homework_id)
                 item["stage_ids"].add(score.stage_id)
 

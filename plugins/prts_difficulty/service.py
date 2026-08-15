@@ -33,6 +33,7 @@ from .parsing import (
     StageCatalog,
     mode_mask_for_content,
     normalize_text,
+    stage_aliases,
 )
 from .scoring import (
     _spearman_correlation,
@@ -410,13 +411,12 @@ class DifficultyService:
         exact = [row for row in rows if normalize_text(row.stage_id) == key]
         if exact:
             return sorted(exact, key=lambda row: row.mode)
+        query_aliases = stage_aliases(query)
         aliases = [
             row
             for row in rows
-            if key in {
-                normalize_text(row.stage_name),
-                normalize_text(row.cat_three),
-            }
+            if query_aliases
+            & (stage_aliases(row.stage_name) | stage_aliases(row.cat_three))
         ]
         unique: dict[tuple[str, str], StageScore] = {
             (row.stage_id, row.mode): row for row in aliases

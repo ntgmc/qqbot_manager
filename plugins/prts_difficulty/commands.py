@@ -293,7 +293,11 @@ async def _handle_stage_query(command: str) -> str:
     query = " ".join(tokens).strip()
     if not query:
         return "请提供关卡代号或名称。"
-    rows = await service.get_stage_scores(query, mode)
+    try:
+        rows = await service.get_stage_scores(query, mode)
+    except Exception:
+        logger.exception("PRTS 关卡查询失败：query={!r};mode={!r}", query, mode)
+        return "关卡查询暂时失败，请稍后再试。"
     if not rows:
         return f"没有找到关卡或该模式暂无可评分作业：{query}"
     stage_ids = {row.stage_id for row in rows}
@@ -313,11 +317,19 @@ async def _handle_stage_query(command: str) -> str:
         f"【PRTS 关卡难度】{_format_stage_identity(first)}\n"
         f"分类：{first.cat_one}/{first.cat_two}"
     )
-    operators = await service.get_stage_operator_stats(
-        first.stage_id,
-        mode or "综合",
-        limit=5,
-    )
+    try:
+        operators = await service.get_stage_operator_stats(
+            first.stage_id,
+            mode or "综合",
+            limit=5,
+        )
+    except Exception:
+        logger.exception(
+            "PRTS 关卡干员统计失败：stage_id={!r};mode={!r}",
+            first.stage_id,
+            mode or "综合",
+        )
+        operators = []
     operator_lines: list[str] = []
     if operators:
         operator_lines.append(
@@ -396,12 +408,22 @@ async def _handle_operator_ranking(command: str) -> str:
     metric, mode, category, page = _parse_operator_ranking_arguments(
         command[len("干员排行") :].strip()
     )
-    result = await service.rank_operators(
-        mode=mode,
-        metric=metric,
-        category=category,
-        page=page,
-    )
+    try:
+        result = await service.rank_operators(
+            mode=mode,
+            metric=metric,
+            category=category,
+            page=page,
+        )
+    except Exception:
+        logger.exception(
+            "PRTS 干员排行失败：mode={!r};metric={!r};category={!r};page={}",
+            mode,
+            metric,
+            category,
+            page,
+        )
+        return "干员统计暂时不可用，请先刷新作业数据后再试。"
     if not result.items:
         return "当前筛选条件没有可用的干员统计数据。"
     title = "干员关联排行" if metric == "relation" else "干员出场排行"
@@ -455,7 +477,20 @@ async def _handle_operator_query(command: str) -> str:
             break
     name = tokens.pop(0)
     category = " ".join(tokens).strip() or None
-    rows = await service.get_operator_stats(name, mode=mode, category=category)
+    try:
+        rows = await service.get_operator_stats(
+            name,
+            mode=mode,
+            category=category,
+        )
+    except Exception:
+        logger.exception(
+            "PRTS 干员查询失败：name={!r};mode={!r};category={!r}",
+            name,
+            mode,
+            category,
+        )
+        return "干员统计暂时不可用，请先刷新作业数据后再试。"
     if not rows:
         return f"没有找到干员统计数据：{name}"
     if len(rows) > 1:

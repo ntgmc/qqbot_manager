@@ -23,6 +23,10 @@ CHINESE_DIGITS = {
     "三": 3,
 }
 GLOBAL_REQUIREMENT_MARKERS = ("全员", "全部", "所有干员", "均练", "练度")
+STAGE_QUALIFIER_RE = re.compile(
+    r"\s*\((?:标准|普通|突袭|挑战|标准模式|普通模式|突袭模式)\)\s*$",
+    re.IGNORECASE,
+)
 
 
 DEFAULT_REQUIREMENTS: dict[int, tuple[int, int, int]] = {
@@ -39,6 +43,19 @@ DEFAULT_REQUIREMENTS: dict[int, tuple[int, int, int]] = {
 def normalize_text(value: str) -> str:
     text = unicodedata.normalize("NFKC", value).strip().lower()
     return re.sub(r"[\s_－—–]+", "", text)
+
+
+def stage_aliases(value: str) -> set[str]:
+    """Return exact and mode-qualifier-free aliases for a stage label."""
+
+    normalized = unicodedata.normalize("NFKC", value).strip()
+    if not normalized:
+        return set()
+    aliases = {normalize_text(normalized)}
+    base = STAGE_QUALIFIER_RE.sub("", normalized).strip()
+    if base != normalized:
+        aliases.add(normalize_text(base))
+    return {alias for alias in aliases if alias}
 
 
 def strip_stage_suffix(stage_name: str) -> tuple[str, bool]:
@@ -71,9 +88,9 @@ class StageCatalog:
         for stage in stages:
             self.by_id[normalize_text(stage.stage_id)] = stage
             for value in (stage.name, stage.cat_three):
-                key = normalize_text(value)
-                if key and stage not in aliases[key]:
-                    aliases[key].append(stage)
+                for key in stage_aliases(value):
+                    if stage not in aliases[key]:
+                        aliases[key].append(stage)
         self.unique_aliases = {
             key: values[0] for key, values in aliases.items() if len(values) == 1
         }
@@ -81,7 +98,13 @@ class StageCatalog:
     def resolve(self, raw_stage_name: str) -> StageInfo | None:
         base_name, _ = strip_stage_suffix(raw_stage_name)
         key = normalize_text(base_name)
-        return self.by_id.get(key) or self.unique_aliases.get(key)
+        if key in self.by_id:
+            return self.by_id[key]
+        for alias in stage_aliases(base_name):
+            stage = self.unique_aliases.get(alias)
+            if stage is not None:
+                return stage
+        return None
 
 
 class OperatorCatalog:
