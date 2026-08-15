@@ -393,6 +393,13 @@ class Database:
             )
             """,
             """
+            CREATE TABLE IF NOT EXISTS group_whole_mute_states (
+                group_id INTEGER PRIMARY KEY,
+                operator_id INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS global_settings (
                 id INTEGER PRIMARY KEY CHECK(id = 1),
                 forbidden_sync_enabled INTEGER NOT NULL DEFAULT 0,
@@ -2137,6 +2144,68 @@ class Database:
     async def list_group_locks(self) -> list[dict[str, Any]]:
         return await self._list_table("group_locks", "unlock_at")
 
+    async def get_group_lock(self, group_id: int) -> dict[str, Any] | None:
+        def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
+            row = connection.execute(
+                "SELECT * FROM group_locks WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            return None if row is None else dict(row)
+
+        return await self._read(select)
+
+    async def set_group_whole_mute_state(
+        self,
+        *,
+        group_id: int,
+        is_mute: bool,
+        operator_id: int,
+    ) -> None:
+        updated_at = int(time.time())
+
+        def write(connection: sqlite3.Connection) -> None:
+            if is_mute:
+                connection.execute(
+                    """
+                    INSERT INTO group_whole_mute_states(
+                        group_id, operator_id, updated_at
+                    ) VALUES (?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        operator_id = excluded.operator_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (group_id, operator_id, updated_at),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM group_whole_mute_states WHERE group_id = ?",
+                    (group_id,),
+                )
+
+        await self._write(write)
+
+    async def is_group_whole_muted(
+        self,
+        group_id: int,
+        *,
+        now: int | None = None,
+    ) -> bool:
+        current = int(time.time()) if now is None else now
+
+        def select(connection: sqlite3.Connection) -> bool:
+            if connection.execute(
+                "SELECT 1 FROM group_whole_mute_states WHERE group_id = ?",
+                (group_id,),
+            ).fetchone() is not None:
+                return True
+            row = connection.execute(
+                "SELECT unlock_at FROM group_locks WHERE group_id = ?",
+                (group_id,),
+            ).fetchone()
+            return row is not None and int(row["unlock_at"]) > current
+
+        return await self._read(select)
+
     async def get_verification_setting(self, group_id: int) -> dict[str, Any]:
         def select(connection: sqlite3.Connection) -> dict[str, Any]:
             row = connection.execute(
@@ -2196,6 +2265,29 @@ class Database:
             )
 
         await self._write(upsert)
+
+    async def downgrade_group_verification_to_private(
+        self,
+        *,
+        group_id: int,
+        updated_by: int,
+    ) -> bool:
+        """Switch an active group-mode verification setting to private mode."""
+
+        updated_at = int(time.time())
+
+        def update(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                """
+                UPDATE join_verification_settings
+                SET mode = 'private', updated_by = ?, updated_at = ?
+                WHERE group_id = ? AND mode = 'group'
+                """,
+                (updated_by, updated_at, group_id),
+            )
+            return cursor.rowcount == 1
+
+        return await self._write(update)
 
     async def list_verification_questions(
         self,

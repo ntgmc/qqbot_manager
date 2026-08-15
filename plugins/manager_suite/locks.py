@@ -6,8 +6,9 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from nonebot import get_bots, get_driver, logger
+from nonebot import get_bots, get_driver, logger, on_type
 from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky.event import GroupWholeMuteEvent
 
 from .database import store
 from .interaction import new_operation_id
@@ -28,18 +29,86 @@ async def lock_group(
     actor_id: int,
 ) -> int:
     unlock_at = int(time.time()) + minutes * 60
-    await store.set_group_lock(group_id, unlock_at, actor_id)
+    setting = await store.get_verification_setting(group_id)
+    changed = await store.downgrade_group_verification_to_private(
+        group_id=group_id,
+        updated_by=actor_id,
+    )
     try:
+        await store.set_group_lock(group_id, unlock_at, actor_id)
+        await store.set_group_whole_mute_state(
+            group_id=group_id,
+            is_mute=True,
+            operator_id=actor_id,
+        )
         await bot.set_group_whole_mute(group_id=group_id, is_mute=True)
     except Exception:
-        await store.delete_group_lock(group_id)
+        with contextlib.suppress(Exception):
+            await store.delete_group_lock(group_id)
+        with contextlib.suppress(Exception):
+            await store.set_group_whole_mute_state(
+                group_id=group_id,
+                is_mute=False,
+                operator_id=actor_id,
+            )
+        if changed:
+            with contextlib.suppress(Exception):
+                await store.set_verification_setting(
+                    group_id=group_id,
+                    mode="group",
+                    timeout_seconds=int(setting["timeout_seconds"]),
+                    reject_add_request=bool(setting["reject_add_request"]),
+                    updated_by=int(setting["updated_by"]),
+                )
         raise
+    if changed:
+        logger.info(
+            "全群禁言期间自动将入群验证切换为私聊模式：group_id={}",
+            group_id,
+        )
     return unlock_at
 
 
 async def unlock_group(bot: Bot, *, group_id: int) -> None:
     await bot.set_group_whole_mute(group_id=group_id, is_mute=False)
     await store.delete_group_lock(group_id)
+    await store.set_group_whole_mute_state(
+        group_id=group_id,
+        is_mute=False,
+        operator_id=int(bot.self_id),
+    )
+
+
+whole_mute_events = on_type(GroupWholeMuteEvent, priority=2, block=False)
+
+
+@whole_mute_events.handle()
+async def handle_group_whole_mute_event(
+    bot: Bot,
+    event: GroupWholeMuteEvent,
+) -> None:
+    group_id = int(event.data.group_id)
+    if group_id not in target_group_ids():
+        return
+    operator_id = int(event.data.operator_id)
+    is_mute = bool(event.data.is_mute)
+    await store.set_group_whole_mute_state(
+        group_id=group_id,
+        is_mute=is_mute,
+        operator_id=operator_id,
+    )
+    if not is_mute:
+        await store.delete_group_lock(group_id)
+        return
+    changed = await store.downgrade_group_verification_to_private(
+        group_id=group_id,
+        updated_by=operator_id,
+    )
+    if changed:
+        logger.info(
+            "检测到全群禁言，自动将入群验证切换为私聊模式：group_id={}",
+            group_id,
+        )
 
 
 async def lock_all_groups(

@@ -1516,6 +1516,10 @@ async def handle_join_verification(
                 example="@Bot 入群验证 群聊 5",
             )
         mode = "group" if parts[0] == "群聊" else "private"
+        if mode == "group" and await store.is_group_whole_muted(group_id):
+            raise InputError(
+                "全群禁言期间不允许启用群聊模式入群验证，请改用私聊模式。"
+            )
         if len(parts) == 2:
             timeout_seconds = _parse_int(
                 parts[1],
@@ -2302,6 +2306,10 @@ async def confirm_join_verification(
     timeout_seconds = int(ctx.parameters["timeout_seconds"])
     reject_add_request = bool(ctx.parameters["reject_add_request"])
     if mode != "off":
+        if mode == "group" and await store.is_group_whole_muted(group_id):
+            raise InputError(
+                "全群禁言期间不允许启用群聊模式入群验证，请改用私聊模式。"
+            )
         try:
             bot_member = await bot.get_group_member_info(
                 group_id=group_id,

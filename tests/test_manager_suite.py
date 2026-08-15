@@ -53,7 +53,11 @@ from plugins.manager_suite.interaction import (
     validate_alias,
 )
 from plugins.manager_suite.llm_client import LLMClient, LLMResponseError
-from plugins.manager_suite.locks import lock_group, unlock_expired_groups
+from plugins.manager_suite.locks import (
+    handle_group_whole_mute_event,
+    lock_group,
+    unlock_expired_groups,
+)
 from plugins.manager_suite.management import (
     _member_target,
     confirmations,
@@ -851,6 +855,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 "forbidden_words",
                 "detection_whitelist",
                 "group_locks",
+                "group_whole_mute_states",
                 "global_settings",
                 "management_groups",
                 "management_group_members",
@@ -974,6 +979,8 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.database.get_whitelist_pairs(), {(20, 300)})
         await self.database.set_group_lock(20, 999, 100)
         self.assertEqual((await self.database.list_group_locks())[0]["unlock_at"], 999)
+        self.assertEqual((await self.database.get_group_lock(20))["actor_id"], 100)
+        self.assertFalse(await self.database.is_group_whole_muted(20, now=999))
         await self.database.update_global_settings(
             forbidden_sync_enabled=True,
             welcome_text="欢迎",
@@ -1861,14 +1868,48 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
                 self.calls.append(kwargs)
 
         bot = Bot()
+        await self.database.set_verification_setting(
+            group_id=2101,
+            mode="group",
+            timeout_seconds=300,
+            reject_add_request=False,
+            updated_by=20,
+        )
         with patch("plugins.manager_suite.locks.store", self.database):
             unlock_at = await lock_group(bot, group_id=2101, minutes=5, actor_id=20)
             self.assertGreater(unlock_at, int(time.time()))
             self.assertEqual(len(await self.database.list_group_locks()), 1)
+            setting = await self.database.get_verification_setting(2101)
+            self.assertEqual(setting["mode"], "private")
             await unlock_expired_groups(bot, now=unlock_at)
             self.assertEqual(await self.database.list_group_locks(), [])
         self.assertEqual(bot.calls[0], {"group_id": 2101, "is_mute": True})
         self.assertEqual(bot.calls[1], {"group_id": 2101, "is_mute": False})
+
+    async def test_platform_whole_mute_event_downgrades_verification(self) -> None:
+        await self.database.set_verification_setting(
+            group_id=2101,
+            mode="group",
+            timeout_seconds=300,
+            reject_add_request=False,
+            updated_by=20,
+        )
+        bot = SimpleNamespace(self_id="99")
+        muted = SimpleNamespace(
+            data=SimpleNamespace(group_id=2101, operator_id=20, is_mute=True)
+        )
+        unmuted = SimpleNamespace(
+            data=SimpleNamespace(group_id=2101, operator_id=20, is_mute=False)
+        )
+
+        with patch("plugins.manager_suite.locks.store", self.database):
+            await handle_group_whole_mute_event(bot, muted)
+            self.assertTrue(await self.database.is_group_whole_muted(2101))
+            setting = await self.database.get_verification_setting(2101)
+            self.assertEqual(setting["mode"], "private")
+
+            await handle_group_whole_mute_event(bot, unmuted)
+            self.assertFalse(await self.database.is_group_whole_muted(2101))
 
 
 class VerificationFunctionTests(unittest.TestCase):
@@ -2099,6 +2140,26 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
                 bot_id=99, group_id=2101, user_id=30
             )
         )
+
+    async def test_whole_mute_downgrades_group_mode_before_starting(self) -> None:
+        await self.configure(2101, mode="group", answer="42")
+        await self.database.set_group_lock(
+            2101,
+            int(time.time()) + 300,
+            2_000,
+        )
+
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+
+        setting = await self.database.get_verification_setting(2101)
+        self.assertEqual(setting["mode"], "private")
+        challenge = await self.database.find_verification_challenge(
+            bot_id=99,
+            group_id=2101,
+            user_id=30,
+        )
+        self.assertEqual(challenge["mode"], "private")
+        self.assertEqual(self.bot.mutes[0]["duration"], 300)
 
     async def test_private_answer_accepts_base_message_event(self) -> None:
         await self.configure(2101, mode="private", answer="42")
@@ -2370,6 +2431,32 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         setting = await self.database.get_verification_setting(2101)
         self.assertEqual(setting["mode"], "private")
         self.assertEqual(setting["timeout_seconds"], 300)
+
+    async def test_group_mode_is_rejected_while_whole_group_is_muted(self) -> None:
+        await self.database.set_group_lock(
+            2101,
+            int(time.time()) + 300,
+            2_000,
+        )
+        parsed = parse_flat_command(
+            "入群验证 群聊 5",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        ctx = CommandContext(
+            bot_id=99,
+            chat_group_id=2101,
+            actor_id=2_000,
+            actor_role="owner",
+            command=parsed,
+            target_group_id=2101,
+            operation_id="VERIFY-WHOLE-MUTE",
+        )
+
+        with self.assertRaisesRegex(InputError, "全群禁言期间不允许启用群聊模式"):
+            await handle_join_verification(self.bot, object(), ctx)
 
     async def test_join_verification_requires_bot_group_admin_or_owner(self) -> None:
         parsed = parse_flat_command(

@@ -403,6 +403,25 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
         )
         return False
     mode = str(setting["mode"])
+    if mode == "group" and await store.is_group_whole_muted(group_id):
+        try:
+            await store.downgrade_group_verification_to_private(
+                group_id=group_id,
+                updated_by=int(bot.self_id),
+            )
+        except Exception as error:
+            logger.exception(
+                "全群禁言期间切换入群验证模式失败并放行：group_id={}, user_id={}",
+                group_id,
+                user_id,
+            )
+            await _safe_alert(
+                bot,
+                f"全群禁言期间无法将入群验证切换为私聊，已放行：群 {group_id}，"
+                f"QQ {user_id}，错误 {type(error).__name__}。",
+            )
+            return False
+        mode = "private"
     if mode == "off":
         return False
     existing = await store.find_verification_challenge(
