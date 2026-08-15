@@ -99,10 +99,11 @@ async def _split_management_scope(
         selected = await store.get_management_group_by_name(head)
         if selected is not None:
             return selected, remainder.strip() if separator else ""
-    default = await store.get_management_group(DEFAULT_MANAGEMENT_GROUP_ID)
-    if default is None:
-        raise PlatformFailure("默认管理分组不存在。")
-    return default, text
+    try:
+        primary = await store.get_primary_management_group()
+    except RuntimeError as error:
+        raise PlatformFailure("主分组不存在。") from error
+    return primary, text
 
 
 def _management_group_targets(management_group_id: int) -> set[int]:
@@ -111,7 +112,18 @@ def _management_group_targets(management_group_id: int) -> set[int]:
 
 def _validate_management_group_name(value: str) -> str:
     name = value.strip()
-    reserved = {DEFAULT_MANAGEMENT_GROUP_NAME, "新建", "删除", "加群", "移群", "开", "关", "+", "-"}
+    reserved = {
+        DEFAULT_MANAGEMENT_GROUP_NAME,
+        "主分组",
+        "新建",
+        "删除",
+        "加群",
+        "移群",
+        "开",
+        "关",
+        "+",
+        "-",
+    }
     if (
         not name
         or len(name) > 20
@@ -1907,12 +1919,34 @@ async def handle_management_groups(
                 f"{aliases.get(group_id, '-')}({group_id})"
                 for group_id in members.get(management_group_id, [])
             ]
+            primary_label = "（主分组）" if bool(group["is_primary"]) else ""
             lines.append(
-                f"{group['name']}：{'、'.join(labels) or '无群'}"
+                f"{group['name']}{primary_label}：{'、'.join(labels) or '无群'}"
             )
         return "\n".join(lines)
 
     action = parts[0]
+    if action == "主分组":
+        if len(parts) == 1:
+            primary = await store.get_primary_management_group()
+            return f"当前主分组：{primary['name']}"
+        if len(parts) != 2:
+            raise InputError(
+                "主分组格式无效。",
+                example="@Bot 管理分组 主分组 <名称>",
+            )
+        selected = await store.get_management_group_by_name(parts[1])
+        if selected is None:
+            raise InputError("管理分组不存在。")
+        await _start_write(ctx, "management_group_primary")
+        await store.set_primary_management_group(int(selected["id"]))
+        await _finish_write(
+            ctx,
+            outcome="success",
+            detail=f"management_group_id={selected['id']}",
+        )
+        return f"已将 {selected['name']} 设为主分组；省略分组名的跨群命令将只作用于该分组"
+
     if action == "新建" and len(parts) == 2:
         name = _validate_management_group_name(parts[1])
         if await store.get_management_group_by_name(name) is not None:
@@ -1935,6 +1969,8 @@ async def handle_management_groups(
         management_group_id = int(selected["id"])
         if management_group_id == DEFAULT_MANAGEMENT_GROUP_ID:
             raise InputError("默认管理分组不能删除。")
+        if bool(selected["is_primary"]):
+            raise InputError("主分组不能删除，请先切换主分组。")
         if _management_group_targets(management_group_id):
             raise InputError("管理分组仍有受管群，请先移群。")
         await _start_write(ctx, "management_group_delete")
@@ -2001,7 +2037,7 @@ async def handle_management_groups(
 
     raise InputError(
         "管理分组格式无效。",
-        example="@Bot 管理分组 加群 项目A <群号或别名>",
+        example="@Bot 管理分组 主分组 项目A",
     )
 
 

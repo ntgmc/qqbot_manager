@@ -18,6 +18,7 @@ MIGRATION_V3 = "0003_flat_commands"
 MIGRATION_V4 = "0004_join_verification"
 MIGRATION_V5 = "0005_management_groups"
 MIGRATION_V7 = "0007_question_answers"
+MIGRATION_V8 = "0008_primary_management_group"
 DEFAULT_MANAGEMENT_GROUP_ID = 1
 DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
@@ -90,6 +91,7 @@ class Database:
                     )
                 self._create_v3_tables(connection)
                 self._create_management_group_tables(connection)
+                self._upgrade_management_group_columns(connection)
                 self._migrate_default_management_group_data(connection)
                 self._create_verification_tables(connection)
                 self._upgrade_verification_columns(connection)
@@ -105,6 +107,10 @@ class Database:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V7, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V8, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -467,6 +473,7 @@ class Database:
             CREATE TABLE IF NOT EXISTS management_groups (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                is_primary INTEGER NOT NULL DEFAULT 0 CHECK(is_primary IN (0, 1)),
                 created_by INTEGER NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -528,6 +535,33 @@ class Database:
             ) VALUES (?, ?, 0, ?, ?)
             """,
             (DEFAULT_MANAGEMENT_GROUP_ID, DEFAULT_MANAGEMENT_GROUP_NAME, now, now),
+        )
+
+    @classmethod
+    def _upgrade_management_group_columns(
+        cls,
+        connection: sqlite3.Connection,
+    ) -> None:
+        columns = cls._columns(connection, "management_groups")
+        if "is_primary" not in columns:
+            connection.execute(
+                "ALTER TABLE management_groups "
+                "ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0 "
+                "CHECK(is_primary IN (0, 1))"
+            )
+        primary = connection.execute(
+            "SELECT id FROM management_groups WHERE is_primary = 1 LIMIT 1"
+        ).fetchone()
+        if primary is None:
+            connection.execute(
+                "UPDATE management_groups SET is_primary = 1 WHERE id = ?",
+                (DEFAULT_MANAGEMENT_GROUP_ID,),
+            )
+        connection.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_management_groups_primary
+            ON management_groups(is_primary) WHERE is_primary = 1
+            """
         )
 
     @staticmethod
@@ -1490,6 +1524,47 @@ class Database:
 
         return await self._read(select)
 
+    async def get_primary_management_group(self) -> dict[str, Any]:
+        def select(connection: sqlite3.Connection) -> dict[str, Any]:
+            row = connection.execute(
+                "SELECT * FROM management_groups WHERE is_primary = 1"
+            ).fetchone()
+            if row is None:
+                row = connection.execute(
+                    "SELECT * FROM management_groups WHERE id = ?",
+                    (DEFAULT_MANAGEMENT_GROUP_ID,),
+                ).fetchone()
+            if row is None:
+                raise RuntimeError("primary management group is missing")
+            return dict(row)
+
+        return await self._read(select)
+
+    async def set_primary_management_group(
+        self,
+        management_group_id: int,
+    ) -> None:
+        now = int(time.time())
+
+        def update(connection: sqlite3.Connection) -> None:
+            exists = connection.execute(
+                "SELECT 1 FROM management_groups WHERE id = ?",
+                (management_group_id,),
+            ).fetchone()
+            if exists is None:
+                raise ValueError("management group does not exist")
+            connection.execute(
+                "UPDATE management_groups SET is_primary = 0 "
+                "WHERE is_primary = 1"
+            )
+            connection.execute(
+                "UPDATE management_groups SET is_primary = 1, updated_at = ? "
+                "WHERE id = ?",
+                (now, management_group_id),
+            )
+
+        await self._write(update)
+
     async def management_group_for_group(self, group_id: int) -> int:
         def select(connection: sqlite3.Connection) -> int:
             row = connection.execute(
@@ -1584,6 +1659,12 @@ class Database:
             raise ValueError("default management group cannot be deleted")
 
         def delete(connection: sqlite3.Connection) -> bool:
+            selected = connection.execute(
+                "SELECT is_primary FROM management_groups WHERE id = ?",
+                (management_group_id,),
+            ).fetchone()
+            if selected is not None and bool(selected["is_primary"]):
+                raise ValueError("primary management group cannot be deleted")
             member = connection.execute(
                 """
                 SELECT 1 FROM management_group_members

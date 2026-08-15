@@ -390,6 +390,8 @@ class ParserTests(unittest.TestCase):
             "owner", management_entry=True, topic="群设置"
         )
         self.assertIn("@Bot <群> 清理", owner_settings)
+        self.assertIn("@Bot <群> 入口 — 设置唯一入口群", owner_settings)
+        self.assertNotIn("@Bot <群> <群> 入口", owner_settings)
 
         private_help = build_help_text(
             "owner", management_entry=True, private_chat=True
@@ -827,6 +829,18 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 row[1]
                 for row in connection.execute("PRAGMA table_info(audit_logs)")
             }
+            management_group_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(management_groups)"
+                )
+            }
+            migrations = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT version FROM schema_migrations"
+                )
+            }
         self.assertTrue(
             {
                 "schema_migrations",
@@ -855,10 +869,16 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             {"operation_id", "actor_role", "target_user_id", "outcome"}
             <= columns
         )
+        self.assertIn("is_primary", management_group_columns)
         settings = await self.database.get_global_settings()
         self.assertEqual(settings["forbidden_sync_enabled"], 0)
         self.assertEqual(settings["welcome_enabled"], 0)
         self.assertEqual(settings["entry_alert_enabled"], 0)
+        self.assertIn("0008_primary_management_group", migrations)
+        self.assertEqual(
+            int((await self.database.get_primary_management_group())["id"]),
+            DEFAULT_MANAGEMENT_GROUP_ID,
+        )
 
     async def test_messages_support_recent_query_and_recall(self) -> None:
         for seq, sender in ((1, 10), (2, 11), (3, 10), (4, 12)):
@@ -967,6 +987,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_management_groups_isolate_project_policies(self) -> None:
         project_a = await self.database.create_management_group("项目A", 100)
         project_b = await self.database.create_management_group("项目B", 100)
+        await self.database.set_primary_management_group(project_a)
         await self.database.set_group_management_group(
             group_id=2101,
             management_group_id=project_a,
@@ -981,6 +1002,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await self.database.list_management_group_assignments(),
             {2101: project_a, 2102: project_b},
         )
+        self.assertEqual(
+            int((await self.database.get_primary_management_group())["id"]),
+            project_a,
+        )
+        with self.assertRaisesRegex(ValueError, "primary"):
+            await self.database.delete_management_group(project_a)
 
         await self.database.update_global_settings(
             project_a,
@@ -1070,6 +1097,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             group_id=2101,
             management_group_id=DEFAULT_MANAGEMENT_GROUP_ID,
             actor_id=100,
+        )
+        await self.database.set_primary_management_group(
+            DEFAULT_MANAGEMENT_GROUP_ID
         )
         self.assertTrue(await self.database.delete_management_group(project_a))
 
@@ -1296,6 +1326,36 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 ).fetchone()[0],
                 0,
             )
+
+    async def test_v8_adds_and_persists_primary_management_group(self) -> None:
+        path = Path(self.temp_directory.name) / "v7.sqlite3"
+        database = Database(path)
+        await database.initialize()
+        project_a = await database.create_management_group("项目A", 100)
+        with closing(sqlite3.connect(path)) as connection:
+            connection.executescript(
+                """
+                DROP INDEX idx_management_groups_primary;
+                ALTER TABLE management_groups DROP COLUMN is_primary;
+                DELETE FROM schema_migrations
+                WHERE version = '0008_primary_management_group';
+                """
+            )
+
+        migrated = Database(path)
+        await migrated.initialize()
+        self.assertEqual(
+            int((await migrated.get_primary_management_group())["id"]),
+            DEFAULT_MANAGEMENT_GROUP_ID,
+        )
+        await migrated.set_primary_management_group(project_a)
+
+        reopened = Database(path)
+        await reopened.initialize()
+        self.assertEqual(
+            int((await reopened.get_primary_management_group())["id"]),
+            project_a,
+        )
 
     async def test_sqlite_connections_are_closed(self) -> None:
         with warnings.catch_warnings(record=True) as caught:
@@ -2456,6 +2516,68 @@ class ManagementGroupCommandTests(unittest.IsolatedAsyncioTestCase):
                 )
             )["welcome_text"],
             "",
+        )
+
+    async def test_primary_group_is_used_without_repeating_prefix(self) -> None:
+        project_b = await self.database.create_management_group("项目B", 2001)
+        bot = SimpleNamespace()
+        event = SimpleNamespace()
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch.object(policy_cache, "safe_refresh", AsyncMock()),
+        ):
+            selected = await handle_management_groups(
+                bot,
+                event,
+                self.context("管理分组 主分组 项目A", "PRIMARY-A"),
+            )
+            current = await handle_management_groups(
+                bot,
+                event,
+                self.context("管理分组 主分组", "PRIMARY-QUERY"),
+            )
+            await handle_global_forbidden_words(
+                bot,
+                event,
+                self.context("全局违禁词 + 广告", "WORD-PRIMARY"),
+            )
+            await handle_global_forbidden_words(
+                bot,
+                event,
+                self.context("全局违禁词 项目B + 测试", "WORD-B"),
+            )
+            with self.assertRaisesRegex(InputError, "主分组不能删除"):
+                await handle_management_groups(
+                    bot,
+                    event,
+                    self.context("管理分组 删除 项目A", "DELETE-PRIMARY"),
+                )
+
+        self.assertIn("项目A", selected)
+        self.assertEqual(current, "当前主分组：项目A")
+        self.assertEqual(
+            {
+                row["word"]
+                for row in await self.database.list_forbidden_words(
+                    management_group_id=self.project_a
+                )
+                if row["group_id"] == 0
+            },
+            {"广告"},
+        )
+        self.assertEqual(
+            {
+                row["word"]
+                for row in await self.database.list_forbidden_words(
+                    management_group_id=project_b
+                )
+                if row["group_id"] == 0
+            },
+            {"测试"},
+        )
+        self.assertEqual(
+            int((await self.database.get_primary_management_group())["id"]),
+            self.project_a,
         )
 
     async def test_management_group_commands_create_and_assign_group(self) -> None:
