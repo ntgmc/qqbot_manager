@@ -3,9 +3,13 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from nonebot import on_message
+from nonebot import logger, on_message
 from nonebot.adapters.milky import Bot
-from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
+from nonebot.adapters.milky.event import (
+    FriendMessageEvent,
+    GroupMessageEvent,
+    MessageEvent,
+)
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 
@@ -45,14 +49,65 @@ STATUS_LABELS = {
 }
 
 
-def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
-    for segment in event.original_message:
-        if segment.type != "mention":
+def _segment_user_id(segment: object) -> int | None:
+    """Read mention IDs across Milky message model versions."""
+
+    data = (
+        segment.get("data")
+        if isinstance(segment, dict)
+        else getattr(segment, "data", None)
+    )
+    if not isinstance(data, dict):
+        return None
+    for key in ("user_id", "qq", "id"):
+        value = data.get(key)
+        if value is None:
             continue
-        if int(segment.data.get("user_id", 0)) == int(bot.self_id):
-            return True
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
+    bot_id = int(bot.self_id)
+    # Some adapters expose only ``message`` while others retain the original
+    # segments. Check both collections so a real mention is not lost during
+    # event conversion.
+    seen: set[int] = set()
+    for attribute in ("original_message", "message"):
+        for segment in getattr(event, attribute, ()) or ():
+            segment_type = (
+                segment.get("type")
+                if isinstance(segment, dict)
+                else getattr(segment, "type", None)
+            )
+            if segment_type != "mention":
+                continue
+            user_id = _segment_user_id(segment)
+            if user_id is not None:
+                seen.add(user_id)
+    if bot_id in seen:
+        return True
+
     reply = getattr(event, "reply", None)
-    return reply is not None and int(reply.sender_id) == int(bot.self_id)
+    if reply is not None:
+        try:
+            sender_id = (
+                reply.get("sender_id")
+                if isinstance(reply, dict)
+                else reply.sender_id
+            )
+            if int(sender_id) == bot_id:
+                return True
+        except (AttributeError, TypeError, ValueError):
+            pass
+
+    # ``to_me`` is populated by some NoneBot adapters instead of preserving
+    # the mention segment. It is safe to accept here because command matching
+    # still requires an explicit PRTS command below.
+    return bool(getattr(event, "to_me", False))
 
 
 def _recognized_command(text: str) -> str | None:
@@ -73,15 +128,43 @@ async def prts_command_rule(
     event: MessageEvent,
     state: T_State,
 ) -> bool:
-    if (
-        not isinstance(event, GroupMessageEvent)
-        or
-        not plugin_config.prts_difficulty_enabled
-        or int(event.data.peer_id) not in plugin_config.prts_difficulty_group_ids
-        or not _mentions_bot(bot, event)
-    ):
+    if not isinstance(event, (GroupMessageEvent, FriendMessageEvent)):
         return False
-    command = _recognized_command(event.get_plaintext())
+
+    plaintext = event.get_plaintext()
+    command = _recognized_command(plaintext)
+    enabled = bool(plugin_config.prts_difficulty_enabled)
+    if isinstance(event, FriendMessageEvent):
+        actor_id = int(event.get_user_id())
+        owner_allowed = actor_id == int(manager_config.owner_user_id)
+        if not enabled or not owner_allowed:
+            if command is not None:
+                logger.debug(
+                    "PRTS 私聊命令未触发：enabled={} actor_id={} "
+                    "owner_allowed={} command={!r}",
+                    enabled,
+                    actor_id,
+                    owner_allowed,
+                    command,
+                )
+            return False
+    else:
+        group_id = int(event.data.peer_id)
+        group_allowed = group_id in plugin_config.prts_difficulty_group_ids
+        bot_mentioned = _mentions_bot(bot, event)
+        if not enabled or not group_allowed or not bot_mentioned:
+            if command is not None:
+                logger.debug(
+                    "PRTS 群命令未触发：enabled={} group_id={} "
+                    "group_allowed={} bot_mentioned={} to_me={} command={!r}",
+                    enabled,
+                    group_id,
+                    group_allowed,
+                    bot_mentioned,
+                    bool(getattr(event, "to_me", False)),
+                    command,
+                )
+            return False
     if command is None:
         return False
     state["prts_command"] = command
@@ -437,7 +520,7 @@ async def _handle_event_ranking(command: str) -> str:
 @prts_commands.handle()
 async def handle_prts_command(
     bot: Bot,
-    event: GroupMessageEvent,
+    event: MessageEvent,
     state: T_State,
 ) -> None:
     command = str(state["prts_command"])

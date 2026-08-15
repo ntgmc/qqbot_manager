@@ -22,7 +22,8 @@ PRTS_DIFFICULTY_GROUP_IDS=[123456789]
 
 ## 命令
 
-下列命令只在 `PRTS_DIFFICULTY_GROUP_IDS` 配置的群中响应，并要求提及或回复 Bot：
+下列命令在 `PRTS_DIFFICULTY_GROUP_IDS` 配置的群中响应，并要求提及或回复 Bot；主人也可以
+直接私聊 Bot 使用这些命令：
 
 ```text
 @Bot 关卡难度 <关卡代号或名称> [综合|普通|突袭]

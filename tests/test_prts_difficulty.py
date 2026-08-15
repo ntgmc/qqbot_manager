@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import nonebot
+from nonebot.adapters.milky import MessageSegment
+from nonebot.adapters.milky.event import FriendMessageEvent, GroupMessageEvent
 
 
 nonebot.init(
@@ -31,8 +33,10 @@ from plugins.prts_difficulty.commands import (
     _handle_event_ranking,
     _handle_operator_query,
     _handle_operator_ranking,
+    _mentions_bot,
     _parse_ranking_arguments,
     _parse_operator_ranking_arguments,
+    prts_command_rule,
     _recognized_command,
 )
 from plugins.prts_difficulty.config import Config
@@ -1140,6 +1144,109 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandAndRuntimeTests(unittest.TestCase):
+    @staticmethod
+    def _group_event(*segments: MessageSegment, to_me: bool = False) -> GroupMessageEvent:
+        event = GroupMessageEvent.model_validate(
+            {
+                "type": "message_receive",
+                "self_id": 9_999,
+                "time": 1,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 123,
+                    "message_seq": 1,
+                    "sender_id": 456,
+                    "time": 1,
+                    "segments": [segment.dump() for segment in segments],
+                },
+            }
+        )
+        event.to_me = to_me
+        return event
+
+    @staticmethod
+    def _friend_event(sender_id: int) -> FriendMessageEvent:
+        return FriendMessageEvent.model_validate(
+            {
+                "type": "message_receive",
+                "self_id": 9_999,
+                "time": 1,
+                "data": {
+                    "message_scene": "friend",
+                    "peer_id": sender_id,
+                    "message_seq": 1,
+                    "sender_id": sender_id,
+                    "time": 1,
+                    "segments": [
+                        MessageSegment.text("关卡难度 TO-EX-7").dump()
+                    ],
+                },
+            }
+        )
+
+    def test_mentions_bot_accepts_original_message_and_to_me_fallback(self) -> None:
+        bot = type("BotStub", (), {"self_id": "9999"})()
+        mentioned = self._group_event(
+            MessageSegment.mention(9_999),
+            MessageSegment.text("关卡难度 TO-EX-7"),
+        )
+        self.assertTrue(_mentions_bot(bot, mentioned))
+
+        to_me = self._group_event(
+            MessageSegment.text("关卡难度 TO-EX-7"),
+            to_me=True,
+        )
+        self.assertTrue(_mentions_bot(bot, to_me))
+
+    def test_command_rule_accepts_real_milky_mention(self) -> None:
+        bot = type("BotStub", (), {"self_id": "9999"})()
+        event = self._group_event(
+            MessageSegment.mention(9_999),
+            MessageSegment.text("关卡难度 TO-EX-7"),
+        )
+        state: dict[str, object] = {}
+        with patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
+            True,
+        ), patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
+            {123},
+        ):
+            self.assertTrue(asyncio.run(prts_command_rule(bot, event, state)))
+        self.assertEqual(state["prts_command"], "关卡难度 TO-EX-7")
+
+    def test_owner_private_message_triggers_without_mention(self) -> None:
+        bot = type("BotStub", (), {"self_id": "9999"})()
+        owner_state: dict[str, object] = {}
+        outsider_state: dict[str, object] = {}
+        with patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
+            True,
+        ), patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
+            set(),
+        ):
+            self.assertTrue(
+                asyncio.run(
+                    prts_command_rule(
+                        bot,
+                        self._friend_event(2_000),
+                        owner_state,
+                    )
+                )
+            )
+            self.assertFalse(
+                asyncio.run(
+                    prts_command_rule(
+                        bot,
+                        self._friend_event(2_001),
+                        outsider_state,
+                    )
+                )
+            )
+        self.assertEqual(owner_state["prts_command"], "关卡难度 TO-EX-7")
+        self.assertEqual(outsider_state, {})
+
     def test_command_recognition_and_ranking_arguments(self) -> None:
         self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
         self.assertEqual(_recognized_command("关卡难度 1-7 综合"), "关卡难度 1-7 综合")
