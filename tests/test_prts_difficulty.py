@@ -80,6 +80,7 @@ from plugins.prts_difficulty.service import (
     aggregate_event_scores,
     combine_stage_scores,
     confidence_adjusted_rank_score,
+    confidence_adjusted_relation_score,
 )
 
 
@@ -519,6 +520,47 @@ class ScoringTests(unittest.TestCase):
         )
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].execution_score, 0)
+
+    def test_operator_aggregation_excludes_tokens_and_unknowns(self) -> None:
+        catalog = OperatorCatalog.from_payload(
+            {
+                "OPERATORS": [
+                    {"id": "char_001_test", "name": "真实干员", "rarity": 6},
+                    {"id": "token_001_test", "name": "关卡装置", "rarity": 0},
+                    {"id": "trap_001_test", "name": "陷阱", "rarity": 0},
+                ]
+            }
+        )
+        self.assertEqual(set(catalog.by_name), {"真实干员"})
+        observations = extract_operator_observations(
+            {
+                "opers": [
+                    {"name": "真实干员"},
+                    {"name": "关卡装置"},
+                    {"name": "未知名称"},
+                ],
+                "groups": [],
+                "doc": {},
+            },
+            catalog,
+        )
+        score = make_homework_score(
+            1,
+            60,
+            operator_observations=observations,
+        )
+        rows = aggregate_operator_scores(
+            [score],
+            {self.stage.stage_id: self.stage},
+            mode="普通",
+        )
+        self.assertEqual([row.operator_name for row in rows], ["真实干员"])
+
+    def test_relation_rank_score_shrinks_low_confidence_extremes(self) -> None:
+        self.assertGreater(
+            confidence_adjusted_relation_score(12, 97),
+            confidence_adjusted_relation_score(23, 58),
+        )
 
     def test_operator_mode_and_category_filters(self) -> None:
         activity = StageInfo("activity-1", "活动一", "活动关卡", "孤星", "CW-1")
@@ -1003,6 +1045,56 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(
             confidence_adjusted_rank_score(85, 97),
             confidence_adjusted_rank_score(95, 12),
+        )
+
+    async def test_operator_relation_ranking_shrinks_low_confidence_extremes(
+        self,
+    ) -> None:
+        def operator(name: str, delta: float, confidence: float) -> OperatorScore:
+            return OperatorScore(
+                operator_name=name,
+                operator_id=f"char_{name}",
+                rarity=6,
+                mode="综合",
+                appearance_rate=1,
+                fixed_rate=1,
+                weighted_homework_count=10,
+                stage_count=10,
+                with_difficulty=60 + delta,
+                without_difficulty=60,
+                difficulty_delta=delta,
+                difficulty_correlation=0.2,
+                roster_score=50,
+                rarity_score=100,
+                training_score=70,
+                execution_score=30,
+                metadata_coverage=1,
+                data_quality=1,
+                confidence=confidence,
+                low_sample=False,
+            )
+
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        rows = (
+            operator("高可信", 12, 97),
+            operator("低可信极值", 23, 58),
+        )
+        with patch.object(
+            service,
+            "_operator_rows",
+            new=AsyncMock(return_value=rows),
+        ):
+            ranking = await service.rank_operators(metric="relation")
+
+        self.assertEqual(
+            [row.operator_name for row in ranking.items],
+            ["高可信", "低可信极值"],
         )
 
     async def test_combined_stage_mode_handles_asymmetric_availability(self) -> None:
@@ -1502,6 +1594,7 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(service.ranking_kwargs["page"], 2)
         self.assertIn("【PRTS 干员关联排行】普通｜活动关卡", ranking)
         self.assertIn("测试六星｜难度差 +12.0", ranking)
+        self.assertIn("按置信度收缩排序", ranking)
         self.assertIn("【PRTS 干员统计】测试六星｜普通", query)
         self.assertIn("替代候选率：12.5%", query)
         self.assertIn("完整度 0.90", query)
@@ -1512,5 +1605,7 @@ class BundledOperatorTests(unittest.TestCase):
         catalog = OperatorCatalog.from_file(
             Path("plugins/prts_difficulty/resources/operators.json")
         )
-        self.assertGreater(len(catalog.by_name), 500)
+        self.assertGreater(len(catalog.by_name), 400)
+        self.assertNotIn("共振装置", catalog.by_name)
+        self.assertNotIn("雷鸣地雷", catalog.by_name)
         self.assertEqual(catalog.get("维什戴尔")[0].rarity, 6)

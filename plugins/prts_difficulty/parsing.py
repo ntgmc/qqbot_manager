@@ -120,6 +120,12 @@ class OperatorCatalog:
         for row in rows:
             if not isinstance(row, dict):
                 continue
+            operator_id = str(row.get("id", "")).strip()
+            prof = str(row.get("prof", "")).strip().upper()
+            if prof == "TOKEN" or operator_id.lower().startswith(
+                ("token_", "trap_")
+            ):
+                continue
             name = str(row.get("name", "")).strip()
             if not name:
                 continue
@@ -131,7 +137,7 @@ class OperatorCatalog:
                 OperatorInfo(
                     name=name,
                     rarity=rarity,
-                    operator_id=str(row.get("id", "")),
+                    operator_id=operator_id,
                 )
             )
         if not operators:

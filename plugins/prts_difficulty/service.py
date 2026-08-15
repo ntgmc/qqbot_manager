@@ -504,7 +504,10 @@ class DifficultyService:
         if metric == "relation":
             rows.sort(
                 key=lambda row: (
-                    row.difficulty_delta * row.confidence / 100,
+                    confidence_adjusted_relation_score(
+                        row.difficulty_delta,
+                        row.confidence,
+                    ),
                     row.confidence,
                     row.difficulty_delta,
                 ),
@@ -620,6 +623,11 @@ def scores_by_confidence(scores: list[HomeworkScore]) -> dict[int, float]:
 def confidence_adjusted_rank_score(score: float, confidence: float) -> float:
     reliability = min(100.0, max(0.0, confidence)) / 100
     return 50 + (score - 50) * reliability
+
+
+def confidence_adjusted_relation_score(delta: float, confidence: float) -> float:
+    reliability = min(100.0, max(0.0, confidence)) / 100
+    return delta * reliability**2
 
 
 def combine_stage_scores(rows: list[StageScore]) -> list[StageScore]:

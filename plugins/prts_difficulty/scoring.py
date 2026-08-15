@@ -173,6 +173,14 @@ def _operator_observation_items(value: Any) -> Iterable[OperatorObservation]:
     return tuple(result)
 
 
+def _is_public_operator_observation(observation: OperatorObservation) -> bool:
+    """Keep actual operators in public statistics."""
+    if not bool(observation.known):
+        return False
+    operator_id = str(observation.operator_id or "").strip().lower()
+    return not operator_id.startswith(("token_", "trap_"))
+
+
 def extract_operator_observations(
     content: dict[str, Any],
     catalog: OperatorCatalog,
@@ -606,6 +614,8 @@ def aggregate_operator_scores(
             for observation in _operator_observation_items(
                 getattr(score, "operator_observations", ())
             ):
+                if not _is_public_operator_observation(observation):
+                    continue
                 observation_name = str(observation.name or "").strip()
                 if not observation_name:
                     continue

@@ -458,6 +458,7 @@ async def _handle_operator_ranking(command: str) -> str:
     lines.append(
         f"第 {result.page}/{result.page_count} 页，共 {result.total} 名干员"
         f"｜出场率-平均难度 Spearman {correlation}"
+        + ("｜按置信度收缩排序" if metric == "relation" else "")
     )
     return "\n".join(lines)
 

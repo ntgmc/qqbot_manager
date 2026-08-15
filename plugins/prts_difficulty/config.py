@@ -14,8 +14,8 @@ class Config(BaseModel):
     prts_difficulty_database_path: Path = Path("data/prts_difficulty.sqlite3")
     prts_api_base_url: str = "https://prts.maa.plus"
     prts_operator_metadata_url: str = (
-        "https://api.github.com/repos/ZOOT-Plus/zoot-plus-frontend/contents/"
-        "src/models/generated/operators.json?ref=main"
+        "https://raw.githubusercontent.com/ZOOT-Plus/zoot-plus-frontend/"
+        "dev/src/models/generated/operators.json"
     )
     prts_refresh_time: str = "04:30"
     prts_stale_hours: int = Field(default=36, ge=1, le=24 * 30)
