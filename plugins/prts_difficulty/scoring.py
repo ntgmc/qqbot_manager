@@ -152,6 +152,27 @@ def _finite_float(value: Any, default: float | None = None) -> float | None:
     return result if math.isfinite(result) else default
 
 
+def _operator_observation_items(value: Any) -> Iterable[OperatorObservation]:
+    if isinstance(value, OperatorObservation):
+        return (value,)
+    if isinstance(value, dict):
+        value = (value,)
+    try:
+        items = iter(value or ())
+    except TypeError:
+        return ()
+    result: list[OperatorObservation] = []
+    for item in items:
+        if isinstance(item, OperatorObservation):
+            result.append(item)
+        elif isinstance(item, dict):
+            try:
+                result.append(OperatorObservation(**item))
+            except (TypeError, ValueError):
+                continue
+    return tuple(result)
+
+
 def extract_operator_observations(
     content: dict[str, Any],
     catalog: OperatorCatalog,
@@ -582,7 +603,9 @@ def aggregate_operator_scores(
             scope_total["weight_sq"] += weight * weight
             scope_total["difficulty"] += weight * difficulty_score
             scope_total["difficulty_sq"] += weight * difficulty_score**2
-            for observation in score.operator_observations or ():
+            for observation in _operator_observation_items(
+                getattr(score, "operator_observations", ())
+            ):
                 observation_name = str(observation.name or "").strip()
                 if not observation_name:
                     continue
@@ -705,10 +728,13 @@ def aggregate_operator_scores(
                 roster_score=round(item["roster"] / presence, 4),
                 rarity_score=round(item["rarity_score"] / presence, 4),
                 training_score=round(item["training_score"] / presence, 4),
-                execution_score=round(
-                    item["execution_score"] / item["execution_weight"], 4
+                execution_score=(
+                    round(
+                        item["execution_score"] / item["execution_weight"],
+                        4,
+                    )
                     if item["execution_weight"] > 0
-                    else 0,
+                    else 0.0
                 ),
                 metadata_coverage=round(metadata_coverage, 4),
                 data_quality=round(data_quality, 4),

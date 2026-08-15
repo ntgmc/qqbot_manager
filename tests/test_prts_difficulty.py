@@ -494,12 +494,31 @@ class ScoringTests(unittest.TestCase):
             ),
         )
         score.confidence = "not-a-number"  # type: ignore[assignment]
+        score.operator_observations = (
+            {"name": "六星", "occurrence_weight": 1.0},
+            {"unexpected": "payload"},
+        )  # type: ignore[assignment]
         rows = aggregate_operator_scores(
             [score],
             {self.stage.stage_id: self.stage},
             mode="普通",
         )
         self.assertEqual(rows, [])
+
+    def test_operator_aggregation_handles_missing_execution_details(self) -> None:
+        score = make_homework_score(
+            1,
+            50,
+            enriched=False,
+            operator_observations=(OperatorObservation(name="六星"),),
+        )
+        rows = aggregate_operator_scores(
+            [score],
+            {self.stage.stage_id: self.stage},
+            mode="普通",
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].execution_score, 0)
 
     def test_operator_mode_and_category_filters(self) -> None:
         activity = StageInfo("activity-1", "活动一", "活动关卡", "孤星", "CW-1")
