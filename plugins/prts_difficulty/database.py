@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .models import HomeworkScore, StageScore, SyncStatus
+from .models import HomeworkScore, OperatorObservation, StageScore, SyncStatus
 
 
 T = TypeVar("T")
@@ -88,6 +88,19 @@ class DifficultyDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_homeworks_snapshot_stage
                 ON homeworks(snapshot_id, stage_id, mode_mask);
+                CREATE TABLE IF NOT EXISTS homework_operators (
+                    snapshot_id INTEGER NOT NULL,
+                    homework_id INTEGER NOT NULL,
+                    stage_id TEXT NOT NULL,
+                    mode_mask INTEGER NOT NULL,
+                    operator_name TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY(snapshot_id, homework_id, operator_name)
+                );
+                CREATE INDEX IF NOT EXISTS idx_homework_operators_snapshot_stage
+                ON homework_operators(snapshot_id, stage_id, mode_mask);
+                CREATE INDEX IF NOT EXISTS idx_homework_operators_snapshot_name
+                ON homework_operators(snapshot_id, operator_name);
                 CREATE TABLE IF NOT EXISTS stage_scores (
                     snapshot_id INTEGER NOT NULL,
                     stage_id TEXT NOT NULL,
@@ -302,6 +315,32 @@ class DifficultyDatabase:
             )
             for score in stages
         ]
+        operator_rows = [
+            (
+                snapshot_id,
+                score.homework_id,
+                score.stage_id,
+                score.mode_mask,
+                observation.name,
+                json.dumps(
+                    {
+                        "name": observation.name,
+                        "operator_id": observation.operator_id,
+                        "rarity": observation.rarity,
+                        "occurrence_weight": observation.occurrence_weight,
+                        "fixed": observation.fixed,
+                        "known": observation.known,
+                        "rarity_score": observation.rarity_score,
+                        "training_score": observation.training_score,
+                        "source_type": observation.source_type,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+            )
+            for score in homeworks
+            for observation in score.operator_observations
+        ]
 
         def run(connection: sqlite3.Connection) -> None:
             connection.execute("BEGIN IMMEDIATE")
@@ -321,6 +360,15 @@ class DifficultyDatabase:
                     """,
                     stage_rows,
                 )
+                connection.executemany(
+                    """
+                    INSERT INTO homework_operators(
+                        snapshot_id, homework_id, stage_id, mode_mask,
+                        operator_name, payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    operator_rows,
+                )
                 connection.execute(
                     """
                     INSERT INTO meta(key, value) VALUES ('active_snapshot_id', ?)
@@ -334,6 +382,10 @@ class DifficultyDatabase:
                 )
                 connection.execute(
                     "DELETE FROM stage_scores WHERE snapshot_id != ?",
+                    (snapshot_id,),
+                )
+                connection.execute(
+                    "DELETE FROM homework_operators WHERE snapshot_id != ?",
                     (snapshot_id,),
                 )
                 connection.commit()
@@ -372,6 +424,56 @@ class DifficultyDatabase:
                     (snapshot_id, mode),
                 ).fetchall()
             return [StageScore(**json.loads(str(row["payload_json"]))) for row in rows]
+
+        return await self._read(run)
+
+    async def list_homework_scores(self) -> list[HomeworkScore]:
+        snapshot_id = await self.active_snapshot_id()
+        if snapshot_id is None:
+            return []
+
+        def run(connection: sqlite3.Connection) -> list[HomeworkScore]:
+            homework_rows = connection.execute(
+                "SELECT homework_id, payload_json FROM homeworks WHERE snapshot_id = ?",
+                (snapshot_id,),
+            ).fetchall()
+            scores: dict[int, HomeworkScore] = {}
+            for row in homework_rows:
+                try:
+                    payload = json.loads(str(row["payload_json"]))
+                    if not isinstance(payload, dict):
+                        continue
+                    raw_observations = payload.pop("operator_observations", [])
+                    score = HomeworkScore(**payload)
+                    score.operator_observations = tuple(
+                        OperatorObservation(**item)
+                        for item in raw_observations
+                        if isinstance(item, dict)
+                    )
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                scores[int(row["homework_id"])] = score
+
+            operator_rows = connection.execute(
+                """
+                SELECT homework_id, payload_json
+                FROM homework_operators
+                WHERE snapshot_id = ?
+                ORDER BY homework_id, operator_name
+                """,
+                (snapshot_id,),
+            ).fetchall()
+            observations: dict[int, list[OperatorObservation]] = {}
+            for row in operator_rows:
+                try:
+                    item = OperatorObservation(**json.loads(str(row["payload_json"])))
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    continue
+                observations.setdefault(int(row["homework_id"]), []).append(item)
+            for homework_id, score in scores.items():
+                if observations.get(homework_id):
+                    score.operator_observations = tuple(observations[homework_id])
+            return list(scores.values())
 
         return await self._read(run)
 

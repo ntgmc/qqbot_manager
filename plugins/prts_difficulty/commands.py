@@ -12,7 +12,7 @@ from nonebot.typing import T_State
 from plugins.manager_suite.database import plugin_config as manager_config
 from plugins.manager_suite.permissions import permissions
 
-from .models import StageScore, SyncStatus
+from .models import OperatorScore, StageScore, SyncStatus
 from .runtime import get_service, plugin_config
 from .scoring import difficulty_label
 
@@ -22,6 +22,8 @@ COMMANDS = (
     "活动难度排行",
     "难度排行",
     "低配排行",
+    "干员排行",
+    "干员统计",
     "作业数据状态",
     "刷新作业数据",
 )
@@ -228,7 +230,32 @@ async def _handle_stage_query(command: str) -> str:
         f"【PRTS 关卡难度】{_format_stage_identity(first)}\n"
         f"分类：{first.cat_one}/{first.cat_two}"
     )
-    return heading + "\n\n" + "\n\n".join(_format_stage(row) for row in rows)
+    operators = await service.get_stage_operator_stats(
+        first.stage_id,
+        mode or "综合",
+        limit=5,
+    )
+    operator_lines: list[str] = []
+    if operators:
+        operator_lines.append(
+            "常用干员："
+            + "｜".join(
+                f"{operator.operator_name} {operator.appearance_rate:.1f}%"
+                for operator in operators
+            )
+        )
+        relation_lines = [
+            f"{operator.operator_name} {operator.difficulty_delta:+.1f}"
+            for operator in operators
+            if not operator.low_sample
+        ]
+        if relation_lines:
+            operator_lines.append("出场关联（仅统计关联）：" + "｜".join(relation_lines))
+    sections = [heading]
+    if operator_lines:
+        sections.append("\n".join(operator_lines))
+    sections.extend(_format_stage(row) for row in rows)
+    return "\n\n".join(sections)
 
 
 async def _handle_ranking(command: str, *, low: bool) -> str:
@@ -262,6 +289,120 @@ async def _handle_ranking(command: str, *, low: bool) -> str:
         "｜按置信度校正排序"
     )
     return "\n".join(lines)
+
+
+def _parse_operator_ranking_arguments(tail: str) -> tuple[str, str, str | None, int]:
+    tokens = tail.split()
+    metric = "appearance"
+    if tokens and tokens[0] in {"出场", "关联"}:
+        metric = "relation" if tokens.pop(0) == "关联" else "appearance"
+    mode = "综合"
+    if tokens and tokens[0] in {"综合", "普通", "突袭"}:
+        mode = tokens.pop(0)
+    page = 1
+    if tokens and tokens[-1].isdigit():
+        page = max(1, int(tokens.pop()))
+    category = " ".join(tokens).strip() or None
+    return metric, mode, category, page
+
+
+async def _handle_operator_ranking(command: str) -> str:
+    service = get_service()
+    if service is None:
+        return "PRTS 难度服务正在启动，请稍后再试。"
+    metric, mode, category, page = _parse_operator_ranking_arguments(
+        command[len("干员排行") :].strip()
+    )
+    result = await service.rank_operators(
+        mode=mode,
+        metric=metric,
+        category=category,
+        page=page,
+    )
+    if not result.items:
+        return "当前筛选条件没有可用的干员统计数据。"
+    title = "干员关联排行" if metric == "relation" else "干员出场排行"
+    lines = [
+        f"【PRTS {title}】{mode}" + (f"｜{category}" if category else ""),
+    ]
+    offset = (result.page - 1) * 10
+    for index, row in enumerate(result.items, start=offset + 1):
+        unknown = "｜元数据缺失" if row.metadata_coverage < 1 else ""
+        if metric == "relation":
+            value = (
+                "样本不足"
+                if row.low_sample
+                else f"{row.difficulty_delta:+.1f}"
+            )
+            lines.append(
+                f"{index}. {row.operator_name}｜难度差 {value}"
+                f"｜出场 {row.appearance_rate:.1f}%｜置信 {row.confidence:.0f}"
+                f"{unknown}"
+            )
+        else:
+            lines.append(
+                f"{index}. {row.operator_name}｜出场 {row.appearance_rate:.1f}%"
+                f"｜固定 {row.fixed_rate:.1f}%｜关联 {row.difficulty_delta:+.1f}"
+                f"｜置信 {row.confidence:.0f}{unknown}"
+            )
+    correlation = (
+        "样本不足"
+        if result.overall_correlation is None
+        else f"{result.overall_correlation:+.2f}"
+    )
+    lines.append(
+        f"第 {result.page}/{result.page_count} 页，共 {result.total} 名干员"
+        f"｜出场率-平均难度 Spearman {correlation}"
+    )
+    return "\n".join(lines)
+
+
+async def _handle_operator_query(command: str) -> str:
+    service = get_service()
+    if service is None:
+        return "PRTS 难度服务正在启动，请稍后再试。"
+    tail = command[len("干员统计") :].strip()
+    if not tail:
+        return "用法：@Bot 干员统计 <干员名> [综合|普通|突袭] [分类]"
+    tokens = tail.split()
+    mode = "综合"
+    for index, token in enumerate(tokens):
+        if token in {"综合", "普通", "突袭"}:
+            mode = tokens.pop(index)
+            break
+    name = tokens.pop(0)
+    category = " ".join(tokens).strip() or None
+    rows = await service.get_operator_stats(name, mode=mode, category=category)
+    if not rows:
+        return f"没有找到干员统计数据：{name}"
+    if len(rows) > 1:
+        return "匹配到多个干员，请使用更完整的名称：\n" + "\n".join(
+            f"- {row.operator_name}" for row in rows[:5]
+        )
+    row = rows[0]
+    relation = "样本不足"
+    if not row.low_sample:
+        relation = (
+            f"{row.difficulty_delta:+.1f}"
+            f"（r={row.difficulty_correlation:+.2f}）"
+            if row.difficulty_correlation is not None
+            else f"{row.difficulty_delta:+.1f}（无明显相关）"
+        )
+    unknown = "｜元数据缺失" if row.metadata_coverage < 1 else ""
+    return "\n".join(
+        [
+            f"【PRTS 干员统计】{row.operator_name}｜{mode}",
+            f"出场率：{row.appearance_rate:.1f}%｜固定必选率：{row.fixed_rate:.1f}%｜"
+            f"替代候选率：{max(0.0, row.appearance_rate - row.fixed_rate):.1f}%",
+            f"难度：含 {row.with_difficulty:.1f}｜不含 {row.without_difficulty:.1f}｜"
+            f"难度差 {relation}",
+            f"样本：加权作业 {row.weighted_homework_count:.1f}｜关卡 {row.stage_count}｜"
+            f"置信 {row.confidence:.1f}｜完整度 {row.data_quality:.2f}{unknown}",
+            f"平均门槛：人数 {row.roster_score:.1f}｜星级 {row.rarity_score:.1f}｜"
+            f"培养 {row.training_score:.1f}｜操作 {row.execution_score:.1f}",
+            "以上仅表示统计关联，不代表因果关系。",
+        ]
+    )
 
 
 async def _handle_event_ranking(command: str) -> str:
@@ -308,6 +449,10 @@ async def handle_prts_command(
         await prts_commands.finish(await _handle_ranking(command, low=False))
     if command.startswith("低配排行"):
         await prts_commands.finish(await _handle_ranking(command, low=True))
+    if command.startswith("干员排行"):
+        await prts_commands.finish(await _handle_operator_ranking(command))
+    if command.startswith("干员统计"):
+        await prts_commands.finish(await _handle_operator_query(command))
 
     service = get_service()
     if command == "作业数据状态":

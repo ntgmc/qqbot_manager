@@ -20,6 +20,8 @@ from .models import (
     EventScore,
     HomeworkScore,
     HomeworkSummary,
+    OperatorRankingPage,
+    OperatorScore,
     RankingPage,
     RefreshResult,
     StageInfo,
@@ -32,7 +34,13 @@ from .parsing import (
     mode_mask_for_content,
     normalize_text,
 )
-from .scoring import aggregate_stage_scores, percentile, score_homework
+from .scoring import (
+    _spearman_correlation,
+    aggregate_operator_scores,
+    aggregate_stage_scores,
+    percentile,
+    score_homework,
+)
 
 
 class RefreshAlreadyRunning(RuntimeError):
@@ -55,6 +63,9 @@ class DifficultyService:
         self.operator_cache_path = operator_cache_path
         self._refresh_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[RefreshResult] | None = None
+        self._operator_stats_cache: dict[
+            tuple[int, str, str | None, str | None], tuple[OperatorScore, ...]
+        ] = {}
 
     @property
     def is_refreshing(self) -> bool:
@@ -275,6 +286,7 @@ class DifficultyService:
                     stages=stage_score_count,
                 )
                 await self.database.replace_snapshot(run_id, homework_scores, stage_scores)
+                self._operator_stats_cache.clear()
                 await self.database.finish_sync(
                     run_id,
                     status="success",
@@ -410,6 +422,121 @@ class DifficultyService:
             (row.stage_id, row.mode): row for row in aliases
         }
         return sorted(unique.values(), key=lambda row: (row.stage_id, row.mode))
+
+    async def _operator_rows(
+        self,
+        *,
+        mode: str,
+        category: str | None = None,
+        stage_id: str | None = None,
+    ) -> tuple[OperatorScore, ...]:
+        snapshot_id = await self.database.active_snapshot_id()
+        if snapshot_id is None:
+            return ()
+        key = (snapshot_id, mode, category, stage_id)
+        cached = self._operator_stats_cache.get(key)
+        if cached is not None:
+            return cached
+        stage_rows = await self.database.list_stage_scores()
+        stages = {
+            row.stage_id: StageInfo(
+                stage_id=row.stage_id,
+                name=row.stage_name,
+                cat_one=row.cat_one,
+                cat_two=row.cat_two,
+                cat_three=row.cat_three,
+            )
+            for row in stage_rows
+        }
+        scores = await self.database.list_homework_scores()
+        rows = tuple(
+            aggregate_operator_scores(
+                scores,
+                stages,
+                mode=mode,
+                category=category,
+                stage_id=stage_id,
+            )
+        )
+        self._operator_stats_cache[key] = rows
+        return rows
+
+    async def get_operator_stats(
+        self,
+        query: str,
+        mode: str = "综合",
+        category: str | None = None,
+    ) -> list[OperatorScore]:
+        rows = await self._operator_rows(mode=mode, category=category)
+        key = normalize_text(query)
+        exact = [row for row in rows if normalize_text(row.operator_name) == key]
+        if exact:
+            return exact
+        return [row for row in rows if key and key in normalize_text(row.operator_name)]
+
+    async def get_stage_operator_stats(
+        self,
+        stage_id: str,
+        mode: str = "综合",
+        limit: int = 5,
+    ) -> list[OperatorScore]:
+        rows = await self._operator_rows(mode=mode, stage_id=stage_id)
+        rows = [row for row in rows if row.metadata_coverage > 0]
+        return sorted(
+            rows,
+            key=lambda row: (
+                row.appearance_rate * (0.5 + 0.5 * row.confidence / 100),
+                row.appearance_rate,
+            ),
+            reverse=True,
+        )[: max(0, limit)]
+
+    async def rank_operators(
+        self,
+        *,
+        mode: str = "综合",
+        metric: str = "appearance",
+        category: str | None = None,
+        page: int = 1,
+    ) -> OperatorRankingPage:
+        rows = list(await self._operator_rows(mode=mode, category=category))
+        rows = [row for row in rows if row.metadata_coverage > 0]
+        if metric == "relation":
+            rows.sort(
+                key=lambda row: (
+                    row.difficulty_delta * row.confidence / 100,
+                    row.confidence,
+                    row.difficulty_delta,
+                ),
+                reverse=True,
+            )
+        else:
+            rows.sort(
+                key=lambda row: (
+                    row.appearance_rate * (0.5 + 0.5 * row.confidence / 100),
+                    row.confidence,
+                    row.appearance_rate,
+                ),
+                reverse=True,
+            )
+        overall = _spearman_correlation(
+            [
+                (row.appearance_rate, row.with_difficulty)
+                for row in rows
+                if not row.low_sample
+            ]
+        )
+        total = len(rows)
+        page_count = max(1, math.ceil(total / 10))
+        page = max(1, min(page, page_count))
+        start = (page - 1) * 10
+        return OperatorRankingPage(
+            tuple(rows[start : start + 10]),
+            page,
+            page_count,
+            total,
+            overall_correlation=overall,
+        )
 
     async def rank_stages(
         self,

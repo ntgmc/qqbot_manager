@@ -10,10 +10,17 @@ from .models import (
     MODE_NORMAL,
     HomeworkScore,
     HomeworkSummary,
+    OperatorObservation,
+    OperatorScore,
     StageInfo,
     StageScore,
 )
-from .parsing import OperatorCatalog, parse_text_requirements, resolve_requirement
+from .parsing import (
+    OperatorCatalog,
+    normalize_text,
+    parse_text_requirements,
+    resolve_requirement,
+)
 
 
 def percentile(values: Sequence[int], quantile: float, floor: int) -> int:
@@ -137,6 +144,97 @@ def _operator_values(
     return rarity, training_cost(info.rarity, requirement), known, requirement.sources
 
 
+def extract_operator_observations(
+    content: dict[str, Any],
+    catalog: OperatorCatalog,
+) -> tuple[OperatorObservation, ...]:
+    """Extract fixed and alternative roster mentions with per-homework weights."""
+    raw_operators = content.get("opers") if isinstance(content.get("opers"), list) else []
+    raw_groups = content.get("groups") if isinstance(content.get("groups"), list) else []
+    names = [
+        str(operator.get("name", "")).strip()
+        for operator in raw_operators
+        if isinstance(operator, dict) and str(operator.get("name", "")).strip()
+    ]
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            continue
+        names.extend(
+            str(operator.get("name", "")).strip()
+            for operator in group.get("opers", [])
+            if isinstance(operator, dict) and str(operator.get("name", "")).strip()
+        )
+    doc = content.get("doc") if isinstance(content.get("doc"), dict) else {}
+    description = f"{doc.get('title', '')}\n{doc.get('details', '')}"
+    operator_text, global_text = parse_text_requirements(description, names)
+
+    observations: dict[str, OperatorObservation] = {}
+
+    def build(operator: dict[str, Any], *, weight: float, fixed: bool) -> None:
+        name = str(operator.get("name", "")).strip()
+        if not name:
+            return
+        info, known = catalog.get(name)
+        requirement = resolve_requirement(
+            operator,
+            info.rarity,
+            operator_text.get(name),
+            global_text,
+        )
+        rarity_score = 100 * min(1.0, max(0.0, (info.rarity - 1) / 5))
+        training_score_value = 100 * training_cost(info.rarity, requirement)
+        previous = observations.get(name)
+        if previous is None:
+            observations[name] = OperatorObservation(
+                name=name,
+                operator_id=info.operator_id,
+                rarity=info.rarity,
+                occurrence_weight=min(1.0, max(0.0, weight)),
+                fixed=fixed,
+                known=known,
+                rarity_score=round(rarity_score, 4),
+                training_score=round(training_score_value, 4),
+            )
+            return
+        merged_weight = min(1.0, previous.occurrence_weight + max(0.0, weight))
+        observations[name] = OperatorObservation(
+            name=previous.name,
+            operator_id=previous.operator_id or info.operator_id,
+            rarity=max(previous.rarity, info.rarity),
+            occurrence_weight=merged_weight,
+            fixed=previous.fixed or fixed,
+            known=previous.known and known,
+            rarity_score=max(previous.rarity_score, rarity_score),
+            training_score=max(previous.training_score, training_score_value),
+        )
+
+    fixed_names: set[str] = set()
+    for operator in raw_operators:
+        if not isinstance(operator, dict):
+            continue
+        name = str(operator.get("name", "")).strip()
+        if name and name not in fixed_names:
+            build(operator, weight=1.0, fixed=True)
+            fixed_names.add(name)
+
+    for group in raw_groups:
+        if not isinstance(group, dict):
+            continue
+        candidates: dict[str, dict[str, Any]] = {}
+        for operator in group.get("opers", []):
+            if not isinstance(operator, dict):
+                continue
+            name = str(operator.get("name", "")).strip()
+            if name and name not in fixed_names and name not in candidates:
+                candidates[name] = operator
+        if not candidates:
+            continue
+        weight = 1.0 / len(candidates)
+        for operator in candidates.values():
+            build(operator, weight=weight, fixed=False)
+    return tuple(sorted(observations.values(), key=lambda item: item.name))
+
+
 def score_homework(
     summary: HomeworkSummary,
     *,
@@ -147,7 +245,9 @@ def score_homework(
     p95_votes: int,
     detail_content: dict[str, Any] | None = None,
 ) -> HomeworkScore:
-    content = detail_content or summary.content
+    content = dict(summary.content)
+    if detail_content:
+        content.update(detail_content)
     raw_operators = content.get("opers") if isinstance(content.get("opers"), list) else []
     raw_groups = content.get("groups") if isinstance(content.get("groups"), list) else []
     names = [
@@ -166,6 +266,7 @@ def score_homework(
     doc = content.get("doc") if isinstance(content.get("doc"), dict) else {}
     description = f"{doc.get('title', '')}\n{doc.get('details', '')}"
     operator_text, global_text = parse_text_requirements(description, names)
+    observations = extract_operator_observations(content, catalog)
 
     selected: list[tuple[str, float, float, bool, set[str]]] = []
     selected_names: set[str] = set()
@@ -260,6 +361,7 @@ def score_homework(
         low_reliability=confidence < 30 or data_quality < 0.8,
         requirement_sources=tuple(sources),
         summary_hash=summary.summary_hash,
+        operator_observations=observations,
     )
 
 
@@ -374,6 +476,224 @@ def aggregate_stage_scores(
             denominator = max(1, len(ordered) - 1)
             for index, score in enumerate(ordered):
                 setattr(score, target, round(100 * index / denominator, 2))
+    return results
+
+
+def _spearman_correlation(values: Sequence[tuple[float, float]]) -> float | None:
+    if len(values) < 2:
+        return None
+
+    def ranks(items: Sequence[float]) -> list[float]:
+        ordered = sorted(enumerate(items), key=lambda item: item[1])
+        result = [0.0] * len(items)
+        index = 0
+        while index < len(ordered):
+            end = index + 1
+            while end < len(ordered) and ordered[end][1] == ordered[index][1]:
+                end += 1
+            rank = (index + end - 1) / 2 + 1
+            for position in range(index, end):
+                result[ordered[position][0]] = rank
+            index = end
+        return result
+
+    x = [value[0] for value in values]
+    y = [value[1] for value in values]
+    x_rank = ranks(x)
+    y_rank = ranks(y)
+    x_mean = mean(x_rank)
+    y_mean = mean(y_rank)
+    numerator = sum((left - x_mean) * (right - y_mean) for left, right in zip(x_rank, y_rank, strict=True))
+    left_variance = sum((value - x_mean) ** 2 for value in x_rank)
+    right_variance = sum((value - y_mean) ** 2 for value in y_rank)
+    if left_variance <= 0 or right_variance <= 0:
+        return None
+    return round(numerator / math.sqrt(left_variance * right_variance), 4)
+
+
+def aggregate_operator_scores(
+    scores: Sequence[HomeworkScore],
+    stages: dict[str, StageInfo],
+    *,
+    mode: str = "综合",
+    category: str | None = None,
+    stage_id: str | None = None,
+) -> list[OperatorScore]:
+    """Aggregate roster mentions and difficulty association from scored homework."""
+    mode_factors = {
+        "普通": ((MODE_NORMAL, 1.0),),
+        "突袭": ((MODE_CHALLENGE, 1.0),),
+        "综合": ((MODE_NORMAL, 1.0), (MODE_CHALLENGE, 0.5)),
+    }.get(mode, ((MODE_NORMAL, 1.0), (MODE_CHALLENGE, 0.5)))
+    category_key = normalize_text(category) if category else ""
+
+    scope_total = {
+        "weight": 0.0,
+        "weight_sq": 0.0,
+        "difficulty": 0.0,
+        "difficulty_sq": 0.0,
+    }
+    accumulators: dict[str, dict[str, Any]] = {}
+
+    def matches(stage: StageInfo) -> bool:
+        if stage_id is not None and stage.stage_id != stage_id:
+            return False
+        if not category_key:
+            return True
+        return category_key in {
+            normalize_text(stage.cat_one),
+            normalize_text(stage.cat_two),
+            normalize_text(stage.cat_three),
+        }
+
+    for score in scores:
+        stage = stages.get(score.stage_id)
+        if stage is None or not matches(stage):
+            continue
+        base_weight = score.aggregation_weight
+        if base_weight <= 0:
+            continue
+        for mode_bit, mode_factor in mode_factors:
+            if not score.mode_mask & mode_bit:
+                continue
+            weight = base_weight * mode_factor
+            if weight <= 0:
+                continue
+            scope_total["weight"] += weight
+            scope_total["weight_sq"] += weight * weight
+            scope_total["difficulty"] += weight * score.difficulty_score
+            scope_total["difficulty_sq"] += weight * score.difficulty_score**2
+            for observation in score.operator_observations:
+                occurrence = min(1.0, max(0.0, observation.occurrence_weight))
+                if occurrence <= 0:
+                    continue
+                item = accumulators.setdefault(
+                    observation.name,
+                    {
+                        "operator_id": observation.operator_id,
+                        "rarity": observation.rarity,
+                        "presence": 0.0,
+                        "presence_sq": 0.0,
+                        "fixed": 0.0,
+                        "difficulty": 0.0,
+                        "roster": 0.0,
+                        "rarity_score": 0.0,
+                        "training_score": 0.0,
+                        "execution_score": 0.0,
+                        "execution_weight": 0.0,
+                        "detail_quality": 0.0,
+                        "known": 0.0,
+                        "homework_ids": set(),
+                        "stage_ids": set(),
+                    },
+                )
+                presence_weight = weight * occurrence
+                item["presence"] += presence_weight
+                item["presence_sq"] += presence_weight * presence_weight
+                if observation.fixed:
+                    item["fixed"] += presence_weight
+                item["difficulty"] += presence_weight * score.difficulty_score
+                item["roster"] += presence_weight * score.roster_score
+                item["rarity_score"] += presence_weight * observation.rarity_score
+                item["training_score"] += presence_weight * observation.training_score
+                if score.execution_score is not None:
+                    item["execution_score"] += presence_weight * score.execution_score
+                    item["execution_weight"] += presence_weight
+                    item["detail_quality"] += presence_weight
+                else:
+                    item["detail_quality"] += presence_weight * 0.8
+                item["known"] += presence_weight * (1 if observation.known else 0)
+                item["homework_ids"].add(score.homework_id)
+                item["stage_ids"].add(score.stage_id)
+
+    total_weight = scope_total["weight"]
+    if total_weight <= 0:
+        return []
+    total_difficulty = scope_total["difficulty"]
+    total_difficulty_sq = scope_total["difficulty_sq"]
+    overall_mean = total_difficulty / total_weight
+    overall_variance = max(0.0, total_difficulty_sq / total_weight - overall_mean**2)
+    results: list[OperatorScore] = []
+    for name, item in accumulators.items():
+        presence = item["presence"]
+        if presence <= 0:
+            continue
+        absent_weight = max(0.0, total_weight - presence)
+        with_difficulty = item["difficulty"] / presence
+        without_difficulty = (
+            (total_difficulty - item["difficulty"]) / absent_weight
+            if absent_weight > 0
+            else with_difficulty
+        )
+        delta = with_difficulty - without_difficulty
+        mean_x = presence / total_weight
+        mean_x2 = item["presence_sq"] / total_weight
+        covariance = item["difficulty"] / total_weight - mean_x * overall_mean
+        variance_x = max(0.0, mean_x2 - mean_x**2)
+        correlation = None
+        if (
+            len(item["homework_ids"]) >= 5
+            and absent_weight > 0
+            and variance_x > 0
+            and overall_variance > 0
+        ):
+            correlation = round(
+                covariance / math.sqrt(variance_x * overall_variance),
+                4,
+            )
+        effective = (
+            presence * presence / item["presence_sq"]
+            if item["presence_sq"] > 0
+            else 0
+        )
+        metadata_coverage = item["known"] / presence
+        detail_quality = item["detail_quality"] / presence
+        data_quality = 0.5 * metadata_coverage + 0.5 * detail_quality
+        confidence = 100 * (
+            1 - math.exp(-presence / 3)
+        ) * min(1.0, effective / 5) * data_quality
+        low_sample = len(item["homework_ids"]) < 5 or absent_weight <= 0
+        relation_label = "样本不足" if low_sample else "无明显相关"
+        if correlation is not None:
+            if correlation >= 0.1:
+                relation_label = "正相关"
+            elif correlation <= -0.1:
+                relation_label = "负相关"
+        results.append(
+            OperatorScore(
+                operator_name=name,
+                operator_id=item["operator_id"],
+                rarity=item["rarity"],
+                mode=mode,
+                appearance_rate=round(100 * presence / total_weight, 4),
+                fixed_rate=round(100 * item["fixed"] / total_weight, 4),
+                weighted_homework_count=round(presence, 4),
+                stage_count=len(item["stage_ids"]),
+                with_difficulty=round(with_difficulty, 4),
+                without_difficulty=round(without_difficulty, 4),
+                difficulty_delta=round(delta, 4),
+                difficulty_correlation=correlation,
+                roster_score=round(item["roster"] / presence, 4),
+                rarity_score=round(item["rarity_score"] / presence, 4),
+                training_score=round(item["training_score"] / presence, 4),
+                execution_score=round(
+                    item["execution_score"] / item["execution_weight"], 4
+                    if item["execution_weight"] > 0
+                    else 0,
+                ),
+                metadata_coverage=round(metadata_coverage, 4),
+                data_quality=round(data_quality, 4),
+                confidence=round(confidence, 4),
+                low_sample=low_sample,
+                correlation_label=relation_label,
+                stage_id=stage_id or "",
+            )
+        )
+
+    ordered = sorted(results, key=lambda item: item.appearance_rate)
+    denominator = max(1, len(ordered) - 1)
+    for index, item in enumerate(ordered):
+        item.typical_percentile = round(100 * index / denominator, 2)
     return results
 
 

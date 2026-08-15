@@ -50,6 +50,19 @@ class HomeworkSummary:
     summary_hash: str
 
 
+@dataclass(frozen=True, slots=True)
+class OperatorObservation:
+    name: str
+    operator_id: str = ""
+    rarity: int = 6
+    occurrence_weight: float = 1.0
+    fixed: bool = True
+    known: bool = True
+    rarity_score: float = 0.0
+    training_score: float = 0.0
+    source_type: str = "prts_homework"
+
+
 @dataclass(slots=True)
 class HomeworkScore:
     homework_id: int
@@ -75,6 +88,7 @@ class HomeworkScore:
     low_reliability: bool
     requirement_sources: tuple[str, ...]
     summary_hash: str
+    operator_observations: tuple[OperatorObservation, ...] = ()
 
     @property
     def aggregation_weight(self) -> float:
@@ -166,3 +180,39 @@ class EventRankingPage:
     page: int
     page_count: int
     total: int
+
+
+@dataclass(slots=True)
+class OperatorScore:
+    operator_name: str
+    operator_id: str
+    rarity: int
+    mode: str
+    appearance_rate: float
+    fixed_rate: float
+    weighted_homework_count: float
+    stage_count: int
+    with_difficulty: float
+    without_difficulty: float
+    difficulty_delta: float
+    difficulty_correlation: float | None
+    roster_score: float
+    rarity_score: float
+    training_score: float
+    execution_score: float
+    metadata_coverage: float
+    data_quality: float
+    confidence: float
+    low_sample: bool
+    typical_percentile: float = 0
+    correlation_label: str = ""
+    stage_id: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorRankingPage:
+    items: tuple[OperatorScore, ...]
+    page: int
+    page_count: int
+    total: int
+    overall_correlation: float | None = None

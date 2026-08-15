@@ -29,7 +29,10 @@ from plugins.prts_difficulty.commands import (
     _format_stage_identity,
     _format_status,
     _handle_event_ranking,
+    _handle_operator_query,
+    _handle_operator_ranking,
     _parse_ranking_arguments,
+    _parse_operator_ranking_arguments,
     _recognized_command,
 )
 from plugins.prts_difficulty.config import Config
@@ -41,6 +44,9 @@ from plugins.prts_difficulty.models import (
     EventScore,
     HomeworkScore,
     HomeworkSummary,
+    OperatorObservation,
+    OperatorRankingPage,
+    OperatorScore,
     StageInfo,
     StageScore,
     SyncStatus,
@@ -56,8 +62,10 @@ from plugins.prts_difficulty.parsing import (
 from plugins.prts_difficulty.runtime import seconds_until_refresh
 from plugins.prts_difficulty.scoring import (
     aggregate_stage_scores,
+    aggregate_operator_scores,
     confidence_score,
     execution_cost,
+    extract_operator_observations,
     score_homework,
     weighted_quantile,
 )
@@ -103,6 +111,7 @@ def make_homework_score(
     confidence: float = 100,
     data_quality: float = 1,
     enriched: bool = True,
+    operator_observations: tuple[OperatorObservation, ...] = (),
 ) -> HomeworkScore:
     return HomeworkScore(
         homework_id=homework_id,
@@ -128,6 +137,7 @@ def make_homework_score(
         low_reliability=confidence < 30 or data_quality < 0.8,
         requirement_sources=("default",),
         summary_hash=f"hash-{homework_id}",
+        operator_observations=operator_observations,
     )
 
 
@@ -391,6 +401,102 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(score.rarity_score, 40)
         self.assertEqual(score.roster_score, round(100 / 12, 4))
 
+    def test_operator_observations_deduplicate_and_split_groups(self) -> None:
+        content = {
+            "doc": {},
+            "opers": [{"name": "六星"}, {"name": "六星"}],
+            "groups": [
+                {
+                    "opers": [
+                        {"name": "三星"},
+                        {"name": "另一六星"},
+                        {"name": "六星"},
+                    ]
+                }
+            ],
+        }
+        observations = extract_operator_observations(content, self.catalog)
+        by_name = {item.name: item for item in observations}
+        self.assertEqual(set(by_name), {"六星", "三星", "另一六星"})
+        self.assertEqual(by_name["六星"].occurrence_weight, 1)
+        self.assertTrue(by_name["六星"].fixed)
+        self.assertAlmostEqual(by_name["三星"].occurrence_weight, 0.5)
+        self.assertAlmostEqual(by_name["另一六星"].occurrence_weight, 0.5)
+        self.assertFalse(by_name["三星"].fixed)
+
+    def test_operator_association_is_monotonic_and_marks_small_samples(self) -> None:
+        stages = {
+            "main_01-01": self.stage,
+        }
+        scores = []
+        for index in range(1, 6):
+            scores.append(
+                make_homework_score(
+                    index,
+                    60 + index * 5,
+                    operator_observations=(
+                        OperatorObservation(name="六星", rarity=6),
+                    ),
+                )
+            )
+        for index in range(6, 11):
+            scores.append(
+                make_homework_score(
+                    index,
+                    10 + (index - 6) * 5,
+                    operator_observations=(
+                        OperatorObservation(name="三星", rarity=3),
+                    ),
+                )
+            )
+        rows = aggregate_operator_scores(scores, stages, mode="普通")
+        by_name = {row.operator_name: row for row in rows}
+        self.assertGreater(by_name["六星"].difficulty_delta, 0)
+        self.assertLess(by_name["三星"].difficulty_delta, 0)
+        self.assertIsNotNone(by_name["六星"].difficulty_correlation)
+        self.assertGreater(by_name["六星"].appearance_rate, 40)
+
+        small = aggregate_operator_scores(scores[:2], stages, mode="普通")
+        self.assertTrue(small[0].low_sample)
+        self.assertIsNone(small[0].difficulty_correlation)
+
+    def test_operator_mode_and_category_filters(self) -> None:
+        activity = StageInfo("activity-1", "活动一", "活动关卡", "孤星", "CW-1")
+        scores = [
+            make_homework_score(
+                1,
+                40,
+                stage_id="activity-1",
+                mode_mask=MODE_NORMAL | MODE_CHALLENGE,
+                operator_observations=(OperatorObservation(name="六星"),),
+            ),
+            make_homework_score(
+                2,
+                80,
+                stage_id="activity-1",
+                mode_mask=MODE_CHALLENGE,
+                operator_observations=(OperatorObservation(name="三星"),),
+            ),
+        ]
+        rows = aggregate_operator_scores(
+            scores,
+            {activity.stage_id: activity},
+            mode="综合",
+            category="孤星",
+        )
+        self.assertEqual({row.operator_name for row in rows}, {"六星", "三星"})
+        six = next(row for row in rows if row.operator_name == "六星")
+        self.assertAlmostEqual(six.with_difficulty, 40)
+        self.assertEqual(
+            aggregate_operator_scores(
+                scores,
+                {activity.stage_id: activity},
+                mode="普通",
+                category="主题曲",
+            ),
+            [],
+        )
+
     def test_weighted_quantiles_and_stage_aggregation(self) -> None:
         self.assertEqual(
             weighted_quantile([(10, 1), (50, 1), (90, 1)], 0.5),
@@ -593,6 +699,34 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNone(await self.database.get_detail_cache(1, "changed"))
 
+    async def test_operator_observations_round_trip_with_snapshot(self) -> None:
+        run_id = await self.database.start_sync()
+        score = make_homework_score(
+            1,
+            40,
+            operator_observations=(
+                OperatorObservation(
+                    name="六星",
+                    operator_id="six",
+                    rarity=6,
+                    occurrence_weight=0.5,
+                    fixed=False,
+                ),
+            ),
+        )
+        await self.database.replace_snapshot(
+            run_id,
+            [score],
+            [make_stage_score(40)],
+        )
+        loaded = await self.database.list_homework_scores()
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].operator_observations[0].name, "六星")
+        self.assertAlmostEqual(
+            loaded[0].operator_observations[0].occurrence_weight,
+            0.5,
+        )
+
     async def test_sync_progress_and_legacy_schema_migration(self) -> None:
         legacy_path = Path(self.temp.name) / "legacy.sqlite3"
         with sqlite3.connect(legacy_path) as connection:
@@ -728,6 +862,8 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         result = await service.refresh(force=True)
         rows = await service.get_stage_scores("main_01-01", "普通")
         ranking = await service.rank_stages(mode="普通")
+        operator_ranking = await service.rank_operators(mode="普通")
+        stage_operators = await service.get_stage_operator_stats("main_01-01", "普通")
 
         self.assertEqual(result.status, "success")
         self.assertEqual(result.eligible, 3)
@@ -739,6 +875,8 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(rows), 1)
         self.assertGreater(rows[0].typical_score, 0)
         self.assertEqual(ranking.items[0].stage_id, "main_01-01")
+        self.assertEqual(operator_ranking.items[0].operator_name, "测试六星")
+        self.assertEqual(stage_operators[0].operator_name, "测试六星")
 
     async def test_detail_candidates_are_per_mode_and_confidence_sorted(self) -> None:
         class UnusedClient:
@@ -1020,6 +1158,16 @@ class CommandAndRuntimeTests(unittest.TestCase):
             ("综合", "活动", 2),
         )
         self.assertEqual(_parse_ranking_arguments(""), ("综合", None, 1))
+        self.assertEqual(
+            _parse_operator_ranking_arguments("关联 突袭 活动关卡 2"),
+            ("relation", "突袭", "活动关卡", 2),
+        )
+        self.assertEqual(
+            _parse_operator_ranking_arguments("出场 综合"),
+            ("appearance", "综合", None, 1),
+        )
+        self.assertEqual(_recognized_command("干员排行 关联 普通"), "干员排行 关联 普通")
+        self.assertEqual(_recognized_command("干员统计 史尔特尔 综合"), "干员统计 史尔特尔 综合")
 
     def test_seconds_until_daily_refresh(self) -> None:
         config = Config(prts_refresh_time="04:30", timezone="Asia/Shanghai")
@@ -1124,6 +1272,57 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
         ):
             output = await _handle_event_ranking("活动难度排行 突袭")
         self.assertEqual(output, "用法：@Bot 活动难度排行 [页码]")
+
+    async def test_operator_ranking_and_query_output(self) -> None:
+        operator = OperatorScore(
+            operator_name="测试六星",
+            operator_id="six",
+            rarity=6,
+            mode="普通",
+            appearance_rate=62.5,
+            fixed_rate=50,
+            weighted_homework_count=8,
+            stage_count=4,
+            with_difficulty=72,
+            without_difficulty=60,
+            difficulty_delta=12,
+            difficulty_correlation=0.32,
+            roster_score=25,
+            rarity_score=100,
+            training_score=80,
+            execution_score=40,
+            metadata_coverage=1,
+            data_quality=0.9,
+            confidence=88,
+            low_sample=False,
+        )
+
+        class Service:
+            async def rank_operators(self, **kwargs):
+                self.ranking_kwargs = kwargs
+                return OperatorRankingPage((operator,), 1, 1, 1, 0.25)
+
+            async def get_operator_stats(self, *args, **kwargs):
+                self.query_args = (args, kwargs)
+                return [operator]
+
+        service = Service()
+        with patch(
+            "plugins.prts_difficulty.commands.get_service",
+            return_value=service,
+        ):
+            ranking = await _handle_operator_ranking("干员排行 关联 普通 活动关卡 2")
+            query = await _handle_operator_query("干员统计 测试六星 普通 活动关卡")
+
+        self.assertEqual(service.ranking_kwargs["metric"], "relation")
+        self.assertEqual(service.ranking_kwargs["mode"], "普通")
+        self.assertEqual(service.ranking_kwargs["category"], "活动关卡")
+        self.assertEqual(service.ranking_kwargs["page"], 2)
+        self.assertIn("【PRTS 干员关联排行】普通｜活动关卡", ranking)
+        self.assertIn("测试六星｜难度差 +12.0", ranking)
+        self.assertIn("【PRTS 干员统计】测试六星｜普通", query)
+        self.assertIn("替代候选率：12.5%", query)
+        self.assertIn("完整度 0.90", query)
 
 
 class BundledOperatorTests(unittest.TestCase):
