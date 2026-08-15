@@ -64,6 +64,7 @@ from plugins.prts_difficulty.scoring import (
 from plugins.prts_difficulty.service import (
     DifficultyService,
     aggregate_event_scores,
+    combine_stage_scores,
     confidence_adjusted_rank_score,
 )
 
@@ -806,6 +807,63 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             confidence_adjusted_rank_score(95, 12),
         )
 
+    async def test_combined_stage_mode_handles_asymmetric_availability(self) -> None:
+        stages = [
+            make_stage_score(
+                60,
+                stage_id="stage_with_challenge",
+                stage_name="普通突袭关",
+                cat_three="EX-1",
+                confidence=100,
+            ),
+            make_stage_score(
+                90,
+                stage_id="stage_with_challenge",
+                stage_name="普通突袭关",
+                cat_three="EX-1",
+                mode="突袭",
+                confidence=100,
+            ),
+            make_stage_score(
+                70,
+                stage_id="normal_only_stage",
+                stage_name="仅普通关",
+                cat_three="ST-1",
+                confidence=80,
+            ),
+        ]
+
+        combined = {
+            score.stage_id: score for score in combine_stage_scores(stages)
+        }
+        with_challenge = combined["stage_with_challenge"]
+        normal_only = combined["normal_only_stage"]
+        self.assertEqual(with_challenge.mode, "综合")
+        self.assertAlmostEqual(with_challenge.typical_score, 70, places=4)
+        self.assertAlmostEqual(with_challenge.confidence, 100, places=4)
+        self.assertAlmostEqual(normal_only.typical_score, 70, places=4)
+        self.assertAlmostEqual(normal_only.confidence, 80, places=4)
+
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(run_id, [], stages)
+        await self.database.finish_sync(run_id, status="success", stages=len(stages))
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        queried = await service.get_stage_scores("EX-1")
+        ranking = await service.rank_stages()
+
+        self.assertEqual(len(queried), 1)
+        self.assertEqual(queried[0].mode, "综合")
+        self.assertEqual(
+            [score.stage_id for score in ranking.items],
+            ["stage_with_challenge", "normal_only_stage"],
+        )
+
     async def test_event_ranking_groups_and_weights_activity_stages(self) -> None:
         stages = [
             make_stage_score(
@@ -814,6 +872,15 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                 cat_one="活动关卡",
                 cat_two="孤星",
                 cat_three="CW-1",
+                confidence=100,
+            ),
+            make_stage_score(
+                100,
+                stage_id="lone_trail_1",
+                cat_one="活动关卡",
+                cat_two="孤星",
+                cat_three="CW-1",
+                mode="突袭",
                 confidence=100,
             ),
             make_stage_score(
@@ -851,9 +918,10 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         events = aggregate_event_scores(stages)
         lone_trail = next(event for event in events if event.event_name == "孤星")
-        self.assertAlmostEqual(lone_trail.typical_score, 73.3333, places=4)
-        self.assertAlmostEqual(lone_trail.low_score, 68.3333, places=4)
+        self.assertAlmostEqual(lone_trail.typical_score, 77.7778, places=4)
+        self.assertAlmostEqual(lone_trail.low_score, 72.7778, places=4)
         self.assertEqual(lone_trail.stage_count, 3)
+        self.assertEqual(lone_trail.challenge_stage_count, 1)
         self.assertFalse(lone_trail.insufficient_stages)
 
         run_id = await self.database.start_sync()
@@ -866,7 +934,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             Path("plugins/prts_difficulty/resources/operators.json"),
             Path(self.temp.name) / "operators.json",
         )
-        ranking = await service.rank_events(mode="普通")
+        ranking = await service.rank_events()
 
         self.assertEqual(
             [event.event_name for event in ranking.items],
@@ -936,9 +1004,10 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 class CommandAndRuntimeTests(unittest.TestCase):
     def test_command_recognition_and_ranking_arguments(self) -> None:
         self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
+        self.assertEqual(_recognized_command("关卡难度 1-7 综合"), "关卡难度 1-7 综合")
         self.assertEqual(
-            _recognized_command("活动难度排行 突袭 2"),
-            "活动难度排行 突袭 2",
+            _recognized_command("活动难度排行 2"),
+            "活动难度排行 2",
         )
         self.assertIsNone(_recognized_command("作业数据状态 多余"))
         self.assertIsNone(_recognized_command("难度排行榜"))
@@ -946,7 +1015,11 @@ class CommandAndRuntimeTests(unittest.TestCase):
             _parse_ranking_arguments("突袭 活动 3"),
             ("突袭", "活动", 3),
         )
-        self.assertEqual(_parse_ranking_arguments(""), ("普通", None, 1))
+        self.assertEqual(
+            _parse_ranking_arguments("综合 活动 2"),
+            ("综合", "活动", 2),
+        )
+        self.assertEqual(_parse_ranking_arguments(""), ("综合", None, 1))
 
     def test_seconds_until_daily_refresh(self) -> None:
         config = Config(prts_refresh_time="04:30", timezone="Asia/Shanghai")
@@ -1014,17 +1087,17 @@ class CommandAndRuntimeTests(unittest.TestCase):
 class EventCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_event_ranking_output(self) -> None:
         class Service:
-            async def rank_events(self, *, mode: str, page: int):
-                self.request = (mode, page)
+            async def rank_events(self, *, page: int):
+                self.request = page
                 return EventRankingPage(
                     items=(
                         EventScore(
                             event_name="孤星",
-                            mode=mode,
                             typical_score=72.5,
                             low_score=61.2,
                             confidence=93,
                             stage_count=18,
+                            challenge_stage_count=8,
                         ),
                     ),
                     page=page,
@@ -1037,12 +1110,20 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.prts_difficulty.commands.get_service",
             return_value=service,
         ):
-            output = await _handle_event_ranking("活动难度排行 突袭 1")
+            output = await _handle_event_ranking("活动难度排行 1")
 
-        self.assertEqual(service.request, ("突袭", 1))
-        self.assertIn("【PRTS 活动难度排行】突袭", output)
+        self.assertEqual(service.request, 1)
+        self.assertIn("【PRTS 活动难度排行】", output)
         self.assertIn("孤星｜典型 72.5 困难｜低配 61.2", output)
-        self.assertIn("置信 93｜关卡 18", output)
+        self.assertIn("置信 93｜关卡 18｜含突袭 8", output)
+
+    async def test_event_ranking_rejects_mode_argument(self) -> None:
+        with patch(
+            "plugins.prts_difficulty.commands.get_service",
+            return_value=object(),
+        ):
+            output = await _handle_event_ranking("活动难度排行 突袭")
+        self.assertEqual(output, "用法：@Bot 活动难度排行 [页码]")
 
 
 class BundledOperatorTests(unittest.TestCase):

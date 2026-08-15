@@ -184,8 +184,8 @@ def _format_status(status: SyncStatus) -> str:
 
 def _parse_ranking_arguments(tail: str) -> tuple[str, str | None, int]:
     tokens = tail.split()
-    mode = "普通"
-    if tokens and tokens[0] in {"普通", "突袭"}:
+    mode = "综合"
+    if tokens and tokens[0] in {"综合", "普通", "突袭"}:
         mode = tokens.pop(0)
     page = 1
     if tokens and tokens[-1].isdigit():
@@ -200,10 +200,10 @@ async def _handle_stage_query(command: str) -> str:
         return "PRTS 难度服务正在启动，请稍后再试。"
     tail = command[len("关卡难度") :].strip()
     if not tail:
-        return "用法：@Bot 关卡难度 <关卡代号或名称> [普通|突袭]"
+        return "用法：@Bot 关卡难度 <关卡代号或名称> [综合|普通|突袭]"
     tokens = tail.split()
     mode: str | None = None
-    if tokens and tokens[-1] in {"普通", "突袭"}:
+    if tokens and tokens[-1] in {"综合", "普通", "突袭"}:
         mode = tokens.pop()
     query = " ".join(tokens).strip()
     if not query:
@@ -269,24 +269,26 @@ async def _handle_event_ranking(command: str) -> str:
     if service is None:
         return "PRTS 难度服务正在启动，请稍后再试。"
     tail = command[len("活动难度排行") :].strip()
-    mode, extra, page = _parse_ranking_arguments(tail)
-    if extra is not None:
-        return "用法：@Bot 活动难度排行 [普通|突袭] [页码]"
-    result = await service.rank_events(mode=mode, page=page)
+    tokens = tail.split()
+    if len(tokens) > 1 or (tokens and not tokens[0].isdigit()):
+        return "用法：@Bot 活动难度排行 [页码]"
+    page = max(1, int(tokens[0])) if tokens else 1
+    result = await service.rank_events(page=page)
     if not result.items:
-        return f"当前没有可用的活动关卡难度数据：{mode}"
-    lines = [f"【PRTS 活动难度排行】{mode}"]
+        return "当前没有可用的活动关卡难度数据。"
+    lines = ["【PRTS 活动难度排行】"]
     offset = (result.page - 1) * 10
     for index, event in enumerate(result.items, start=offset + 1):
         note = "｜关卡不足" if event.insufficient_stages else ""
         lines.append(
             f"{index}. {event.event_name}｜典型 {event.typical_score:.1f} "
             f"{difficulty_label(event.typical_score)}｜低配 {event.low_score:.1f}｜"
-            f"置信 {event.confidence:.0f}｜关卡 {event.stage_count}{note}"
+            f"置信 {event.confidence:.0f}｜关卡 {event.stage_count}｜"
+            f"含突袭 {event.challenge_stage_count}{note}"
         )
     lines.append(
         f"第 {result.page}/{result.page_count} 页，共 {result.total} 个活动"
-        "｜按关卡置信度加权并校正排序"
+        "｜普通为基础，突袭附加加权"
     )
     return "\n".join(lines)
 

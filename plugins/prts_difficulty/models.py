@@ -150,11 +150,11 @@ class RankingPage:
 @dataclass(slots=True)
 class EventScore:
     event_name: str
-    mode: str
     typical_score: float
     low_score: float
     confidence: float
     stage_count: int
+    challenge_stage_count: int
     typical_percentile: float = 0
     low_percentile: float = 0
     insufficient_stages: bool = False

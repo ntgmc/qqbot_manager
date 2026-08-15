@@ -389,7 +389,11 @@ class DifficultyService:
         query: str,
         mode: str | None = None,
     ) -> list[StageScore]:
-        rows = await self.database.list_stage_scores(mode)
+        selected_mode = mode or "综合"
+        if selected_mode == "综合":
+            rows = combine_stage_scores(await self.database.list_stage_scores())
+        else:
+            rows = await self.database.list_stage_scores(selected_mode)
         key = normalize_text(query)
         exact = [row for row in rows if normalize_text(row.stage_id) == key]
         if exact:
@@ -410,12 +414,15 @@ class DifficultyService:
     async def rank_stages(
         self,
         *,
-        mode: str = "普通",
+        mode: str = "综合",
         metric: str = "typical",
         category: str | None = None,
         page: int = 1,
     ) -> RankingPage:
-        rows = await self.database.list_stage_scores(mode)
+        if mode == "综合":
+            rows = combine_stage_scores(await self.database.list_stage_scores())
+        else:
+            rows = await self.database.list_stage_scores(mode)
         if category:
             key = normalize_text(category)
             rows = [
@@ -449,10 +456,9 @@ class DifficultyService:
     async def rank_events(
         self,
         *,
-        mode: str = "普通",
         page: int = 1,
     ) -> EventRankingPage:
-        rows = await self.database.list_stage_scores(mode)
+        rows = await self.database.list_stage_scores()
         events = aggregate_event_scores(rows)
         events.sort(
             key=lambda event: (
@@ -489,8 +495,89 @@ def confidence_adjusted_rank_score(score: float, confidence: float) -> float:
     return 50 + (score - 50) * reliability
 
 
+def combine_stage_scores(rows: list[StageScore]) -> list[StageScore]:
+    grouped: dict[str, dict[str, StageScore]] = defaultdict(dict)
+    for row in rows:
+        if row.mode in {"普通", "突袭"}:
+            grouped[row.stage_id][row.mode] = row
+
+    results: list[StageScore] = []
+    mode_weights = {"普通": 1.0, "突袭": 0.5}
+    for modes in grouped.values():
+        available = [mode for mode in ("普通", "突袭") if mode in modes]
+        preferred = modes.get("普通") or modes["突袭"]
+        contribution_weights = [
+            mode_weights[mode] * min(100.0, max(0.0, modes[mode].confidence)) / 100
+            for mode in available
+        ]
+        contribution_sum = sum(contribution_weights)
+        scoring_weights = (
+            contribution_weights
+            if contribution_sum > 0
+            else [mode_weights[mode] for mode in available]
+        )
+        scoring_weight_sum = sum(scoring_weights)
+
+        def combined_value(attribute: str) -> float:
+            return sum(
+                getattr(modes[mode], attribute) * weight
+                for mode, weight in zip(available, scoring_weights, strict=True)
+            ) / scoring_weight_sum
+
+        combined_confidence = (
+            sum(
+                modes[mode].confidence * weight
+                for mode, weight in zip(
+                    available,
+                    contribution_weights,
+                    strict=True,
+                )
+            )
+            / contribution_sum
+            if contribution_sum > 0
+            else 0
+        )
+        sample_count = max(row.sample_count for row in modes.values())
+        results.append(
+            StageScore(
+                stage_id=preferred.stage_id,
+                stage_name=preferred.stage_name,
+                cat_one=preferred.cat_one,
+                cat_two=preferred.cat_two,
+                cat_three=preferred.cat_three,
+                mode="综合",
+                typical_score=round(combined_value("typical_score"), 4),
+                low_score=round(combined_value("low_score"), 4),
+                confidence=round(combined_confidence, 4),
+                sample_count=sample_count,
+                enriched_count=max(row.enriched_count for row in modes.values()),
+                detail_coverage=round(combined_value("detail_coverage"), 4),
+                roster_score=round(combined_value("roster_score"), 4),
+                rarity_score=round(combined_value("rarity_score"), 4),
+                training_score=round(combined_value("training_score"), 4),
+                execution_score=round(combined_value("execution_score"), 4),
+                insufficient_samples=sample_count < 3,
+                low_score_fallback=all(
+                    row.low_score_fallback for row in modes.values()
+                ),
+                computed_at=max(row.computed_at for row in modes.values()),
+            )
+        )
+
+    for attribute, target in (
+        ("typical_score", "typical_percentile"),
+        ("low_score", "low_percentile"),
+    ):
+        ordered = sorted(results, key=lambda score: getattr(score, attribute))
+        denominator = max(1, len(ordered) - 1)
+        for index, score in enumerate(ordered):
+            setattr(score, target, round(100 * index / denominator, 2))
+    return results
+
+
 def aggregate_event_scores(rows: list[StageScore]) -> list[EventScore]:
-    grouped: dict[tuple[str, str], list[StageScore]] = defaultdict(list)
+    activity_rows: list[StageScore] = []
+    challenge_stages: set[tuple[str, str]] = set()
     event_category = normalize_text("活动关卡")
     uncategorized = normalize_text("未分类")
     for row in rows:
@@ -501,18 +588,31 @@ def aggregate_event_scores(rows: list[StageScore]) -> list[EventScore]:
             or normalize_text(event_name) == uncategorized
         ):
             continue
-        grouped[(event_name, row.mode)].append(row)
+        if row.mode in {"普通", "突袭"}:
+            activity_rows.append(row)
+            if row.mode == "突袭":
+                challenge_stages.add((event_name, row.stage_id))
+
+    grouped: dict[str, list[tuple[StageScore, bool]]] = defaultdict(list)
+    for score in combine_stage_scores(activity_rows):
+        event_name = score.cat_two.strip()
+        grouped[event_name].append(
+            (
+                score,
+                (event_name, score.stage_id) in challenge_stages,
+            )
+        )
 
     results: list[EventScore] = []
-    for (event_name, mode), members in grouped.items():
-        weights = [max(0.0, member.confidence) / 100 for member in members]
+    for event_name, members in grouped.items():
+        weights = [member[0].confidence / 100 for member in members]
         weight_sum = sum(weights)
         scoring_weights = weights if weight_sum > 0 else [1.0] * len(members)
         scoring_weight_sum = sum(scoring_weights)
 
         def weighted_average(attribute: str) -> float:
             return sum(
-                getattr(member, attribute) * weight
+                getattr(member[0], attribute) * weight
                 for member, weight in zip(members, scoring_weights, strict=True)
             ) / scoring_weight_sum
 
@@ -529,11 +629,11 @@ def aggregate_event_scores(rows: list[StageScore]) -> list[EventScore]:
         results.append(
             EventScore(
                 event_name=event_name,
-                mode=mode,
                 typical_score=round(weighted_average("typical_score"), 4),
                 low_score=round(weighted_average("low_score"), 4),
                 confidence=round(confidence, 4),
                 stage_count=len(members),
+                challenge_stage_count=sum(member[1] for member in members),
                 insufficient_stages=len(members) < 3,
             )
         )
