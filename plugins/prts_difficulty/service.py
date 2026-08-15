@@ -16,6 +16,8 @@ from .database import DifficultyDatabase
 from .models import (
     MODE_CHALLENGE,
     MODE_NORMAL,
+    EventRankingPage,
+    EventScore,
     HomeworkScore,
     HomeworkSummary,
     RankingPage,
@@ -444,6 +446,36 @@ class DifficultyService:
         start = (page - 1) * 10
         return RankingPage(tuple(rows[start : start + 10]), page, page_count, total)
 
+    async def rank_events(
+        self,
+        *,
+        mode: str = "普通",
+        page: int = 1,
+    ) -> EventRankingPage:
+        rows = await self.database.list_stage_scores(mode)
+        events = aggregate_event_scores(rows)
+        events.sort(
+            key=lambda event: (
+                confidence_adjusted_rank_score(
+                    event.typical_score,
+                    event.confidence,
+                ),
+                event.confidence,
+                event.typical_score,
+            ),
+            reverse=True,
+        )
+        total = len(events)
+        page_count = max(1, math.ceil(total / 10))
+        page = max(1, min(page, page_count))
+        start = (page - 1) * 10
+        return EventRankingPage(
+            tuple(events[start : start + 10]),
+            page,
+            page_count,
+            total,
+        )
+
     async def get_sync_status(self) -> SyncStatus:
         return await self.database.get_sync_status(running=self.is_refreshing)
 
@@ -455,3 +487,63 @@ def scores_by_confidence(scores: list[HomeworkScore]) -> dict[int, float]:
 def confidence_adjusted_rank_score(score: float, confidence: float) -> float:
     reliability = min(100.0, max(0.0, confidence)) / 100
     return 50 + (score - 50) * reliability
+
+
+def aggregate_event_scores(rows: list[StageScore]) -> list[EventScore]:
+    grouped: dict[tuple[str, str], list[StageScore]] = defaultdict(list)
+    event_category = normalize_text("活动关卡")
+    uncategorized = normalize_text("未分类")
+    for row in rows:
+        event_name = row.cat_two.strip()
+        if (
+            normalize_text(row.cat_one) != event_category
+            or not event_name
+            or normalize_text(event_name) == uncategorized
+        ):
+            continue
+        grouped[(event_name, row.mode)].append(row)
+
+    results: list[EventScore] = []
+    for (event_name, mode), members in grouped.items():
+        weights = [max(0.0, member.confidence) / 100 for member in members]
+        weight_sum = sum(weights)
+        scoring_weights = weights if weight_sum > 0 else [1.0] * len(members)
+        scoring_weight_sum = sum(scoring_weights)
+
+        def weighted_average(attribute: str) -> float:
+            return sum(
+                getattr(member, attribute) * weight
+                for member, weight in zip(members, scoring_weights, strict=True)
+            ) / scoring_weight_sum
+
+        effective = (
+            weight_sum * weight_sum / sum(weight * weight for weight in weights)
+            if weight_sum > 0
+            else 0
+        )
+        confidence = (
+            100
+            * (1 - math.exp(-weight_sum / 3))
+            * min(1.0, effective / 5)
+        )
+        results.append(
+            EventScore(
+                event_name=event_name,
+                mode=mode,
+                typical_score=round(weighted_average("typical_score"), 4),
+                low_score=round(weighted_average("low_score"), 4),
+                confidence=round(confidence, 4),
+                stage_count=len(members),
+                insufficient_stages=len(members) < 3,
+            )
+        )
+
+    for attribute, target in (
+        ("typical_score", "typical_percentile"),
+        ("low_score", "low_percentile"),
+    ):
+        ordered = sorted(results, key=lambda event: getattr(event, attribute))
+        denominator = max(1, len(ordered) - 1)
+        for index, event in enumerate(ordered):
+            setattr(event, target, round(100 * index / denominator, 2))
+    return results

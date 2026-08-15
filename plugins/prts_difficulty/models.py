@@ -145,3 +145,24 @@ class RankingPage:
     page: int
     page_count: int
     total: int
+
+
+@dataclass(slots=True)
+class EventScore:
+    event_name: str
+    mode: str
+    typical_score: float
+    low_score: float
+    confidence: float
+    stage_count: int
+    typical_percentile: float = 0
+    low_percentile: float = 0
+    insufficient_stages: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class EventRankingPage:
+    items: tuple[EventScore, ...]
+    page: int
+    page_count: int
+    total: int

@@ -28,6 +28,7 @@ from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
 from plugins.prts_difficulty.commands import (
     _format_stage_identity,
     _format_status,
+    _handle_event_ranking,
     _parse_ranking_arguments,
     _recognized_command,
 )
@@ -36,6 +37,8 @@ from plugins.prts_difficulty.database import DifficultyDatabase
 from plugins.prts_difficulty.models import (
     MODE_CHALLENGE,
     MODE_NORMAL,
+    EventRankingPage,
+    EventScore,
     HomeworkScore,
     HomeworkSummary,
     StageInfo,
@@ -60,6 +63,7 @@ from plugins.prts_difficulty.scoring import (
 )
 from plugins.prts_difficulty.service import (
     DifficultyService,
+    aggregate_event_scores,
     confidence_adjusted_rank_score,
 )
 
@@ -131,6 +135,8 @@ def make_stage_score(
     *,
     stage_id: str = "main_01-01",
     stage_name: str = "1-1",
+    cat_one: str = "主题曲",
+    cat_two: str = "第一章",
     cat_three: str = "1-1",
     mode: str = "普通",
     confidence: float = 80,
@@ -138,8 +144,8 @@ def make_stage_score(
     return StageScore(
         stage_id=stage_id,
         stage_name=stage_name,
-        cat_one="主题曲",
-        cat_two="第一章",
+        cat_one=cat_one,
+        cat_two=cat_two,
         cat_three=cat_three,
         mode=mode,
         typical_score=score,
@@ -800,6 +806,73 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             confidence_adjusted_rank_score(95, 12),
         )
 
+    async def test_event_ranking_groups_and_weights_activity_stages(self) -> None:
+        stages = [
+            make_stage_score(
+                80,
+                stage_id="lone_trail_1",
+                cat_one="活动关卡",
+                cat_two="孤星",
+                cat_three="CW-1",
+                confidence=100,
+            ),
+            make_stage_score(
+                60,
+                stage_id="lone_trail_2",
+                cat_one="活动关卡",
+                cat_two="孤星",
+                cat_three="CW-2",
+                confidence=50,
+            ),
+            make_stage_score(
+                100,
+                stage_id="lone_trail_bad",
+                cat_one="活动关卡",
+                cat_two="孤星",
+                cat_three="CW-EX-8",
+                confidence=0,
+            ),
+            make_stage_score(
+                99,
+                stage_id="small_event",
+                cat_one="活动关卡",
+                cat_two="低可信活动",
+                cat_three="TEST-1",
+                confidence=10,
+            ),
+            make_stage_score(
+                90,
+                stage_id="main_stage",
+                cat_one="主题曲",
+                cat_two="第十四章",
+                cat_three="14-18",
+                confidence=100,
+            ),
+        ]
+        events = aggregate_event_scores(stages)
+        lone_trail = next(event for event in events if event.event_name == "孤星")
+        self.assertAlmostEqual(lone_trail.typical_score, 73.3333, places=4)
+        self.assertAlmostEqual(lone_trail.low_score, 68.3333, places=4)
+        self.assertEqual(lone_trail.stage_count, 3)
+        self.assertFalse(lone_trail.insufficient_stages)
+
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(run_id, [], stages)
+        await self.database.finish_sync(run_id, status="success", stages=len(stages))
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        ranking = await service.rank_events(mode="普通")
+
+        self.assertEqual(
+            [event.event_name for event in ranking.items],
+            ["孤星", "低可信活动"],
+        )
+
     async def test_service_exposes_live_detail_progress(self) -> None:
         content = {
             "stage_name": "main_01-01",
@@ -863,6 +936,10 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 class CommandAndRuntimeTests(unittest.TestCase):
     def test_command_recognition_and_ranking_arguments(self) -> None:
         self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
+        self.assertEqual(
+            _recognized_command("活动难度排行 突袭 2"),
+            "活动难度排行 突袭 2",
+        )
         self.assertIsNone(_recognized_command("作业数据状态 多余"))
         self.assertIsNone(_recognized_command("难度排行榜"))
         self.assertEqual(
@@ -932,6 +1009,40 @@ class CommandAndRuntimeTests(unittest.TestCase):
         self.assertEqual(_format_stage_identity(duplicate), "JT8-3")
         self.assertEqual(_format_stage_identity(internal_name), "符文试炼-4")
         self.assertEqual(_format_stage_identity(fallback), "custom_stage 自定义关卡")
+
+
+class EventCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_event_ranking_output(self) -> None:
+        class Service:
+            async def rank_events(self, *, mode: str, page: int):
+                self.request = (mode, page)
+                return EventRankingPage(
+                    items=(
+                        EventScore(
+                            event_name="孤星",
+                            mode=mode,
+                            typical_score=72.5,
+                            low_score=61.2,
+                            confidence=93,
+                            stage_count=18,
+                        ),
+                    ),
+                    page=page,
+                    page_count=1,
+                    total=1,
+                )
+
+        service = Service()
+        with patch(
+            "plugins.prts_difficulty.commands.get_service",
+            return_value=service,
+        ):
+            output = await _handle_event_ranking("活动难度排行 突袭 1")
+
+        self.assertEqual(service.request, ("突袭", 1))
+        self.assertIn("【PRTS 活动难度排行】突袭", output)
+        self.assertIn("孤星｜典型 72.5 困难｜低配 61.2", output)
+        self.assertIn("置信 93｜关卡 18", output)
 
 
 class BundledOperatorTests(unittest.TestCase):

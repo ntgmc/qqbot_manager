@@ -19,6 +19,7 @@ from .scoring import difficulty_label
 
 COMMANDS = (
     "关卡难度",
+    "活动难度排行",
     "难度排行",
     "低配排行",
     "作业数据状态",
@@ -263,6 +264,33 @@ async def _handle_ranking(command: str, *, low: bool) -> str:
     return "\n".join(lines)
 
 
+async def _handle_event_ranking(command: str) -> str:
+    service = get_service()
+    if service is None:
+        return "PRTS 难度服务正在启动，请稍后再试。"
+    tail = command[len("活动难度排行") :].strip()
+    mode, extra, page = _parse_ranking_arguments(tail)
+    if extra is not None:
+        return "用法：@Bot 活动难度排行 [普通|突袭] [页码]"
+    result = await service.rank_events(mode=mode, page=page)
+    if not result.items:
+        return f"当前没有可用的活动关卡难度数据：{mode}"
+    lines = [f"【PRTS 活动难度排行】{mode}"]
+    offset = (result.page - 1) * 10
+    for index, event in enumerate(result.items, start=offset + 1):
+        note = "｜关卡不足" if event.insufficient_stages else ""
+        lines.append(
+            f"{index}. {event.event_name}｜典型 {event.typical_score:.1f} "
+            f"{difficulty_label(event.typical_score)}｜低配 {event.low_score:.1f}｜"
+            f"置信 {event.confidence:.0f}｜关卡 {event.stage_count}{note}"
+        )
+    lines.append(
+        f"第 {result.page}/{result.page_count} 页，共 {result.total} 个活动"
+        "｜按关卡置信度加权并校正排序"
+    )
+    return "\n".join(lines)
+
+
 @prts_commands.handle()
 async def handle_prts_command(
     bot: Bot,
@@ -272,6 +300,8 @@ async def handle_prts_command(
     command = str(state["prts_command"])
     if command.startswith("关卡难度"):
         await prts_commands.finish(await _handle_stage_query(command))
+    if command.startswith("活动难度排行"):
+        await prts_commands.finish(await _handle_event_ranking(command))
     if command.startswith("难度排行"):
         await prts_commands.finish(await _handle_ranking(command, low=False))
     if command.startswith("低配排行"):
