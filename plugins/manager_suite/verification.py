@@ -23,7 +23,7 @@ from nonebot.adapters.milky.message import MessageSegment
 
 from .database import plugin_config, store
 from .interaction import InputError, ManagementError, new_operation_id
-from .notifications import send_admin_alert
+from .notifications import send_owner_alert
 from .permissions import permissions, target_group_ids
 
 
@@ -78,9 +78,9 @@ async def _safe_alert(bot: Bot, body: str) -> None:
         return
     _last_alert_at = now
     try:
-        await send_admin_alert(bot, body)
+        await send_owner_alert(bot, body)
     except Exception:
-        logger.exception("发送入群验证告警失败")
+        logger.exception("私聊主人发送入群验证告警失败")
 
 
 async def _finish_audit(

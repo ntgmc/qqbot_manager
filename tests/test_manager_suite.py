@@ -74,9 +74,11 @@ from plugins.manager_suite.member_stats import (
     execute_member_cleanup,
     get_cleanup_candidates,
     get_inactive_members,
+    run_automatic_cleanups,
     select_cleanup_batch,
     monitor_capacity,
 )
+from plugins.manager_suite.notifications import send_admin_alert, send_owner_alert
 from plugins.manager_suite.policy import (
     ManagementGroupPolicy,
     PolicyCache,
@@ -135,6 +137,84 @@ def make_policy_snapshot(
         },
         assignments={},
     )
+
+
+class NotificationRoutingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_alert_is_sent_by_private_message(self) -> None:
+        bot = SimpleNamespace(
+            send_private_message=AsyncMock(),
+            send_group_message=AsyncMock(),
+        )
+
+        await send_owner_alert(bot, "运维告警")
+
+        bot.send_private_message.assert_awaited_once_with(
+            user_id=2_000,
+            message="运维告警",
+        )
+        bot.send_group_message.assert_not_awaited()
+
+    async def test_admin_alert_remains_in_management_group(self) -> None:
+        bot = SimpleNamespace(
+            send_private_message=AsyncMock(),
+            send_group_message=AsyncMock(),
+        )
+
+        with patch.object(
+            permissions,
+            "effective_super_admin_ids",
+            AsyncMock(return_value=frozenset({2_001})),
+        ):
+            await send_admin_alert(bot, "入口群容量告警")
+
+        bot.send_group_message.assert_awaited_once()
+        self.assertEqual(
+            bot.send_group_message.await_args.kwargs["group_id"],
+            1_000,
+        )
+        bot.send_private_message.assert_not_awaited()
+
+    async def test_automatic_cleanup_failure_is_sent_to_owner(self) -> None:
+        store = SimpleNamespace(
+            list_auto_cleanup_settings=AsyncMock(
+                return_value=[
+                    {
+                        "group_id": 2_101,
+                        "cleanup_inactive_days": None,
+                        "cleanup_max_level": None,
+                    }
+                ]
+            ),
+            should_run_auto_cleanup=AsyncMock(return_value=True),
+            record_audit=AsyncMock(),
+            mark_auto_cleanup_run=AsyncMock(),
+        )
+        owner_alert = AsyncMock()
+        admin_alert = AsyncMock()
+        with (
+            patch("plugins.manager_suite.member_stats.store", store),
+            patch(
+                "plugins.manager_suite.member_stats.scan_group",
+                AsyncMock(side_effect=RuntimeError("scan failed")),
+            ),
+            patch(
+                "plugins.manager_suite.member_stats.send_owner_alert",
+                owner_alert,
+            ),
+            patch(
+                "plugins.manager_suite.member_stats.send_admin_alert",
+                admin_alert,
+            ),
+            patch(
+                "plugins.manager_suite.member_stats.asyncio.sleep",
+                AsyncMock(),
+            ),
+            patch("plugins.manager_suite.member_stats.logger.exception"),
+        ):
+            await run_automatic_cleanups(SimpleNamespace(self_id="99"))
+
+        owner_alert.assert_awaited_once()
+        admin_alert.assert_not_awaited()
 
 
 class ParserTests(unittest.TestCase):

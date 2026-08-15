@@ -7,6 +7,15 @@ from .database import plugin_config
 from .permissions import permissions
 
 
+async def send_owner_alert(bot: Bot, body: str) -> None:
+    """Send an operational error directly to the bot owner."""
+
+    await bot.send_private_message(
+        user_id=int(plugin_config.owner_user_id),
+        message=body,
+    )
+
+
 async def send_admin_alert(bot: Bot, body: str) -> None:
     """Send an operational alert to the management group."""
 

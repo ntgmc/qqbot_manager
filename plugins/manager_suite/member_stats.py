@@ -11,7 +11,7 @@ from nonebot.adapters.milky import Bot
 
 from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import new_operation_id
-from .notifications import send_admin_alert
+from .notifications import send_admin_alert, send_owner_alert
 from .permissions import permissions, target_group_ids
 from .utils import format_timestamp
 
@@ -610,7 +610,10 @@ async def run_automatic_cleanups(bot: Bot) -> None:
             )
             if execution.selected or execution.failures:
                 try:
-                    await send_admin_alert(
+                    send_alert = (
+                        send_owner_alert if execution.failures else send_admin_alert
+                    )
+                    await send_alert(
                         bot,
                         format_cleanup_execution(
                             result,
@@ -638,13 +641,13 @@ async def run_automatic_cleanups(bot: Bot) -> None:
                 detail=f"error={type(error).__name__};operation_id={operation_id}",
             )
             try:
-                await send_admin_alert(
+                await send_owner_alert(
                     bot,
                     f"自动清理失败：群 {group_id}，操作编号 {operation_id}",
                 )
             except Exception:
                 logger.exception(
-                    "发送自动清理失败通知失败：group_id={}",
+                    "私聊主人发送自动清理失败通知失败：group_id={}",
                     group_id,
                 )
         finally:
