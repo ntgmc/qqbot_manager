@@ -2219,6 +2219,38 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    async def test_temp_answer_uses_sender_instead_of_peer_as_group(self) -> None:
+        await self.configure(2101, mode="group", answer="42")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+        event = MessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "temp",
+                    "peer_id": 30,
+                    "message_seq": 202,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        {"type": "text", "data": {"text": "42"}}
+                    ],
+                },
+            }
+        )
+        state: dict[str, object] = {}
+
+        await handle_private_verification_message(self.bot, event, state)
+
+        self.assertTrue(state["verification_answer_handled"])
+        self.assertTrue(getattr(event, "_verification_answer_handled"))
+        self.assertIn("验证通过：2101", str(self.bot.private_messages[-1]["message"]))
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
     async def test_timeout_uses_group_rejoin_policy(self) -> None:
         await self.configure(2101, mode="group", answer="x", reject=True)
         self.assertTrue(await start_join_verification(self.bot, 2101, 30))

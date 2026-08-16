@@ -780,14 +780,8 @@ async def handle_private_verification_message(
     if await _handle_question_command(bot, event, text):
         return
     user_id = int(event.data.sender_id)
-    group_id = (
-        int(event.data.peer_id)
-        if getattr(event.data, "message_scene", None) == "temp"
-        else None
-    )
     candidates = await store.list_verification_challenges(
         bot_id=int(bot.self_id),
-        group_id=group_id,
         user_id=user_id,
         states=("pending",),
     )
