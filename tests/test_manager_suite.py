@@ -370,6 +370,7 @@ class ParserTests(unittest.TestCase):
         group_help = build_help_text("admin", management_entry=False)
         self.assertIn("可用分类：", group_help)
         self.assertIn("消息管理", group_help)
+        self.assertIn("PRTS作业", group_help)
         self.assertNotIn("@Bot 撤回 [", group_help)
         self.assertNotIn("全局锁群", group_help)
         self.assertNotIn("违禁词", group_help)
@@ -381,6 +382,21 @@ class ParserTests(unittest.TestCase):
         self.assertIn("@Bot 警告 <@成员>", group_members)
         self.assertNotIn("全局锁群", group_members)
 
+        group_prts = build_help_text(
+            "admin", management_entry=False, topic="PRTS作业"
+        )
+        self.assertIn(
+            "@Bot 关卡难度 <关卡代号或名称> [综合|普通|突袭]",
+            group_prts,
+        )
+        self.assertIn("@Bot 活动难度排行 [页码]", group_prts)
+        self.assertIn("@Bot 难度排行 [综合|普通|突袭] [分类] [页码]", group_prts)
+        self.assertIn("@Bot 低配排行 [综合|普通|突袭] [分类] [页码]", group_prts)
+        self.assertIn("@Bot 干员排行 [出场|关联]", group_prts)
+        self.assertIn("@Bot 干员统计 <干员名>", group_prts)
+        self.assertIn("@Bot 作业数据状态", group_prts)
+        self.assertNotIn("刷新作业数据", group_prts)
+
         owner_help = build_help_text("owner", management_entry=True)
         self.assertIn("可用分类：", owner_help)
         self.assertIn("全局管理", owner_help)
@@ -390,6 +406,12 @@ class ParserTests(unittest.TestCase):
             "owner", management_entry=True, topic="查询分析"
         )
         self.assertIn("@Bot 全局统计", owner_query)
+        owner_prts = build_help_text(
+            "owner", management_entry=True, topic="PRTS作业"
+        )
+        self.assertIn("@Bot 关卡难度 <关卡代号或名称>", owner_prts)
+        self.assertIn("@Bot 刷新作业数据", owner_prts)
+        self.assertNotIn("@Bot <群> 关卡难度", owner_prts)
         owner_settings = build_help_text(
             "owner", management_entry=True, topic="群设置"
         )
@@ -402,6 +424,15 @@ class ParserTests(unittest.TestCase):
         )
         self.assertIn("帮助 <分类>", private_help)
         self.assertNotIn("@Bot", private_help)
+
+        self.assertIsNone(
+            parse_flat_command(
+                "关卡难度 JT8-3",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101},
+            )
+        )
 
     def test_blacklist_accepts_qq_number_in_group(self) -> None:
         parsed = parse_flat_command(

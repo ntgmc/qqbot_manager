@@ -203,6 +203,91 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类]", "查看可用命令"),
 )
 
+# These commands are owned by other plugins. Keep them out of the manager
+# parser while still exposing them through the shared help menu.
+HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
+    CommandSpec(
+        "关卡难度",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_stage_difficulty",
+        "关卡难度 <关卡代号或名称> [综合|普通|突袭]",
+        "查询 PRTS 关卡难度",
+    ),
+    CommandSpec(
+        "活动难度排行",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_event_ranking",
+        "活动难度排行 [页码]",
+        "查看 PRTS 活动难度排行",
+    ),
+    CommandSpec(
+        "难度排行",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_stage_ranking",
+        "难度排行 [综合|普通|突袭] [分类] [页码]",
+        "查看 PRTS 典型难度排行",
+    ),
+    CommandSpec(
+        "低配排行",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_low_ranking",
+        "低配排行 [综合|普通|突袭] [分类] [页码]",
+        "查看 PRTS 可信低配排行",
+    ),
+    CommandSpec(
+        "干员排行",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_operator_ranking",
+        "干员排行 [出场|关联] [综合|普通|突袭] [分类] [页码]",
+        "查看 PRTS 干员出场或难度关联排行",
+    ),
+    CommandSpec(
+        "干员统计",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_operator_stats",
+        "干员统计 <干员名> [综合|普通|突袭] [分类]",
+        "查询 PRTS 干员统计",
+    ),
+    CommandSpec(
+        "作业数据状态",
+        "group",
+        "member",
+        "none",
+        False,
+        "prts_sync_status",
+        "作业数据状态",
+        "查看 PRTS 作业数据同步状态",
+    ),
+    CommandSpec(
+        "刷新作业数据",
+        "group",
+        "super_admin",
+        "none",
+        False,
+        "prts_refresh",
+        "刷新作业数据",
+        "刷新 PRTS 作业数据",
+    ),
+)
+
 GROUP_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "group"}
 GLOBAL_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "global"}
 CANONICAL_WORDS = frozenset({spec.word for spec in COMMAND_SPECS} | {"确认"})
@@ -215,6 +300,7 @@ HELP_CATEGORIES: tuple[str, ...] = (
     "群设置",
     "查询分析",
     "问答",
+    "PRTS作业",
     "全局管理",
     "系统",
 )
@@ -258,6 +344,14 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "全扫": "查询分析",
     "换群": "查询分析",
     "群组": "查询分析",
+    "关卡难度": "PRTS作业",
+    "活动难度排行": "PRTS作业",
+    "难度排行": "PRTS作业",
+    "低配排行": "PRTS作业",
+    "干员排行": "PRTS作业",
+    "干员统计": "PRTS作业",
+    "作业数据状态": "PRTS作业",
+    "刷新作业数据": "PRTS作业",
     "问答": "问答",
     "全局问答": "问答",
     "群别名": "全局管理",
@@ -351,9 +445,10 @@ def build_help_text(
     private_chat: bool = False,
     topic: str = "",
 ) -> str:
+    help_specs = COMMAND_SPECS + HELP_ONLY_SPECS
     specs = [
         spec
-        for spec in COMMAND_SPECS
+        for spec in help_specs
         if role_allows(role, spec.minimum_role)
         and (management_entry or spec.scope == "group")
         and (
@@ -370,7 +465,11 @@ def build_help_text(
 
     def command_line(spec: CommandSpec) -> str:
         prefix = "" if private_chat else "@Bot "
-        if management_entry and spec.scope == "group":
+        if (
+            management_entry
+            and spec.scope == "group"
+            and spec not in HELP_ONLY_SPECS
+        ):
             prefix += "<群> "
         return f"{prefix}{spec.usage} — {spec.description}"
 
