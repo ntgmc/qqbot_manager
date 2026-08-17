@@ -2469,6 +2469,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             self.bot, self.message_event(2101, 30, 201, "wrong"), {}
         )
         self.assertIn("回答错误", str(self.bot.group_messages[-1]["message"]))
+        self.assertIn("剩余机会 2 次", str(self.bot.group_messages[-1]["message"]))
         await handle_group_verification_answer(
             self.bot, self.message_event(2101, 30, 202, "  ａｎｓｗｅｒ "), {}
         )
@@ -2484,6 +2485,27 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         audit = (await self.database.list_audit_logs(action="join_verification"))[0]
         self.assertEqual(audit["outcome"], "passed")
         self.assertIn("wrong_attempts=1", audit["detail"])
+
+    async def test_group_mode_kicks_after_three_wrong_answers(self) -> None:
+        await self.configure(2101, mode="group", answer="Answer")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+
+        for message_seq in (201, 202, 203):
+            await handle_group_verification_answer(
+                self.bot,
+                self.message_event(2101, 30, message_seq, "wrong"),
+                {},
+            )
+
+        self.assertEqual(len(self.bot.kicks), 1)
+        self.assertIn("剩余机会 0 次", str(self.bot.group_messages[-1]["message"]))
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+        audits = await self.database.list_audit_logs(action="join_verification")
+        self.assertIn("reason=wrong_attempts", audits[0]["detail"])
 
     async def test_group_answer_does_not_trigger_unrecognized_command(self) -> None:
         await self.configure(2101, mode="group", answer="15")
@@ -2534,6 +2556,25 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         await handle_private_verification_message(self.bot, right, state)
         self.assertEqual(self.bot.mutes[-1]["duration"], 0)
         self.assertIn("验证通过", str(self.bot.private_messages[-1]["message"]))
+        self.assertIsNone(
+            await self.database.find_verification_challenge(
+                bot_id=99, group_id=2101, user_id=30
+            )
+        )
+
+    async def test_private_mode_kicks_after_three_wrong_answers(self) -> None:
+        await self.configure(2101, mode="private", answer="42")
+        self.assertTrue(await start_join_verification(self.bot, 2101, 30))
+
+        for answer in ("41", "40", "39"):
+            event = SimpleNamespace(
+                data=SimpleNamespace(sender_id=30, peer_id=30),
+                get_plaintext=lambda answer=answer: answer,
+            )
+            await handle_private_verification_message(self.bot, event, {})
+
+        self.assertEqual(len(self.bot.kicks), 1)
+        self.assertIn("剩余机会 0 次", str(self.bot.private_messages[-1]["message"]))
         self.assertIsNone(
             await self.database.find_verification_challenge(
                 bot_id=99, group_id=2101, user_id=30

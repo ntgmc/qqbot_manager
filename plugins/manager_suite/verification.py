@@ -35,6 +35,7 @@ ACTIVE_STATES = ("initializing", "pending", "passing", "timing_out", "cancelling
 EASTER_EGG_ROLL_SCALE = 1_000_000
 EASTER_EGG_BASE_THRESHOLD = 32_500
 EASTER_EGG_SPECIAL_MULTIPLIER = 10
+MAX_WRONG_VERIFICATION_ATTEMPTS = 3
 _last_alert_at = 0.0
 
 
@@ -295,7 +296,12 @@ async def finalize_passing(bot: Bot, challenge_id: int) -> bool:
     return True
 
 
-async def finalize_timeout(bot: Bot, challenge_id: int) -> bool:
+async def finalize_timeout(
+    bot: Bot,
+    challenge_id: int,
+    *,
+    reason: str = "timeout",
+) -> bool:
     challenge = await store.get_verification_challenge(challenge_id)
     if challenge is None:
         return True
@@ -316,7 +322,7 @@ async def finalize_timeout(bot: Bot, challenge_id: int) -> bool:
                 reject_add_request=bool(challenge["reject_add_request"]),
             )
         except Exception as error:
-            logger.exception("验证超时踢出失败：challenge_id={}", challenge_id)
+            logger.exception("验证失败踢出失败：challenge_id={}", challenge_id)
             await _record_failure_audit(
                 challenge,
                 action="join_verification_platform_failure",
@@ -325,7 +331,7 @@ async def finalize_timeout(bot: Bot, challenge_id: int) -> bool:
             )
             await _safe_alert(
                 bot,
-                f"入群验证超时踢出失败：群 {challenge['group_id']}，"
+                f"入群验证踢出失败：群 {challenge['group_id']}，"
                 f"QQ {challenge['user_id']}，错误 {type(error).__name__}。将自动重试。",
             )
             return False
@@ -336,7 +342,7 @@ async def finalize_timeout(bot: Bot, challenge_id: int) -> bool:
         challenge,
         outcome="timed_out",
         detail=(
-            f"mode={challenge['mode']};elapsed={elapsed};"
+            f"reason={reason};mode={challenge['mode']};elapsed={elapsed};"
             f"wrong_attempts={challenge['wrong_attempts']};"
             f"reject_add_request={bool(challenge['reject_add_request'])};"
             f"recall_failures={recall_failures}"
@@ -620,6 +626,27 @@ async def _timeout_if_expired(
     return True
 
 
+async def _kick_after_wrong_attempt_limit(
+    bot: Bot,
+    challenge: dict[str, object],
+    attempts: int,
+) -> bool:
+    if attempts < MAX_WRONG_VERIFICATION_ATTEMPTS:
+        return False
+    claimed = await store.transition_verification_challenge(
+        challenge_id=int(challenge["id"]),
+        from_states=("pending",),
+        to_state="timing_out",
+    )
+    if claimed:
+        await finalize_timeout(
+            bot,
+            int(challenge["id"]),
+            reason="wrong_attempts",
+        )
+    return True
+
+
 def _is_private_message_event(event: MessageEvent) -> bool:
     """Match private and temporary messages even when the adapter keeps the base type."""
 
@@ -688,22 +715,28 @@ async def handle_group_verification_answer(
     attempts = await store.increment_verification_attempts(int(challenge["id"]))
     if attempts is None:
         return
-    remaining = max(0, int(challenge["expires_at"]) - int(time.time()))
-    response = await bot.send_group_message(
-        group_id=group_id,
-        message=[
-            MessageSegment.mention(user_id),
-            MessageSegment.text(
-                f" 回答错误，请重试；剩余约 {max(1, (remaining + 59) // 60)} 分钟。"
-            ),
-        ],
-    )
-    await store.add_verification_message(
-        challenge_id=int(challenge["id"]),
-        group_id=group_id,
-        message_seq=int(response.message_seq),
-        kind="error",
-    )
+    remaining_attempts = max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)
+    try:
+        response = await bot.send_group_message(
+            group_id=group_id,
+            message=[
+                MessageSegment.mention(user_id),
+                MessageSegment.text(
+                    f" 回答错误，请重试；剩余机会 {remaining_attempts} 次。"
+                ),
+            ],
+        )
+        await store.add_verification_message(
+            challenge_id=int(challenge["id"]),
+            group_id=group_id,
+            message_seq=int(response.message_seq),
+            kind="error",
+        )
+    except Exception:
+        logger.exception(
+            "发送群内验证错误提示失败：challenge_id={}", challenge["id"]
+        )
+    await _kick_after_wrong_attempt_limit(bot, challenge, attempts)
 
 
 async def _resolve_question_group(token: str) -> int:
@@ -859,12 +892,31 @@ async def handle_private_verification_message(
 
     matching = [row for row in candidates if _answer_matches(row, text)]
     if not matching:
+        attempt_results: list[tuple[dict[str, object], int]] = []
         for challenge in candidates:
-            await store.increment_verification_attempts(int(challenge["id"]))
-        await bot.send_private_message(
-            user_id=user_id,
-            message="回答错误，请检查题目后重试。",
-        )
+            attempts = await store.increment_verification_attempts(
+                int(challenge["id"])
+            )
+            if attempts is not None:
+                attempt_results.append((challenge, attempts))
+        remaining = {
+            max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)
+            for _, attempts in attempt_results
+        }
+        if len(remaining) == 1:
+            message = f"回答错误，请检查题目；剩余机会 {remaining.pop()} 次。"
+        else:
+            details = "、".join(
+                f"群 {challenge['group_id']}："
+                f"{max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)} 次"
+                for challenge, attempts in attempt_results
+            )
+            message = f"回答错误，请检查题目；各验证剩余机会：{details}。"
+        try:
+            await bot.send_private_message(user_id=user_id, message=message)
+        finally:
+            for challenge, attempts in attempt_results:
+                await _kick_after_wrong_attempt_limit(bot, challenge, attempts)
         return
 
     passed_groups: list[int] = []
