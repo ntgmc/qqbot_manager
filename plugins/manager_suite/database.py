@@ -671,6 +671,14 @@ class Database:
             """,
             "CREATE INDEX IF NOT EXISTS idx_verification_questions_group ON join_verification_questions(group_id, id)",
             """
+            CREATE TABLE IF NOT EXISTS join_verification_easter_egg_stats (
+                group_id INTEGER PRIMARY KEY,
+                trigger_count INTEGER NOT NULL DEFAULT 0
+                    CHECK(trigger_count >= 0),
+                last_triggered_at INTEGER NOT NULL
+            )
+            """,
+            """
             CREATE TABLE IF NOT EXISTS join_verification_challenges (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 bot_id INTEGER NOT NULL,
@@ -2398,6 +2406,50 @@ class Database:
             )
 
         return await self._read(select)
+
+    async def get_verification_easter_egg_trigger_count(self, group_id: int) -> int:
+        def select(connection: sqlite3.Connection) -> int:
+            row = connection.execute(
+                """
+                SELECT trigger_count
+                FROM join_verification_easter_egg_stats
+                WHERE group_id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            return 0 if row is None else int(row["trigger_count"])
+
+        return await self._read(select)
+
+    async def increment_verification_easter_egg_trigger_count(
+        self,
+        group_id: int,
+    ) -> int:
+        triggered_at = int(time.time())
+
+        def increment(connection: sqlite3.Connection) -> int:
+            connection.execute(
+                """
+                INSERT INTO join_verification_easter_egg_stats(
+                    group_id, trigger_count, last_triggered_at
+                ) VALUES (?, 1, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    trigger_count = trigger_count + 1,
+                    last_triggered_at = excluded.last_triggered_at
+                """,
+                (group_id, triggered_at),
+            )
+            row = connection.execute(
+                """
+                SELECT trigger_count
+                FROM join_verification_easter_egg_stats
+                WHERE group_id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            return int(row["trigger_count"])
+
+        return await self._write(increment)
 
     async def add_verification_question(
         self,

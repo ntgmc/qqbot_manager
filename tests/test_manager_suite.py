@@ -101,6 +101,7 @@ from plugins.manager_suite.permissions import (
     target_group_ids,
 )
 from plugins.manager_suite.verification import (
+    calculate_325_easter_egg_threshold,
     cancel_group_verifications,
     choose_verification_question,
     generate_325_easter_egg_question,
@@ -990,6 +991,7 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                 "management_group_forbidden_words",
                 "join_verification_settings",
                 "join_verification_questions",
+                "join_verification_easter_egg_stats",
                 "join_verification_challenges",
                 "join_verification_messages",
             }
@@ -1310,6 +1312,22 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertGreater(question_id, 0)
         self.assertEqual(await self.database.count_verification_questions(20), 1)
+        self.assertEqual(
+            await self.database.get_verification_easter_egg_trigger_count(20),
+            0,
+        )
+        self.assertEqual(
+            await self.database.increment_verification_easter_egg_trigger_count(20),
+            1,
+        )
+        self.assertEqual(
+            await self.database.increment_verification_easter_egg_trigger_count(20),
+            2,
+        )
+        self.assertEqual(
+            await self.database.get_verification_easter_egg_trigger_count(21),
+            0,
+        )
 
         challenge_id = await self.database.create_verification_challenge(
             bot_id=99,
@@ -2248,6 +2266,18 @@ class VerificationFunctionTests(unittest.TestCase):
         for answer in ("是", "是的", "对", "没错", "yes", "325"):
             self.assertIn(hash_verification_answer(answer), question.answer_hashes)
 
+    def test_325_easter_egg_probability_decays_and_applies_special_times(self) -> None:
+        ordinary = datetime(2026, 8, 17, 12, 0)
+        march_25 = datetime(2026, 3, 25, 12, 0)
+        time_325 = datetime(2026, 8, 17, 3, 25)
+        both = datetime(2026, 3, 25, 3, 25)
+
+        self.assertEqual(calculate_325_easter_egg_threshold(0, ordinary), 32_500)
+        self.assertEqual(calculate_325_easter_egg_threshold(1, ordinary), 16_250)
+        self.assertEqual(calculate_325_easter_egg_threshold(0, march_25), 325_000)
+        self.assertEqual(calculate_325_easter_egg_threshold(0, time_325), 325_000)
+        self.assertEqual(calculate_325_easter_egg_threshold(0, both), 1_000_000)
+
 
 class VerificationBot:
     self_id = "99"
@@ -2310,10 +2340,15 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.permission_store_patch = patch(
             "plugins.manager_suite.permissions.store", self.database
         )
+        self.easter_egg_threshold_patch = patch(
+            "plugins.manager_suite.verification.calculate_325_easter_egg_threshold",
+            return_value=0,
+        )
         self.store_patch.start()
         self.policy_store_patch.start()
         self.management_store_patch.start()
         self.permission_store_patch.start()
+        self.easter_egg_threshold_patch.start()
         self.old_snapshot = policy_cache.snapshot
         self.old_policy_initialized = policy_cache._initialized
         self.old_permission_initialized = permissions._initialized
@@ -2331,6 +2366,7 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
         permissions._initialized = self.old_permission_initialized
         permissions._super_admins = self.old_super_admins
         permissions._aliases = self.old_aliases
+        self.easter_egg_threshold_patch.stop()
         self.permission_store_patch.stop()
         self.management_store_patch.stop()
         self.policy_store_patch.stop()
@@ -2365,8 +2401,12 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         with (
             patch(
+                "plugins.manager_suite.verification.calculate_325_easter_egg_threshold",
+                return_value=32_500,
+            ),
+            patch(
                 "plugins.manager_suite.verification.secrets.randbelow",
-                return_value=324,
+                return_value=32_499,
             ),
             patch.object(
                 self.database,
@@ -2374,15 +2414,31 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
                 AsyncMock(side_effect=AssertionError("question pool must not be read")),
             ),
         ):
-            question = await choose_verification_question(2101)
+            question = await choose_verification_question(
+                2101,
+                now=datetime(2026, 8, 17, 12, 0),
+            )
         self.assertIn("所以325是什么意思", question.prompt)
+        self.assertEqual(
+            await self.database.get_verification_easter_egg_trigger_count(2101),
+            1,
+        )
 
         await self.configure(2101, mode="group", answer="custom-answer")
-        with patch(
-            "plugins.manager_suite.verification.secrets.randbelow",
-            return_value=325,
+        with (
+            patch(
+                "plugins.manager_suite.verification.calculate_325_easter_egg_threshold",
+                return_value=16_250,
+            ),
+            patch(
+                "plugins.manager_suite.verification.secrets.randbelow",
+                return_value=16_250,
+            ),
         ):
-            question = await choose_verification_question(2101)
+            question = await choose_verification_question(
+                2101,
+                now=datetime(2026, 8, 17, 12, 0),
+            )
         self.assertEqual(question.prompt, "群 2101 的问题")
 
     @staticmethod

@@ -9,7 +9,9 @@ import secrets
 import time
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
+from zoneinfo import ZoneInfo
 
 from nonebot import get_bots, get_driver, logger, on_type
 from nonebot.typing import T_State
@@ -29,7 +31,9 @@ from .permissions import permissions, target_group_ids
 
 VerificationMode = Literal["off", "group", "private"]
 ACTIVE_STATES = ("initializing", "pending", "passing", "timing_out", "cancelling")
-EASTER_EGG_CHANCE_PER_10K = 325
+EASTER_EGG_ROLL_SCALE = 1_000_000
+EASTER_EGG_BASE_THRESHOLD = 32_500
+EASTER_EGG_SPECIAL_MULTIPLIER = 10
 _last_alert_at = 0.0
 
 
@@ -80,8 +84,28 @@ def generate_325_easter_egg_question() -> VerificationQuestion:
     )
 
 
-async def choose_verification_question(group_id: int) -> VerificationQuestion:
-    if secrets.randbelow(10_000) < EASTER_EGG_CHANCE_PER_10K:
+def calculate_325_easter_egg_threshold(
+    trigger_count: int,
+    current: datetime,
+) -> int:
+    threshold = EASTER_EGG_BASE_THRESHOLD // (max(0, trigger_count) + 1)
+    if (current.month, current.day) == (3, 25):
+        threshold *= EASTER_EGG_SPECIAL_MULTIPLIER
+    if (current.hour, current.minute) == (3, 25):
+        threshold *= EASTER_EGG_SPECIAL_MULTIPLIER
+    return min(threshold, EASTER_EGG_ROLL_SCALE)
+
+
+async def choose_verification_question(
+    group_id: int,
+    *,
+    now: datetime | None = None,
+) -> VerificationQuestion:
+    trigger_count = await store.get_verification_easter_egg_trigger_count(group_id)
+    current = now or datetime.now(ZoneInfo(plugin_config.timezone))
+    threshold = calculate_325_easter_egg_threshold(trigger_count, current)
+    if secrets.randbelow(EASTER_EGG_ROLL_SCALE) < threshold:
+        await store.increment_verification_easter_egg_trigger_count(group_id)
         return generate_325_easter_egg_question()
     rows = await store.list_verification_questions(group_id)
     if not rows:
