@@ -94,9 +94,16 @@ class ParsingTests(unittest.TestCase):
 |公告=夏活2026/活动公告#夏日嘉年华活动 Part.1
 }}
 ==「夏日嘉年华」，SideStory「直到大地变成一颗酸橙」活动开启==
+活动说明：活动期间将开放「直到大地变成一颗酸橙」活动，玩家可通过活动关卡作战、安洁莉娜的旅行小记、活动任务以及活动商店来获取活动奖励
+'''活动时间：'''08月01日 12:00 - 08月22日 03:59
+开放关卡：【驶向大地尽头】
+'''开放时间：'''08月01日 12:00 - 08月22日 03:59
+开放关卡：【踏上归家长途】
+'''开放时间：'''08月01日 12:00 - 08月22日 03:59
 '''【旅行者的背包】'''
 '''开放时间：'''08月01日 12:00 - 08月29日 03:59
 ==「夏日嘉年华」，【车辙与风的归所】限定寻访开启==
+◆新增干员【时隙】仅在本次「直到大地变成一颗酸橙」活动中获取，暂不加入【车辙与风的归所】、任何【标准寻访】及【中坚寻访】
 '''活动时间：'''08月01日 12:00 - 08月15日 03:59
 '''寻访数据契约交换所开启时间：'''08月01日 12:00 - 08月18日 03:59
 ==「夏日嘉年华」，特别登录活动开启==
@@ -104,6 +111,9 @@ class ParsingTests(unittest.TestCase):
 ◆[搭车漫游寻访凭证] 过期时间为：08月15日03:59
 ==「夏日嘉年华」，限定寻访每日赠送==
 '''活动时间：'''08月01日 12:00 - 08月15日 03:59
+==「夏日嘉年华」新干员登场，信赖获取提升==
+◆新增干员【时隙】仅在本次「直到大地变成一颗酸橙」活动中获取，暂不加入【车辙与风的归所】、任何【标准寻访】及【中坚寻访】
+◆08月01日 12:00 - 08月22日 03:59期间以上新增干员在活动关卡内信赖获取提升
 """
         self.assertEqual(
             extract_prts_announcement_title(wikitext),
@@ -126,6 +136,25 @@ class ParsingTests(unittest.TestCase):
         self.assertIn("寻访交换所", categories)
         self.assertIn("限时物品", categories)
         self.assertIn("免费寻访", categories)
+        shops = [item for item in observations if item.category == "活动商店"]
+        stages = [item for item in observations if item.category == "活动关卡"]
+        searches = [item for item in observations if item.category == "寻访"]
+        exchanges = [
+            item for item in observations if item.category == "寻访交换所"
+        ]
+        self.assertEqual(len(shops), 1)
+        self.assertEqual(len(stages), 1)
+        self.assertEqual(len(searches), 1)
+        self.assertEqual(len(exchanges), 1)
+        self.assertEqual(
+            datetime.fromtimestamp(
+                shops[0].deadline_at, ZoneInfo("Asia/Shanghai")
+            ).strftime("%m-%d %H:%M"),
+            "08-29 03:59",
+        )
+        self.assertEqual(stages[0].title, "直到大地变成一颗酸橙活动关卡")
+        self.assertNotIn("新增干员", searches[0].title)
+        self.assertNotIn("新增干员", exchanges[0].title)
 
     def test_deadline_parser_handles_cross_year(self) -> None:
         reference = int(
@@ -263,6 +292,61 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["attempts"], 4)
         self.assertEqual(row["next_attempt_at"], now + 1_800)
 
+    async def test_pruning_stale_page_observation_expires_auto_event(self) -> None:
+        now = int(time.time())
+        observation = SourceObservation(
+            "official:old-shop",
+            "old-shop",
+            "official",
+            "测试活动",
+            "测试公告",
+            "old",
+            "活动商店",
+            "错误活动说明",
+            "错误活动说明 · 活动商店",
+            "及时兑换",
+            now + 10_000,
+            "https://ak.example/news/1",
+            "活动时间",
+            "high",
+        )
+        await self.database.upsert_observation(observation)
+        event = await self.database.create_manual_event(
+            canonical_key=observation.canonical_key,
+            title=observation.title,
+            category=observation.category,
+            body=observation.body,
+            deadline_at=observation.deadline_at,
+            scope_group_id=None,
+            source_kind="official",
+            source_url=observation.source_url,
+            manual_locked=False,
+        )
+        await self.database.insert_deliveries(
+            event.id, ((2_101, 10, 3_600, now + 6_400),)
+        )
+
+        removed = await self.database.prune_page_observations(
+            source="official",
+            page_title="测试公告",
+            retained_source_keys={"official:new-shop"},
+        )
+
+        refreshed = await self.database.get_event(event.id)
+        self.assertEqual(removed, 1)
+        self.assertIsNotNone(refreshed)
+        assert refreshed is not None
+        self.assertEqual(refreshed.status, "expired")
+
+        def read_delivery(connection):
+            return str(
+                connection.execute(
+                    "SELECT status FROM deliveries WHERE event_id = ?", (event.id,)
+                ).fetchone()["status"]
+            )
+
+        self.assertEqual(await self.database._read(read_delivery), "cancelled")
+
 
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -324,6 +408,47 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.service._process_observation(second, now=now), (0, 1))
         candidates = await self.database.list_candidates(10)
         self.assertEqual(candidates[0]["reason"], "source_conflict")
+
+    async def test_same_title_and_deadline_merge_across_source_keys(self) -> None:
+        now = int(time.time())
+        deadline = now + 10_000
+        first = SourceObservation(
+            "prts:exchange:first",
+            "exchange-first",
+            "prts",
+            "夏活2026",
+            "夏活2026/活动公告",
+            "1",
+            "寻访交换所",
+            "寻访交换所",
+            "★★★★★（75寻访数据契约）：嘉辛塔 · 寻访交换所",
+            "及时兑换",
+            deadline,
+            "https://prts.example/notice",
+            "交换所开启时间",
+            "high",
+        )
+        second = SourceObservation(
+            "official:exchange:second",
+            "exchange-second",
+            "official",
+            "夏日嘉年华",
+            "夏日嘉年华活动公告",
+            "2",
+            "寻访交换所",
+            "寻访交换所",
+            first.title,
+            first.body,
+            deadline,
+            "https://ak.example/news/2",
+            "交换所开启时间",
+            "high",
+        )
+
+        self.assertEqual(await self.service._process_observation(first, now=now), (1, 0))
+        self.assertEqual(await self.service._process_observation(second, now=now), (0, 0))
+        events = await self.database.list_active_events(now=now, category="寻访交换所")
+        self.assertEqual(len(events), 1)
 
     async def test_dispatch_batches_mentions_and_filters_departed_users(self) -> None:
         now = int(time.time())

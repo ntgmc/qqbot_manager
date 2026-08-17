@@ -4,6 +4,7 @@ import html
 import hashlib
 import json
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from typing import Any, Iterable
@@ -32,6 +33,28 @@ SINGLE_TIME_RE = re.compile(
 )
 HEADING_RE = re.compile(r"^={2,6}\s*(.*?)\s*={2,6}$")
 ANNOUNCEMENT_LINK_RE = re.compile(r"^\s*\|公告\s*=\s*([^\n]+)", re.MULTILINE)
+DESCRIPTIVE_CONTEXT_MARKERS = (
+    "活动说明",
+    "活动期间",
+    "玩家可",
+    "仅在本次",
+    "暂不加入",
+    "获取活动奖励",
+)
+DEADLINE_LINE_MARKERS = (
+    "活动时间",
+    "开放时间",
+    "开启时间",
+    "结束时间",
+    "截止时间",
+    "关闭时间",
+    "过期时间",
+    "失效时间",
+    "领取时间",
+    "售卖时间",
+    "上架时间",
+    "有效期",
+)
 
 
 def _timestamp(value: Any) -> int | None:
@@ -206,28 +229,73 @@ def parse_deadline_from_text(
 
 
 def classify_deadline(heading: str, context: str, line: str) -> EventCategory | None:
-    haystack = f"{heading} {context} {line}"
-    if "寻访数据契约交换所" in haystack or (
-        "交换所" in haystack and "寻访" in haystack
+    local = f"{context} {line}"
+    if "寻访数据契约交换所" in local or (
+        "交换所" in local and "寻访" in local
     ):
         return "寻访交换所"
     if (
-        "每日赠送" in haystack and "寻访" in haystack
-    ) or ("免费" in haystack and "寻访" in haystack):
+        "每日赠送" in local and "寻访" in local
+    ) or ("免费" in local and "寻访" in local):
         return "免费寻访"
-    if any(word in haystack for word in ("过期", "凭证", "理智", "合剂", "药剂")):
+    if any(word in local for word in ("过期", "凭证", "理智", "合剂", "药剂")):
         return "限时物品"
-    if "寻访" in haystack:
-        return "寻访"
-    if any(word in haystack for word in ("活动商店", "兑换处", "兑换商店", "背包")):
+    if any(word in local for word in ("活动商店", "兑换处", "兑换商店", "背包")):
         return "活动商店"
-    if any(word in haystack for word in ("家具商店", "时装", "礼包", "售卖", "上架")):
+    if any(word in local for word in ("家具商店", "时装", "礼包", "售卖", "上架")):
         return "限时售卖"
-    if any(word in haystack for word in ("签到", "登录", "领取", "奖励")):
+    if any(word in local for word in ("签到", "登录", "领取", "奖励")):
         return "奖励领取"
-    if any(word in haystack for word in ("关卡", "SideStory", "故事集", "危机合约")):
+    if any(word in local for word in ("关卡", "SideStory", "故事集", "危机合约")):
         return "活动关卡"
+    if "寻访" in local:
+        return "寻访"
+
+    if "寻访数据契约交换所" in heading or (
+        "交换所" in heading and "寻访" in heading
+    ):
+        return "寻访交换所"
+    if ("每日赠送" in heading or "免费" in heading) and "寻访" in heading:
+        return "免费寻访"
+    if any(word in heading for word in ("过期", "凭证", "理智", "合剂", "药剂")):
+        return "限时物品"
+    if any(word in heading for word in ("活动商店", "兑换处", "兑换商店", "背包")):
+        return "活动商店"
+    if any(word in heading for word in ("家具商店", "时装", "礼包", "售卖", "上架")):
+        return "限时售卖"
+    if any(word in heading for word in ("签到", "登录", "领取", "奖励")):
+        return "奖励领取"
+    if any(word in heading for word in ("关卡", "SideStory", "故事集", "危机合约")):
+        return "活动关卡"
+    if "寻访" in heading:
+        return "寻访"
     return None
+
+
+def _is_section_context(value: str) -> bool:
+    if len(value) > 80 or any(marker in value for marker in DESCRIPTIVE_CONTEXT_MARKERS):
+        return False
+    return value.startswith("【") or any(
+        marker in value
+        for marker in ("商店", "交换所", "寻访", "签到", "开放关卡")
+    )
+
+
+def _is_deadline_line(value: str) -> bool:
+    return any(marker in value for marker in DEADLINE_LINE_MARKERS) or any(
+        marker in value for marker in ("截止", "关闭", "结束", "过期", "失效")
+    )
+
+
+def _activity_stage_title(heading: str, activity_key: str) -> str:
+    for pattern in (
+        r"SideStory[「【]([^」】]+)[」】]",
+        r"故事集[「【]([^」】]+)[」】]",
+    ):
+        match = re.search(pattern, heading, re.IGNORECASE)
+        if match is not None:
+            return f"{match.group(1).strip()}活动关卡"
+    return f"{activity_key}活动关卡"
 
 
 def _default_body(category: EventCategory) -> str:
@@ -274,12 +342,15 @@ def parse_timed_lines(
         if not cleaned:
             continue
         if (
-            len(cleaned) <= 80
-            and not TIME_RANGE_RE.search(cleaned)
+            not TIME_RANGE_RE.search(cleaned)
             and not SINGLE_TIME_RE.search(cleaned)
-            and any(mark in cleaned for mark in ("【", "商店", "交换所", "寻访", "签到"))
+            and _is_section_context(cleaned)
         ):
             context = cleaned
+            continue
+
+        if not _is_deadline_line(cleaned):
+            context = ""
             continue
 
         deadline = parse_deadline_from_text(
@@ -291,26 +362,41 @@ def parse_timed_lines(
             continue
         category = classify_deadline(heading, context, cleaned)
         if category is None:
+            context = ""
             continue
         label_rank = 3 if "过期" in cleaned or "交换所" in cleaned else 2
         if "关卡开放时间" in cleaned or "开放时间" in cleaned:
             label_rank += 1
         if cleaned.startswith("活动时间"):
             label_rank -= 1
-        section_key = context or heading
-        title = section_key if section_key != page_title else heading
+        observation_activity_key = heading if heading != page_title else activity_key
+        display_section = context or heading
+        if category in {"活动关卡", "活动商店", "寻访交换所", "免费寻访"}:
+            section_key = category
+        elif category == "寻访":
+            section_key = heading
+        else:
+            section_key = display_section
+        if category == "活动关卡":
+            title = _activity_stage_title(heading, observation_activity_key)
+        elif category in {"寻访", "免费寻访"}:
+            title = heading
+        else:
+            title = display_section
         if category not in title:
             title = f"{title} · {category}"
-        canonical = canonical_event_key(activity_key, category, section_key)
+        canonical = canonical_event_key(
+            observation_activity_key, category, section_key
+        )
         source_key = (
-            f"{source}:{normalize_identity(activity_key)}:{page_title}:"
+            f"{source}:{normalize_identity(observation_activity_key)}:{page_title}:"
             f"{normalize_identity(section_key)}:{category}"
         )
         observation = SourceObservation(
             source_key=source_key,
             canonical_key=canonical,
             source="prts" if source == "prts" else "official",
-            activity_key=activity_key,
+            activity_key=observation_activity_key,
             page_title=page_title,
             revision=revision,
             category=category,
@@ -324,8 +410,19 @@ def parse_timed_lines(
         )
         key = (canonical, category)
         previous = observations.get(key)
+        if previous is not None and category == "活动关卡":
+            fallback_title = f"{observation_activity_key}活动关卡"
+            previous_observation = previous[1]
+            if (
+                observation.title == fallback_title
+                and previous_observation.title != fallback_title
+            ):
+                observation = replace(
+                    observation, title=previous_observation.title
+                )
         if previous is None or label_rank >= previous[0]:
             observations[key] = (label_rank, observation)
+        context = ""
     return [value[1] for value in observations.values()]
 
 

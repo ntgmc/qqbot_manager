@@ -43,6 +43,9 @@ class RefreshAlreadyRunning(RuntimeError):
     pass
 
 
+PARSER_REVISION = "2"
+
+
 def _related_identity(left: str, right: str) -> bool:
     first = normalize_identity(left)
     second = normalize_identity(right)
@@ -95,8 +98,21 @@ class ReminderService:
         near = await self.database.find_events_near(
             observation.category, observation.deadline_at
         )
+        observation_title = normalize_identity(observation.title)
         for event in near:
-            if _related_identity(observation.activity_key, event.title):
+            event_title = normalize_identity(event.title)
+            same_title = bool(observation_title and observation_title == event_title)
+            same_page = bool(
+                observation.source_url
+                and event.source_url
+                and observation.source_url == event.source_url
+            )
+            if (
+                same_title
+                or same_page
+                or _related_identity(observation.activity_key, event.title)
+                or _related_identity(observation.title, event.title)
+            ):
                 return replace(observation, canonical_key=event.canonical_key)
         return observation
 
@@ -232,7 +248,10 @@ class ReminderService:
         )
         for page_title in announcement_titles:
             revision = announcement_revisions.get(page_title, "")
-            previous = await self.database.get_source_revision("prts", page_title)
+            revision_source = f"prts:parser-{PARSER_REVISION}"
+            previous = await self.database.get_source_revision(
+                revision_source, page_title
+            )
             if revision and revision == previous:
                 continue
             try:
@@ -254,6 +273,12 @@ class ReminderService:
                     for observation in parsed
                     if observation.category not in {"活动关卡", "活动商店"}
                 ]
+                if parsed:
+                    await self.database.prune_page_observations(
+                        source="prts",
+                        page_title=page_title,
+                        retained_source_keys={item.source_key for item in parsed},
+                    )
                 for observation in parsed:
                     created, candidate = await self._process_observation(
                         observation, now=now
@@ -262,7 +287,7 @@ class ReminderService:
                     candidates += candidate
                 if revision:
                     await self.database.set_source_revision(
-                        "prts", page_title, revision
+                        revision_source, page_title, revision
                     )
             except Exception as error:
                 errors.append(f"{page_title}: {type(error).__name__}")
@@ -295,11 +320,18 @@ class ReminderService:
                     timezone_name=self.config.timezone,
                 )
                 revision = parsed[0].revision if parsed else ""
+                revision_source = f"official:parser-{PARSER_REVISION}"
                 previous = await self.database.get_source_revision(
-                    "official", item.article_id
+                    revision_source, item.article_id
                 )
                 if revision and revision == previous:
                     continue
+                if parsed:
+                    await self.database.prune_page_observations(
+                        source="official",
+                        page_title=item.title,
+                        retained_source_keys={row.source_key for row in parsed},
+                    )
                 observations_count += len(parsed)
                 for observation in parsed:
                     created, candidate = await self._process_observation(
@@ -309,7 +341,7 @@ class ReminderService:
                     candidates += candidate
                 if revision:
                     await self.database.set_source_revision(
-                        "official", item.article_id, revision
+                        revision_source, item.article_id, revision
                     )
             except Exception as error:
                 errors.append(f"{item.article_id}: {type(error).__name__}")

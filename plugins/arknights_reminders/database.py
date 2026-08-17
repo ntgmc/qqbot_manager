@@ -275,6 +275,68 @@ class ReminderDatabase:
 
         await self._write(run)
 
+    async def prune_page_observations(
+        self,
+        *,
+        source: str,
+        page_title: str,
+        retained_source_keys: set[str],
+    ) -> int:
+        if not retained_source_keys:
+            return 0
+        now = int(time.time())
+
+        def run(connection: sqlite3.Connection) -> int:
+            placeholders = ",".join("?" for _ in retained_source_keys)
+            params = (source, page_title, *sorted(retained_source_keys))
+            rows = connection.execute(
+                f"""
+                SELECT source_key, canonical_key FROM source_observations
+                WHERE source = ? AND page_title = ?
+                  AND source_key NOT IN ({placeholders})
+                """,
+                params,
+            ).fetchall()
+            if not rows:
+                return 0
+            connection.executemany(
+                "DELETE FROM source_observations WHERE source_key = ?",
+                [(str(row["source_key"]),) for row in rows],
+            )
+            for canonical_key in {str(row["canonical_key"]) for row in rows}:
+                remaining = connection.execute(
+                    "SELECT 1 FROM source_observations WHERE canonical_key = ? LIMIT 1",
+                    (canonical_key,),
+                ).fetchone()
+                if remaining is not None:
+                    continue
+                event_rows = connection.execute(
+                    """
+                    SELECT id FROM events
+                    WHERE canonical_key = ? AND manual_locked = 0
+                      AND source_kind NOT IN ('manual', 'recurring')
+                    """,
+                    (canonical_key,),
+                ).fetchall()
+                event_ids = [int(row["id"]) for row in event_rows]
+                if not event_ids:
+                    continue
+                connection.executemany(
+                    "UPDATE events SET status = 'expired', updated_at = ? WHERE id = ?",
+                    [(now, event_id) for event_id in event_ids],
+                )
+                connection.executemany(
+                    """
+                    UPDATE deliveries SET status = 'cancelled'
+                    WHERE event_id = ?
+                      AND status IN ('pending', 'failed', 'in_progress')
+                    """,
+                    [(event_id,) for event_id in event_ids],
+                )
+            return len(rows)
+
+        return await self._write(run)
+
     async def list_observations(self, canonical_key: str) -> list[dict[str, Any]]:
         def run(connection: sqlite3.Connection) -> list[dict[str, Any]]:
             rows = connection.execute(
