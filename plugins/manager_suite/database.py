@@ -19,6 +19,7 @@ MIGRATION_V4 = "0004_join_verification"
 MIGRATION_V5 = "0005_management_groups"
 MIGRATION_V7 = "0007_question_answers"
 MIGRATION_V8 = "0008_primary_management_group"
+MIGRATION_V9 = "0009_title_requests"
 DEFAULT_MANAGEMENT_GROUP_ID = 1
 DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
@@ -111,6 +112,10 @@ class Database:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V8, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V9, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -220,6 +225,10 @@ class Database:
                 cleanup_inactive_days INTEGER,
                 cleanup_max_level INTEGER,
                 last_auto_cleanup_at INTEGER,
+                title_request_enabled INTEGER NOT NULL DEFAULT 0,
+                title_request_min_level INTEGER,
+                title_request_min_join_days INTEGER,
+                title_request_min_streak_days INTEGER,
                 updated_at INTEGER NOT NULL
             )
             """,
@@ -254,6 +263,10 @@ class Database:
             "cleanup_inactive_days": "INTEGER",
             "cleanup_max_level": "INTEGER",
             "last_auto_cleanup_at": "INTEGER",
+            "title_request_enabled": "INTEGER NOT NULL DEFAULT 0",
+            "title_request_min_level": "INTEGER",
+            "title_request_min_join_days": "INTEGER",
+            "title_request_min_streak_days": "INTEGER",
         }
         for column, definition in setting_additions.items():
             if column not in setting_columns:
@@ -298,6 +311,10 @@ class Database:
                     cleanup_inactive_days INTEGER,
                     cleanup_max_level INTEGER,
                     last_auto_cleanup_at INTEGER,
+                    title_request_enabled INTEGER NOT NULL DEFAULT 0,
+                    title_request_min_level INTEGER,
+                    title_request_min_join_days INTEGER,
+                    title_request_min_streak_days INTEGER,
                     updated_at INTEGER NOT NULL
                 )
                 """
@@ -308,12 +325,16 @@ class Database:
                     group_id, capacity_alert_threshold, is_website_entry,
                     last_capacity_alert_at, auto_cleanup_enabled,
                     cleanup_inactive_days, cleanup_max_level,
-                    last_auto_cleanup_at, updated_at
+                    last_auto_cleanup_at, title_request_enabled,
+                    title_request_min_level, title_request_min_join_days,
+                    title_request_min_streak_days, updated_at
                 )
                 SELECT group_id, capacity_alert_threshold, is_website_entry,
                        last_capacity_alert_at, auto_cleanup_enabled,
                        cleanup_inactive_days, cleanup_max_level,
-                       last_auto_cleanup_at, updated_at
+                       last_auto_cleanup_at, title_request_enabled,
+                       title_request_min_level, title_request_min_join_days,
+                       title_request_min_streak_days, updated_at
                 FROM group_settings
                 """
             )
@@ -803,6 +824,31 @@ class Database:
 
         return await self._read(select)
 
+    async def fetch_member_message_times(
+        self,
+        *,
+        group_id: int,
+        sender_id: int,
+        start_time: int,
+        end_time: int,
+    ) -> list[int]:
+        def select(connection: sqlite3.Connection) -> list[int]:
+            return [
+                int(row["event_time"])
+                for row in connection.execute(
+                    """
+                    SELECT event_time FROM messages
+                    WHERE group_id = ? AND sender_id = ?
+                      AND event_time >= ? AND event_time <= ?
+                      AND recalled = 0
+                    ORDER BY event_time DESC
+                    """,
+                    (group_id, sender_id, start_time, end_time),
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
     async def purge_messages_before(self, cutoff: int) -> int:
         def delete(connection: sqlite3.Connection) -> int:
             return connection.execute(
@@ -1287,6 +1333,44 @@ class Database:
                     updated_at = excluded.updated_at
                 """,
                 (group_id, int(enabled), inactive_days, max_level, updated_at),
+            )
+
+        await self._write(upsert)
+
+    async def set_title_request_setting(
+        self,
+        *,
+        group_id: int,
+        enabled: bool,
+        min_level: int | None,
+        min_join_days: int | None,
+        min_streak_days: int | None,
+    ) -> None:
+        updated_at = int(time.time())
+
+        def upsert(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                INSERT INTO group_settings (
+                    group_id, title_request_enabled,
+                    title_request_min_level, title_request_min_join_days,
+                    title_request_min_streak_days, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    title_request_enabled = excluded.title_request_enabled,
+                    title_request_min_level = excluded.title_request_min_level,
+                    title_request_min_join_days = excluded.title_request_min_join_days,
+                    title_request_min_streak_days = excluded.title_request_min_streak_days,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    group_id,
+                    int(enabled),
+                    min_level,
+                    min_join_days,
+                    min_streak_days,
+                    updated_at,
+                ),
             )
 
         await self._write(upsert)

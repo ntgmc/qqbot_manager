@@ -71,6 +71,8 @@ from plugins.manager_suite.management import (
     handle_management_groups,
     handle_mute,
     handle_recall,
+    handle_title_request,
+    handle_title_request_settings,
     handle_warn,
 )
 from plugins.manager_suite.member_stats import (
@@ -239,6 +241,33 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed.arguments, "10")
         self.assertEqual(parsed.target_group_id, 2101)
         self.assertFalse(parsed.is_management_entry)
+
+    def test_title_request_matches_bounded_natural_language(self) -> None:
+        cases = {
+            "我要热心群友头衔": "热心群友",
+            "我想要😀😀😀头衔！": "😀😀😀",
+            "我要 群友 的头衔。": "群友",
+        }
+        for text, title in cases.items():
+            parsed = parse_flat_command(
+                text,
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101, 2102},
+            )
+            assert parsed not in {None, "confirm"}
+            self.assertEqual(parsed.action, "申请头衔")
+            self.assertEqual(parsed.arguments, title)
+            self.assertEqual(parsed.target_group_id, 2101)
+
+        self.assertIsNone(
+            parse_flat_command(
+                "我要头衔",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101, 2102},
+            )
+        )
 
     def test_management_group_requires_explicit_alias_or_group_id(self) -> None:
         by_alias = parse_flat_command(
@@ -937,6 +966,53 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([row["message_seq"] for row in recent], [1])
 
+    async def test_title_request_settings_default_disabled_and_persist(self) -> None:
+        self.assertIsNone(await self.database.get_group_setting(20))
+        await self.database.set_title_request_setting(
+            group_id=20,
+            enabled=True,
+            min_level=30,
+            min_join_days=60,
+            min_streak_days=7,
+        )
+        setting = await self.database.get_group_setting(20)
+        assert setting is not None
+        self.assertEqual(setting["title_request_enabled"], 1)
+        self.assertEqual(setting["title_request_min_level"], 30)
+        self.assertEqual(setting["title_request_min_join_days"], 60)
+        self.assertEqual(setting["title_request_min_streak_days"], 7)
+
+    async def test_fetch_member_message_times_filters_sender_and_recall(self) -> None:
+        for seq, sender, event_time in (
+            (1, 30, 100),
+            (2, 31, 110),
+            (3, 30, 120),
+            (4, 30, 130),
+        ):
+            await self.database.save_message(
+                bot_id=99,
+                group_id=20,
+                sender_id=sender,
+                message_seq=seq,
+                event_time=event_time,
+                plaintext="x",
+                segments_json="[]",
+            )
+        await self.database.mark_recalled(
+            group_id=20,
+            message_seq=3,
+            operator_id=10,
+        )
+        self.assertEqual(
+            await self.database.fetch_member_message_times(
+                group_id=20,
+                sender_id=30,
+                start_time=90,
+                end_time=125,
+            ),
+            [100],
+        )
+
     async def test_super_admin_alias_blacklist_and_audit(self) -> None:
         await self.database.add_super_admin(300, 200)
         self.assertEqual([row["user_id"] for row in await self.database.list_super_admins()], [300])
@@ -1482,14 +1558,36 @@ class FakeBot:
 
     def __init__(self) -> None:
         self.roles = {10: "owner", 20: "admin", 30: "member", 31: "member"}
+        self.levels: dict[int, int] = {}
+        self.join_times: dict[int, int] = {}
         self.mutes: list[dict[str, int]] = []
         self.recalls: list[dict[str, int]] = []
         self.kicks: list[dict[str, object]] = []
         self.uploads: list[dict[str, object]] = []
+        self.private_messages: list[dict[str, object]] = []
         self.sent: list[object] = []
 
     async def get_group_member_info(self, *, group_id: int, user_id: int, no_cache: bool):
-        return SimpleNamespace(role=self.roles.get(user_id, "member"))
+        return SimpleNamespace(
+            user_id=user_id,
+            role=self.roles.get(user_id, "member"),
+            level=self.levels.get(user_id, 0),
+            join_time=self.join_times.get(user_id, 0),
+            card="",
+            nickname=f"成员{user_id}",
+        )
+
+    async def get_group_member_list(self, *, group_id: int, no_cache: bool):
+        return [
+            SimpleNamespace(user_id=user_id, role=role)
+            for user_id, role in self.roles.items()
+        ]
+
+    async def get_group_info(self, *, group_id: int, no_cache: bool):
+        return SimpleNamespace(group_id=group_id, group_name="测试群")
+
+    async def send_private_message(self, **kwargs):
+        self.private_messages.append(kwargs)
 
     async def set_group_member_mute(self, **kwargs):
         self.mutes.append(kwargs)
@@ -1569,6 +1667,121 @@ class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(text, "已解禁")
             self.assertEqual(self.bot.mutes[-1]["duration"], 0)
+
+    async def test_title_request_reports_missing_conditions_and_forwards(self) -> None:
+        now = int(datetime.fromisoformat("2026-08-17T12:00:00+08:00").timestamp())
+        self.bot.levels[20] = 18
+        self.bot.join_times[20] = now - 28 * 86_400
+        event = SimpleNamespace(data=SimpleNamespace(time=now))
+        owner_context = self.context(
+            "头衔申请",
+            "",
+            operation_id="TITLE0",
+        )
+        owner_context.actor_id = 10
+        owner_context.actor_role = "group_owner"
+        with patch("plugins.manager_suite.management.store", self.database):
+            self.assertEqual(
+                await handle_title_request_settings(
+                    self.bot,
+                    event,
+                    owner_context,
+                ),
+                "头衔申请：关；条件：无",
+            )
+            enable_context = self.context(
+                "头衔申请",
+                "开 等级 20 入群 30 连续 3",
+                operation_id="TITLE1",
+            )
+            enable_context.actor_id = 10
+            enable_context.actor_role = "group_owner"
+            enabled = await handle_title_request_settings(
+                self.bot,
+                event,
+                enable_context,
+            )
+            self.assertIn("群等级 ≥ 20", enabled)
+
+            await self.database.save_message(
+                bot_id=99,
+                group_id=2101,
+                sender_id=20,
+                message_seq=1,
+                event_time=now - 86_400,
+                plaintext="昨天发言",
+                segments_json="[]",
+            )
+            request_context = self.context(
+                "申请头衔",
+                "热心群友",
+                operation_id="TITLE2",
+            )
+            missing = await handle_title_request(
+                self.bot,
+                event,
+                request_context,
+            )
+            self.assertIn("群等级还差 2 级", missing)
+            self.assertIn("入群时间还差 2 天", missing)
+            self.assertIn("连续发言还差 1 天", missing)
+            self.assertEqual(self.bot.private_messages, [])
+
+            await self.database.set_title_request_setting(
+                group_id=2101,
+                enabled=True,
+                min_level=18,
+                min_join_days=28,
+                min_streak_days=2,
+            )
+            forwarded = await handle_title_request(
+                self.bot,
+                event,
+                request_context,
+            )
+        self.assertIn("已将头衔申请私聊转发给群主", forwarded)
+        self.assertEqual(self.bot.private_messages[0]["user_id"], 10)
+        self.assertIn("申请头衔：热心群友", self.bot.private_messages[0]["message"])
+        self.assertIn("连续发言 2 天", self.bot.private_messages[0]["message"])
+
+    async def test_title_request_enforces_qq_title_length_limit(self) -> None:
+        now = int(datetime.fromisoformat("2026-08-17T12:00:00+08:00").timestamp())
+        event = SimpleNamespace(data=SimpleNamespace(time=now))
+        await self.database.set_title_request_setting(
+            group_id=2101,
+            enabled=True,
+            min_level=None,
+            min_join_days=None,
+            min_streak_days=None,
+        )
+        with patch("plugins.manager_suite.management.store", self.database):
+            for index, title in enumerate(("热心活跃群友", "😀😀😀", "群友😀😀"), 1):
+                result = await handle_title_request(
+                    self.bot,
+                    event,
+                    self.context(
+                        "申请头衔",
+                        title,
+                        operation_id=f"TITLE-LIMIT-{index}",
+                    ),
+                )
+                self.assertIn("已将头衔申请私聊转发给群主", result)
+
+            for title in ("热心活跃老群友", "😀😀😀😀"):
+                with self.assertRaisesRegex(
+                    InputError,
+                    "最多为 6 个汉字或 3 个 emoji",
+                ):
+                    await handle_title_request(
+                        self.bot,
+                        event,
+                        self.context(
+                            "申请头衔",
+                            title,
+                            operation_id="TITLE-LIMIT-INVALID",
+                        ),
+                    )
+        self.assertEqual(len(self.bot.private_messages), 3)
 
     async def test_reply_recall_and_batch_recall_continue_after_failure(self) -> None:
         with patch("plugins.manager_suite.management.store", self.database):

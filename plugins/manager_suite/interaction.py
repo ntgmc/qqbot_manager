@@ -161,6 +161,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("拉黑", "group", "super_admin", "qq", True, "blacklist_add", "拉黑 <QQ号|@成员> [原因]", "全局拉黑成员"),
     CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <@成员>", "设置群管理员"),
     CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <@成员>", "撤销群管理员"),
+    CommandSpec("申请头衔", "group", "member", "none", False, "title_request", "申请头衔 <头衔>", "向群主申请群头衔"),
     CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <@成员> [原因]", "记录一次违规"),
     CommandSpec("违规", "group", "admin", "member", False, "violations", "违规 <@成员>", "查询有效违规"),
     CommandSpec("撤警", "group", "admin", "member", False, "revoke_warning", "撤警 <@成员> [次数|全部]", "撤销有权撤销的警告"),
@@ -171,6 +172,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("清理", "group", "group_owner", "none", True, "cleanup", "清理 [未发言天数] [最高等级]", "预览并确认清理"),
     CommandSpec("自动清理", "group", "super_admin", "none", True, "auto_cleanup", "自动清理 [开 天数 等级|关]", "管理自动清理"),
     CommandSpec("入群验证", "group", "group_owner", "none", True, "join_verification", "入群验证 [群聊 [分钟]|私聊 [分钟]|关|重入 允许|拒绝]", "管理新人入群验证"),
+    CommandSpec("头衔申请", "group", "group_owner", "none", False, "title_request_settings", "头衔申请 [开 [等级 N] [入群 N] [连续 N]|关]", "管理成员头衔申请"),
     CommandSpec("状态", "group", "admin", "none", False, "status", "状态", "查看群状态"),
     CommandSpec("成员", "group", "admin", "none", False, "members", "成员 [未发言天数]", "查看成员活跃度"),
     CommandSpec("扫描", "group", "admin", "none", False, "scan", "扫描", "实时扫描本群"),
@@ -311,6 +313,7 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "踢": "成员管理",
     "设管": "成员管理",
     "撤管": "成员管理",
+    "申请头衔": "成员管理",
     "警告": "成员管理",
     "违规": "成员管理",
     "撤警": "成员管理",
@@ -327,6 +330,7 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "清理": "群设置",
     "自动清理": "群设置",
     "入群验证": "群设置",
+    "头衔申请": "群设置",
     "容量": "群设置",
     "入口": "群设置",
     "全局锁群": "群设置",
@@ -374,6 +378,17 @@ def _split_head(value: str) -> tuple[str, str]:
     return match.group(1), (match.group(2) or "").strip()
 
 
+def _match_natural_title_request(value: str) -> str | None:
+    match = re.fullmatch(
+        r"我(?:想)?要\s*(?P<title>.+?)\s*(?:的)?头衔[。.!！]?",
+        value,
+    )
+    if match is None:
+        return None
+    title = match.group("title").strip()
+    return title or None
+
+
 def parse_flat_command(
     text: str,
     *,
@@ -419,6 +434,15 @@ def parse_flat_command(
 
     if chat_group_id not in managed_group_ids:
         return None
+    natural_title = _match_natural_title_request(value)
+    if natural_title is not None:
+        return ParsedCommand(
+            GROUP_SPECS["申请头衔"],
+            natural_title,
+            chat_group_id,
+            None,
+            False,
+        )
     head, arguments = _split_head(value)
     spec = GROUP_SPECS.get(head)
     if spec is None or spec.management_only:

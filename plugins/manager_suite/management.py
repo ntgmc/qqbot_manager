@@ -4,8 +4,10 @@ import asyncio
 import csv
 import json
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from nonebot import logger
 from nonebot.adapters.milky import Bot
@@ -68,6 +70,7 @@ from .utils import format_timestamp
 confirmations = ConfirmationStore()
 llm_client = LLMClient(plugin_config)
 Handler = Callable[[Bot, MessageEvent, CommandContext], Awaitable[str]]
+GROUP_TITLE_MAX_UTF16_UNITS = 6
 
 
 async def send_text(bot: Bot, event: MessageEvent, text: str) -> None:
@@ -88,6 +91,99 @@ def _parse_int(
     if number < minimum or number > maximum:
         raise InputError(f"{name}必须在 {minimum}–{maximum} 之间。", example=example)
     return number
+
+
+def _title_request_condition_text(setting: dict[str, Any] | None) -> str:
+    if setting is None:
+        return "无"
+    conditions: list[str] = []
+    if setting.get("title_request_min_level") is not None:
+        conditions.append(f"群等级 ≥ {int(setting['title_request_min_level'])}")
+    if setting.get("title_request_min_join_days") is not None:
+        conditions.append(f"入群 ≥ {int(setting['title_request_min_join_days'])} 天")
+    if setting.get("title_request_min_streak_days") is not None:
+        conditions.append(f"连续发言 ≥ {int(setting['title_request_min_streak_days'])} 天")
+    return "、".join(conditions) if conditions else "无"
+
+
+def _group_title_utf16_units(title: str) -> int:
+    return len(title.encode("utf-16-le")) // 2
+
+
+def _parse_title_request_settings(
+    arguments: str,
+) -> tuple[bool, int | None, int | None, int | None]:
+    parts = arguments.split()
+    example = "@Bot 头衔申请 开 等级 20 入群 30 连续 7"
+    if not parts or parts[0] not in {"开", "关"}:
+        raise InputError("参数须以“开”或“关”开始。", example=example)
+    if parts[0] == "关":
+        if len(parts) != 1:
+            raise InputError("关闭头衔申请时不接受其他参数。", example="@Bot 头衔申请 关")
+        return False, None, None, None
+    if len(parts) % 2 == 0:
+        raise InputError("活跃度条件必须按“名称 数值”成对填写。", example=example)
+
+    limits = {
+        "等级": (0, 100),
+        "入群": (0, 36_500),
+        "连续": (0, max(0, int(plugin_config.message_retention_days))),
+    }
+    values: dict[str, int | None] = {key: None for key in limits}
+    for index in range(1, len(parts), 2):
+        name = parts[index]
+        if name not in limits:
+            raise InputError(f"不支持的活跃度条件：{name}。", example=example)
+        if values[name] is not None:
+            raise InputError(f"活跃度条件重复：{name}。", example=example)
+        minimum, maximum = limits[name]
+        values[name] = _parse_int(
+            parts[index + 1],
+            name=f"{name}条件",
+            minimum=minimum,
+            maximum=maximum,
+            example=example,
+        )
+    return True, values["等级"], values["入群"], values["连续"]
+
+
+async def _consecutive_speaking_days(
+    *,
+    group_id: int,
+    user_id: int,
+    now: int,
+    include_today: bool = False,
+) -> int:
+    zone = ZoneInfo(plugin_config.timezone)
+    today = datetime.fromtimestamp(now, zone).date()
+    retained_days = max(1, int(plugin_config.message_retention_days))
+    first_date = today - timedelta(days=retained_days - 1)
+    start_time = int(
+        datetime(
+            first_date.year,
+            first_date.month,
+            first_date.day,
+            tzinfo=zone,
+        ).timestamp()
+    )
+    message_times = await store.fetch_member_message_times(
+        group_id=group_id,
+        sender_id=user_id,
+        start_time=start_time,
+        end_time=now,
+    )
+    active_dates = {
+        datetime.fromtimestamp(timestamp, zone).date()
+        for timestamp in message_times
+    }
+    if include_today:
+        active_dates.add(today)
+    streak = 0
+    cursor = today
+    while cursor in active_dates:
+        streak += 1
+        cursor -= timedelta(days=1)
+    return streak
 
 
 async def _split_management_scope(
@@ -895,6 +991,155 @@ async def handle_auto_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext
     )
 
 
+async def handle_title_request_settings(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    group_id = int(ctx.target_group_id)
+    arguments = ctx.command.arguments.strip()
+    current = await store.get_group_setting(group_id)
+    if not arguments:
+        enabled = bool(current and current["title_request_enabled"])
+        return (
+            f"头衔申请：{'开' if enabled else '关'}；"
+            f"条件：{_title_request_condition_text(current)}"
+        )
+
+    enabled, min_level, min_join_days, min_streak_days = (
+        _parse_title_request_settings(arguments)
+    )
+    await _start_write(ctx)
+    await store.set_title_request_setting(
+        group_id=group_id,
+        enabled=enabled,
+        min_level=min_level,
+        min_join_days=min_join_days,
+        min_streak_days=min_streak_days,
+    )
+    await _finish_write(
+        ctx,
+        outcome="success",
+        detail=(
+            f"enabled={int(enabled)};min_level={min_level};"
+            f"min_join_days={min_join_days};min_streak_days={min_streak_days}"
+        ),
+    )
+    if not enabled:
+        return "已关闭头衔申请。"
+    setting = {
+        "title_request_min_level": min_level,
+        "title_request_min_join_days": min_join_days,
+        "title_request_min_streak_days": min_streak_days,
+    }
+    return f"已开启头衔申请；条件：{_title_request_condition_text(setting)}"
+
+
+async def handle_title_request(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    title = ctx.command.arguments.strip()
+    if not title:
+        raise InputError("请填写希望申请的头衔。", example="@Bot 申请头衔 热心群友")
+    if _group_title_utf16_units(title) > GROUP_TITLE_MAX_UTF16_UNITS:
+        raise InputError("申请头衔最多为 6 个汉字或 3 个 emoji。")
+
+    group_id = int(ctx.target_group_id)
+    setting = await store.get_group_setting(group_id)
+    if setting is None or not bool(setting["title_request_enabled"]):
+        raise InputError("本群未开启头衔申请。")
+
+    try:
+        applicant = await bot.get_group_member_info(
+            group_id=group_id,
+            user_id=ctx.actor_id,
+            no_cache=True,
+        )
+    except Exception as error:
+        raise PlatformFailure("无法读取你的实时群成员信息，请稍后重试。") from error
+
+    event_data = getattr(event, "data", None)
+    now = int(getattr(event_data, "time", 0) or time.time())
+    level = int(getattr(applicant, "level", 0) or 0)
+    join_time = int(getattr(applicant, "join_time", 0) or 0)
+    join_days = max(0, (now - join_time) // 86_400) if join_time > 0 else 0
+    streak_days = await _consecutive_speaking_days(
+        group_id=group_id,
+        user_id=ctx.actor_id,
+        now=now,
+        include_today=ctx.chat_group_id == group_id,
+    )
+
+    unmet: list[str] = []
+    min_level = setting["title_request_min_level"]
+    if min_level is not None and level < int(min_level):
+        required = int(min_level)
+        unmet.append(
+            f"群等级还差 {required - level} 级（当前 {level}，需 ≥ {required}）"
+        )
+    min_join_days = setting["title_request_min_join_days"]
+    if min_join_days is not None and join_days < int(min_join_days):
+        required = int(min_join_days)
+        unmet.append(
+            f"入群时间还差 {required - join_days} 天（当前 {join_days} 天，需 ≥ {required} 天）"
+        )
+    min_streak_days = setting["title_request_min_streak_days"]
+    if min_streak_days is not None and streak_days < int(min_streak_days):
+        required = int(min_streak_days)
+        unmet.append(
+            f"连续发言还差 {required - streak_days} 天"
+            f"（当前 {streak_days} 天，需 ≥ {required} 天）"
+        )
+    if unmet:
+        return "暂不满足头衔申请条件：\n" + "\n".join(
+            f"- {condition}" for condition in unmet
+        )
+
+    try:
+        members = await bot.get_group_member_list(group_id=group_id, no_cache=True)
+    except Exception as error:
+        raise PlatformFailure("无法获取群主信息，申请未转发，请稍后重试。") from error
+    owner = next(
+        (member for member in members if str(getattr(member, "role", "")) == "owner"),
+        None,
+    )
+    if owner is None:
+        raise PlatformFailure("未找到群主信息，申请未转发，请稍后重试。")
+
+    try:
+        group = await bot.get_group_info(group_id=group_id, no_cache=True)
+        group_label = f"{group.group_name}（{group_id}）"
+    except Exception:
+        group_label = str(group_id)
+    applicant_name = (
+        str(
+            getattr(applicant, "card", "")
+            or getattr(applicant, "nickname", "")
+        ).strip()
+        or str(ctx.actor_id)
+    )
+    message = (
+        "【群头衔申请】\n"
+        f"群：{group_label}\n"
+        f"申请人：{applicant_name}（{ctx.actor_id}）\n"
+        f"申请头衔：{title}\n"
+        f"当前活跃度：群等级 {level}，入群 {join_days} 天，"
+        f"连续发言 {streak_days} 天\n"
+        f"放行条件：{_title_request_condition_text(setting)}\n"
+        "请群主自行决定是否授予。"
+    )
+    try:
+        await bot.send_private_message(
+            user_id=int(owner.user_id),
+            message=message,
+        )
+    except Exception as error:
+        raise PlatformFailure("私聊群主失败，申请未转发，请稍后重试。") from error
+    return "已将头衔申请私聊转发给群主，请等待群主处理。"
+
+
 async def handle_status(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
     setting = await store.get_group_setting(int(ctx.target_group_id))
@@ -1080,6 +1325,8 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         if setting and setting["cleanup_max_level"] is not None
         else plugin_config.cleanup_max_level_default
     )
+    title_requests_enabled = bool(setting and setting["title_request_enabled"])
+    title_request_conditions = _title_request_condition_text(setting)
     verification = await store.get_verification_setting(int(ctx.target_group_id))
     question_count = await store.count_verification_questions(int(ctx.target_group_id))
     pending_count = await store.count_verification_challenges(int(ctx.target_group_id))
@@ -1091,6 +1338,8 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         f"容量阈值：{threshold if threshold is not None else '自动'}\n"
         f"入口群：{'是' if entry == int(ctx.target_group_id) else '否'}\n"
         f"自动清理：{'开' if auto else '关'}（{days} 天，等级 ≤ {max_level}）\n"
+        f"头衔申请：{'开' if title_requests_enabled else '关'}"
+        f"（条件：{title_request_conditions}）\n"
         f"入群验证：{mode_label}（{int(verification['timeout_seconds']) // 60} 分钟，"
         f"重入{'拒绝' if verification['reject_add_request'] else '允许'}，"
         f"自定义题 {question_count}，待验证 {pending_count}）"
@@ -2429,6 +2678,7 @@ HANDLERS: dict[str, Handler] = {
     "blacklist_add": handle_blacklist_add,
     "set_admin": handle_set_admin,
     "unset_admin": handle_unset_admin,
+    "title_request": handle_title_request,
     "warn": handle_warn,
     "violations": handle_violations,
     "revoke_warning": handle_revoke_warning,
@@ -2439,6 +2689,7 @@ HANDLERS: dict[str, Handler] = {
     "cleanup": handle_cleanup,
     "auto_cleanup": handle_auto_cleanup,
     "join_verification": handle_join_verification,
+    "title_request_settings": handle_title_request_settings,
     "status": handle_status,
     "members": handle_members,
     "scan": handle_scan,
