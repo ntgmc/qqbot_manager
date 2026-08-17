@@ -60,6 +60,7 @@ from plugins.manager_suite.locks import (
 )
 from plugins.manager_suite.management import (
     _member_target,
+    _qq_target,
     confirmations,
     execute_confirmation,
     handle_audit,
@@ -245,6 +246,46 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed.target_group_id, 2101)
         self.assertFalse(parsed.is_management_entry)
 
+    def test_member_commands_accept_compact_numeric_target(self) -> None:
+        parsed = parse_flat_command(
+            "禁言123 10",
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert parsed not in {None, "confirm"}
+        self.assertEqual(parsed.action, "禁言")
+        self.assertEqual(parsed.arguments, "123 10")
+
+        cross_group = parse_flat_command(
+            "二群 禁言123 10",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+            aliases={"二群": 2102},
+        )
+        assert cross_group not in {None, "confirm"}
+        self.assertEqual(cross_group.target_group_id, 2102)
+        self.assertEqual(cross_group.arguments, "123 10")
+
+        blacklist_remove = parse_flat_command(
+            "解黑123",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert blacklist_remove not in {None, "confirm"}
+        self.assertEqual(blacklist_remove.arguments, "123")
+
+        self.assertIsNone(
+            parse_flat_command(
+                "状态123",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101, 2102},
+            )
+        )
+
     def test_title_request_matches_bounded_natural_language(self) -> None:
         cases = {
             "我要热心群友头衔": "热心群友",
@@ -410,8 +451,8 @@ class ParserTests(unittest.TestCase):
         group_members = build_help_text(
             "admin", management_entry=False, topic="成员管理"
         )
-        self.assertIn("@Bot 禁言 <@成员>", group_members)
-        self.assertIn("@Bot 警告 <@成员>", group_members)
+        self.assertIn("@Bot 禁言 <QQ号|@成员>", group_members)
+        self.assertIn("@Bot 警告 <QQ号|@成员>", group_members)
         self.assertNotIn("全局锁群", group_members)
 
         group_prts = build_help_text(
@@ -483,8 +524,33 @@ class ParserTests(unittest.TestCase):
             target_group_id=2101,
             operation_id="OP",
         )
-        user_id, reason = _member_target(ctx, allow_remainder=True, allow_qq=True)
+        user_id, reason = _member_target(ctx, allow_remainder=True)
         self.assertEqual((user_id, reason), (3937762649, "广告"))
+
+    def test_explicit_qq_arguments_accept_one_mention(self) -> None:
+        parsed = parse_flat_command(
+            "解黑",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        assert parsed not in {None, "confirm"}
+        ctx = CommandContext(
+            bot_id=9999,
+            chat_group_id=1000,
+            actor_id=2000,
+            actor_role="super_admin",
+            command=parsed,
+            target_group_id=None,
+            operation_id="OP-MENTION",
+            mentions=(3937762649,),
+        )
+        self.assertEqual(
+            _qq_target(ctx, "", example="@Bot 解黑 <QQ号|@成员>"),
+            3937762649,
+        )
+        with self.assertRaisesRegex(InputError, "只能选择一种"):
+            _qq_target(ctx, "123", example="@Bot 解黑 <QQ号|@成员>")
 
     def test_join_verification_is_group_owner_confirmed_command(self) -> None:
         spec = get_spec("入群验证")
@@ -526,6 +592,51 @@ class ParserTests(unittest.TestCase):
 
 
 class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_target_mention_without_spaces_keeps_numeric_remainder(self) -> None:
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2_101,
+                    "message_seq": 5,
+                    "sender_id": 20,
+                    "time": 1,
+                    "segments": [
+                        {"type": "mention", "data": {"user_id": 99}},
+                        {"type": "text", "data": {"text": "禁言"}},
+                        {"type": "mention", "data": {"user_id": 30}},
+                        {"type": "text", "data": {"text": "10"}},
+                    ],
+                },
+            }
+        )
+
+        bot = SimpleNamespace(self_id="99", send=AsyncMock())
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                manager_commands.permissions,
+                "require_role",
+                new=AsyncMock(return_value="admin"),
+            ),
+            patch.object(
+                manager_commands,
+                "execute_command",
+                new=AsyncMock(return_value="已处理"),
+            ) as execute,
+        ):
+            await manager_commands.handle_admin_command(bot, event, {})
+
+        context = execute.call_args.args[2]
+        self.assertEqual(context.command.arguments, "10")
+        self.assertEqual(context.mentions, (30,))
+
     async def test_group_command_reply_mentions_actor(self) -> None:
         event = GroupMessageEvent.model_validate(
             {
@@ -1739,8 +1850,16 @@ class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
             parameters={"bot_mentioned": True},
         )
 
-    async def test_mute_default_integer_and_zero(self) -> None:
+    async def test_mute_accepts_qq_mention_default_and_zero(self) -> None:
         with patch("plugins.manager_suite.management.store", self.database):
+            text = await handle_mute(
+                self.bot,
+                object(),
+                self.context("禁言", "30 10", operation_id="M0"),
+            )
+            self.assertIn("10分钟", text)
+            self.assertEqual(self.bot.mutes[-1]["user_id"], 30)
+            self.assertEqual(self.bot.mutes[-1]["duration"], 600)
             text = await handle_mute(
                 self.bot, object(), self.context("禁言", "", mentions=(30,), operation_id="M1")
             )

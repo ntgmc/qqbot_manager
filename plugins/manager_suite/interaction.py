@@ -155,18 +155,18 @@ class ConfirmationStore:
 
 
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
-    CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [@成员] <数量>", "撤回回复消息或最近消息"),
-    CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <@成员> [分钟]", "禁言或解禁成员"),
-    CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <@成员>", "踢出成员"),
+    CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [QQ号|@成员] <数量>", "撤回回复消息或最近消息"),
+    CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <QQ号|@成员> [分钟]", "禁言或解禁成员"),
+    CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <QQ号|@成员>", "踢出成员"),
     CommandSpec("拉黑", "group", "super_admin", "qq", True, "blacklist_add", "拉黑 <QQ号|@成员> [原因]", "全局拉黑成员"),
-    CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <@成员>", "设置群管理员"),
-    CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <@成员>", "撤销群管理员"),
+    CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <QQ号|@成员>", "设置群管理员"),
+    CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <QQ号|@成员>", "撤销群管理员"),
     CommandSpec("申请头衔", "group", "member", "none", False, "title_request", "申请头衔 <头衔>", "向群主申请群头衔"),
-    CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <@成员> [原因]", "记录一次违规"),
-    CommandSpec("违规", "group", "admin", "member", False, "violations", "违规 <@成员>", "查询有效违规"),
-    CommandSpec("撤警", "group", "admin", "member", False, "revoke_warning", "撤警 <@成员> [次数|全部]", "撤销有权撤销的警告"),
+    CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <QQ号|@成员> [原因]", "记录一次违规"),
+    CommandSpec("违规", "group", "admin", "member", False, "violations", "违规 <QQ号|@成员>", "查询有效违规"),
+    CommandSpec("撤警", "group", "admin", "member", False, "revoke_warning", "撤警 <QQ号|@成员> [次数|全部]", "撤销有权撤销的警告"),
     CommandSpec("违禁词", "group", "group_owner", "none", False, "forbidden_words", "违禁词 [+|- <词>]", "管理本群违禁词"),
-    CommandSpec("白名单", "group", "group_owner", "flexible", False, "whitelist", "白名单 [+|- <@成员>]", "管理检测白名单"),
+    CommandSpec("白名单", "group", "group_owner", "flexible", False, "whitelist", "白名单 [+|- <QQ号|@成员>]", "管理检测白名单"),
     CommandSpec("锁群", "group", "group_owner", "none", False, "lock_group", "锁群 <分钟>", "定时全员禁言"),
     CommandSpec("解锁群", "group", "group_owner", "none", False, "unlock_group", "解锁群", "解除本群全员禁言"),
     CommandSpec("清理", "group", "group_owner", "none", True, "cleanup", "清理 [未发言天数] [最高等级]", "预览并确认清理"),
@@ -184,7 +184,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("入口", "group", "super_admin", "none", True, "entry_group", "入口", "设置唯一入口群", management_only=True),
     CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量|操作编号]", "查看群审计"),
     CommandSpec("帮助", "group", "admin", "none", False, "help", "帮助 [分类]", "查看群命令帮助"),
-    CommandSpec("解黑", "global", "super_admin", "qq", True, "blacklist_remove", "解黑 [分组] <QQ号>", "移出分组黑名单"),
+    CommandSpec("解黑", "global", "super_admin", "qq", True, "blacklist_remove", "解黑 [分组] <QQ号|@成员>", "移出分组黑名单"),
     CommandSpec("全局问答", "global", "super_admin", "none", False, "global_qa", "全局问答 [分组] [列表|加|改|删 ...]", "管理分组全局问答"),
     CommandSpec("全局违禁词", "global", "super_admin", "none", False, "global_forbidden_words", "全局违禁词 [分组] [+|- <词>]", "管理分组统一违禁词"),
     CommandSpec("全局同步", "global", "super_admin", "none", False, "global_sync", "全局同步 [分组] [开|关]", "管理分组违禁词同步"),
@@ -200,8 +200,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("清空黑名单", "global", "owner", "none", True, "blacklist_clear", "清空黑名单 [分组]", "清空分组黑名单"),
     CommandSpec("群别名", "global", "super_admin", "none", True, "group_alias", "群别名 [<群号> <别名>|删 <群号>]", "管理群别名"),
     CommandSpec("管理分组", "global", "super_admin", "none", False, "management_groups", "管理分组 [主分组 [名称]|新建 <名称>|删除 <名称>|加群 <名称> <群>|移群 <群>]", "管理项目分组及群归属"),
-    CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号>]", "管理动态超管"),
-    CommandSpec("屏蔽对象", "global", "super_admin", "none", True, "response_blocked_users", "屏蔽对象 [加|删 <QQ号>]", "管理全局响应屏蔽对象"),
+    CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号|@成员>]", "管理动态超管"),
+    CommandSpec("屏蔽对象", "global", "super_admin", "none", True, "response_blocked_users", "屏蔽对象 [加|删 <QQ号|@成员>]", "管理全局响应屏蔽对象"),
     CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量|操作编号]", "查看全局审计"),
     CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类]", "查看可用命令"),
 )
@@ -380,6 +380,28 @@ def _split_head(value: str) -> tuple[str, str]:
     return match.group(1), (match.group(2) or "").strip()
 
 
+def _match_command(
+    value: str,
+    specs: dict[str, CommandSpec],
+) -> tuple[CommandSpec | None, str]:
+    head, arguments = _split_head(value)
+    spec = specs.get(head)
+    if spec is not None:
+        return spec, arguments
+
+    candidates = [
+        candidate
+        for word, candidate in specs.items()
+        if candidate.target_type in {"member", "qq"}
+        and value.startswith(word)
+        and value[len(word) : len(word) + 1].isdecimal()
+    ]
+    if not candidates:
+        return None, ""
+    spec = max(candidates, key=lambda candidate: len(candidate.word))
+    return spec, value[len(spec.word) :].strip()
+
+
 def _match_natural_title_request(value: str) -> str | None:
     match = re.fullmatch(
         r"我(?:想)?要\s*(?P<title>.+?)\s*(?:的)?头衔[。.!！]?",
@@ -411,13 +433,12 @@ def parse_flat_command(
 
     if is_private or chat_group_id == management_group_id:
         head, arguments = _split_head(value)
-        global_spec = GLOBAL_SPECS.get(head)
+        global_spec, global_arguments = _match_command(value, GLOBAL_SPECS)
         if global_spec is not None:
-            return ParsedCommand(global_spec, arguments, None, None, True)
+            return ParsedCommand(global_spec, global_arguments, None, None, True)
 
         group_token = head
-        remainder_head, remainder = _split_head(arguments)
-        spec = GROUP_SPECS.get(remainder_head)
+        spec, remainder = _match_command(arguments, GROUP_SPECS)
         if spec is None:
             return None
         if group_token.isdecimal():
@@ -445,8 +466,7 @@ def parse_flat_command(
             None,
             False,
         )
-    head, arguments = _split_head(value)
-    spec = GROUP_SPECS.get(head)
+    spec, arguments = _match_command(value, GROUP_SPECS)
     if spec is None or spec.management_only:
         return None
     return ParsedCommand(spec, arguments, chat_group_id, None, False)

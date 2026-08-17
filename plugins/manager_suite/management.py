@@ -259,35 +259,49 @@ def _member_target(
     ctx: CommandContext,
     *,
     allow_remainder: bool,
-    allow_qq: bool = False,
 ) -> tuple[int, str]:
     arguments = ctx.command.arguments.strip()
-    if ctx.command.is_management_entry:
-        if ctx.mentions:
-            raise InputError("管理群跨群成员操作必须使用 QQ 号。")
-        head, separator, remainder = arguments.partition(" ")
-        if not head.isdecimal():
-            raise InputError(
-                "缺少目标 QQ 号。",
-                example=f"@Bot <群> {ctx.command.spec.usage.replace('<@成员>', '<QQ号>')}",
-            )
-        if not allow_remainder and remainder.strip():
-            raise InputError("此命令不接受额外参数。")
-        return int(head), remainder.strip() if separator else ""
-    if allow_qq and arguments:
-        head, separator, remainder = arguments.partition(" ")
-        if head.isdecimal():
-            if not allow_remainder and remainder.strip():
-                raise InputError("此命令不接受额外参数。")
-            return int(head), remainder.strip() if separator else ""
-    if len(ctx.mentions) != 1:
+    if len(ctx.mentions) > 1:
         raise InputError(
-            "必须且只能 @ 一名目标成员。",
+            "必须且只能指定一名目标成员。",
             example=f"@Bot {ctx.command.spec.usage}",
         )
-    if not allow_remainder and arguments:
+    if ctx.mentions:
+        if not allow_remainder and arguments:
+            raise InputError("此命令不接受额外参数。")
+        return ctx.mentions[0], arguments
+
+    head, separator, remainder = arguments.partition(" ")
+    if not head.isdecimal():
+        prefix = "@Bot <群> " if ctx.command.is_management_entry else "@Bot "
+        raise InputError(
+            "缺少目标 QQ 号或 @成员。",
+            example=f"{prefix}{ctx.command.spec.usage}",
+        )
+    if not allow_remainder and remainder.strip():
         raise InputError("此命令不接受额外参数。")
-    return ctx.mentions[0], arguments
+    return int(head), remainder.strip() if separator else ""
+
+
+def _qq_target(
+    ctx: CommandContext,
+    value: str,
+    *,
+    example: str,
+) -> int:
+    if len(ctx.mentions) > 1:
+        raise InputError("必须且只能指定一个 QQ 号或 @成员。", example=example)
+    if ctx.mentions:
+        if value.strip():
+            raise InputError("QQ 号和 @成员只能选择一种。", example=example)
+        return ctx.mentions[0]
+    return _parse_int(
+        value.strip(),
+        name="QQ号",
+        minimum=1,
+        maximum=9_223_372_036_854_775_807,
+        example=example,
+    )
 
 
 async def _validate_target(
@@ -557,20 +571,33 @@ async def handle_recall(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     target_user_id: int | None = None
     if ctx.command.is_management_entry:
         parts = arguments.split()
-        if len(parts) == 1:
+        if len(ctx.mentions) > 1:
+            raise InputError("批量撤回最多指定一名成员。")
+        if ctx.mentions:
+            if len(parts) != 1:
+                raise InputError("批量撤回格式无效。", example="@Bot <群> 撤回 [QQ号|@成员] <数量>")
+            target_user_id = ctx.mentions[0]
+            count_text = parts[0]
+        elif len(parts) == 1:
             count_text = parts[0]
         elif len(parts) == 2 and parts[0].isdecimal():
             target_user_id = int(parts[0])
             count_text = parts[1]
         else:
-            raise InputError("批量撤回格式无效。", example="@Bot <群> 撤回 [QQ号] <数量>")
-        if ctx.mentions:
-            raise InputError("管理群跨群撤回必须使用 QQ 号。")
+            raise InputError("批量撤回格式无效。", example="@Bot <群> 撤回 [QQ号|@成员] <数量>")
     else:
         if len(ctx.mentions) > 1:
             raise InputError("批量撤回最多指定一名成员。")
-        target_user_id = ctx.mentions[0] if ctx.mentions else None
-        count_text = arguments
+        if ctx.mentions:
+            target_user_id = ctx.mentions[0]
+            count_text = arguments
+        else:
+            parts = arguments.split()
+            if len(parts) == 2 and parts[0].isdecimal():
+                target_user_id = int(parts[0])
+                count_text = parts[1]
+            else:
+                count_text = arguments
     count = _parse_int(
         count_text,
         name="撤回数量",
@@ -687,7 +714,7 @@ async def handle_kick(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
 
 
 async def handle_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    user_id, reason = _member_target(ctx, allow_remainder=True, allow_qq=True)
+    user_id, reason = _member_target(ctx, allow_remainder=True)
     await _validate_blacklist_target(bot, ctx, user_id)
     management_group_id = await store.management_group_for_group(
         int(ctx.target_group_id)
@@ -872,15 +899,13 @@ async def handle_whitelist(bot: Bot, event: MessageEvent, ctx: CommandContext) -
         return "检测白名单：" + ("、".join(str(row["user_id"]) for row in rows) or "无")
     operator, separator, remainder = value.partition(" ")
     if operator not in {"+", "-"}:
-        raise InputError("白名单格式无效。", example="@Bot 白名单 + @成员")
-    if ctx.command.is_management_entry:
-        if not separator or not remainder.isdecimal() or ctx.mentions:
-            raise InputError("管理群白名单命令必须使用 QQ 号。", example="@Bot <群> 白名单 + <QQ号>")
-        user_id = int(remainder)
-    else:
-        if len(ctx.mentions) != 1 or remainder:
-            raise InputError("必须且只能 @ 一名成员。", example="@Bot 白名单 + @成员")
-        user_id = ctx.mentions[0]
+        raise InputError("白名单格式无效。", example="@Bot 白名单 + <QQ号|@成员>")
+    prefix = "@Bot <群>" if ctx.command.is_management_entry else "@Bot"
+    user_id = _qq_target(
+        ctx,
+        remainder if separator else "",
+        example=f"{prefix} 白名单 + <QQ号|@成员>",
+    )
     await _validate_target(bot, ctx, user_id)
     await _start_write(ctx)
     if operator == "+":
@@ -1879,7 +1904,11 @@ async def handle_blacklist_remove(bot: Bot, event: MessageEvent, ctx: CommandCon
     management_group, value = await _split_management_scope(
         ctx.command.arguments
     )
-    user_id = _parse_int(value, name="QQ号", minimum=1, maximum=9_223_372_036_854_775_807, example="@Bot 解黑 123456789")
+    user_id = _qq_target(
+        ctx,
+        value,
+        example="@Bot 解黑 <QQ号|@成员>",
+    )
     ctx.target_user_id = user_id
     return await _save_draft(
         ctx,
@@ -2395,7 +2424,7 @@ async def handle_group_alias(bot: Bot, event: MessageEvent, ctx: CommandContext)
 
 async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     parts = ctx.command.arguments.split()
-    if not parts:
+    if not parts and not ctx.mentions:
         database_ids = {int(row["user_id"]) for row in await store.list_super_admins()}
         baseline = {int(user_id) for user_id in plugin_config.super_admin_user_ids}
         effective = sorted(baseline | database_ids)
@@ -2408,9 +2437,13 @@ async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext
         from .interaction import PermissionDenied
 
         raise PermissionDenied("只有主人可以增删数据库超管。")
-    if len(parts) != 2 or parts[0] not in {"加", "删"} or not parts[1].isdecimal():
-        raise InputError("超管格式无效。", example="@Bot 超管 加 <QQ号>")
-    user_id = int(parts[1])
+    if len(parts) not in {1, 2} or not parts or parts[0] not in {"加", "删"}:
+        raise InputError("超管格式无效。", example="@Bot 超管 加 <QQ号|@成员>")
+    user_id = _qq_target(
+        ctx,
+        parts[1] if len(parts) == 2 else "",
+        example="@Bot 超管 加 <QQ号|@成员>",
+    )
     ctx.target_user_id = user_id
     if user_id == int(plugin_config.owner_user_id):
         raise InputError("不能修改主人身份。")
@@ -2431,24 +2464,27 @@ async def handle_response_blocked_users(
     ctx: CommandContext,
 ) -> str:
     parts = ctx.command.arguments.split()
-    if not parts:
+    if not parts and not ctx.mentions:
         user_ids = await response_blocks.user_ids()
         return (
             "响应屏蔽对象："
             f"{'、'.join(map(str, user_ids)) if user_ids else '无'}"
         )
     if (
-        len(parts) != 2
+        len(parts) not in {1, 2}
+        or not parts
         or parts[0] not in {"加", "删"}
-        or not parts[1].isdecimal()
-        or int(parts[1]) <= 0
     ):
         raise InputError(
             "屏蔽对象格式无效。",
-            example="@Bot 屏蔽对象 加 <QQ号>",
+            example="@Bot 屏蔽对象 加 <QQ号|@成员>",
         )
 
-    user_id = int(parts[1])
+    user_id = _qq_target(
+        ctx,
+        parts[1] if len(parts) == 2 else "",
+        example="@Bot 屏蔽对象 加 <QQ号|@成员>",
+    )
     ctx.target_user_id = user_id
     if parts[0] == "加":
         if user_id == int(plugin_config.owner_user_id):

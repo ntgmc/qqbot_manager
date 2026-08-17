@@ -100,7 +100,7 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed.spec.minimum_role, "super_admin")
         self.assertTrue(parsed.spec.confirmation)
         self.assertIn(
-            "屏蔽对象 [加|删 <QQ号>]",
+            "屏蔽对象 [加|删 <QQ号|@成员>]",
             build_help_text("owner", management_entry=True, topic="全局管理"),
         )
 
