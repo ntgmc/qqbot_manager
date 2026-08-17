@@ -201,6 +201,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("群别名", "global", "super_admin", "none", True, "group_alias", "群别名 [<群号> <别名>|删 <群号>]", "管理群别名"),
     CommandSpec("管理分组", "global", "super_admin", "none", False, "management_groups", "管理分组 [主分组 [名称]|新建 <名称>|删除 <名称>|加群 <名称> <群>|移群 <群>]", "管理项目分组及群归属"),
     CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号>]", "管理动态超管"),
+    CommandSpec("屏蔽对象", "global", "super_admin", "none", True, "response_blocked_users", "屏蔽对象 [加|删 <QQ号>]", "管理全局响应屏蔽对象"),
     CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量|操作编号]", "查看全局审计"),
     CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类]", "查看可用命令"),
 )
@@ -361,6 +362,7 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "群别名": "全局管理",
     "管理分组": "全局管理",
     "超管": "全局管理",
+    "屏蔽对象": "全局管理",
     "帮助": "系统",
 }
 

@@ -12,6 +12,7 @@ from nonebot.adapters.milky.message import MessageSegment
 
 from .config import Config
 from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.response_blocks import response_blocks
 
 
 plugin_config = get_plugin_config(Config)
@@ -63,6 +64,8 @@ async def get_management_group_mention_ids(
 async def handle_call_admin(bot: Bot, event: MessageEvent) -> None:
     """Forward a group member's management call to the management group."""
 
+    if not await response_blocks.allows_response(bot, event):
+        return
     if event.is_private or not event.to_me:
         return
 

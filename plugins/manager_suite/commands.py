@@ -19,6 +19,7 @@ from .interaction import (
 )
 from .management import confirmations, execute_command, execute_confirmation
 from .permissions import permissions
+from .response_blocks import response_blocks
 from .utils import build_group_user_reply
 
 
@@ -117,6 +118,8 @@ async def handle_admin_command(
     bot: Bot, event: MessageEvent, state: T_State
 ) -> None:
     if not isinstance(event, (GroupMessageEvent, FriendMessageEvent)):
+        return
+    if not await response_blocks.allows_response(bot, event):
         return
     is_private = isinstance(event, FriendMessageEvent)
     chat_scope_id = _chat_scope_id(event)

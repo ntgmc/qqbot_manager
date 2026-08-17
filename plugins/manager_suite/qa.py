@@ -19,6 +19,7 @@ from nonebot.adapters.milky.message import Message, MessageSegment
 from .database import plugin_config, store
 from .interaction import InputError, PlatformFailure, role_allows
 from .permissions import permissions
+from .response_blocks import response_blocks
 from .utils import build_group_user_reply
 
 
@@ -318,6 +319,8 @@ qa_trigger = on_type(GroupMessageEvent, priority=7, block=False)
 
 @qa_trigger.handle()
 async def handle_qa_trigger(bot: Bot, event: GroupMessageEvent) -> None:
+    if not await response_blocks.allows_response(bot, event):
+        return
     group_id = int(event.data.peer_id)
     if group_id not in {int(value) for value in plugin_config.managed_group_ids}:
         return

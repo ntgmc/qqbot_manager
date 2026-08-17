@@ -20,6 +20,7 @@ MIGRATION_V5 = "0005_management_groups"
 MIGRATION_V7 = "0007_question_answers"
 MIGRATION_V8 = "0008_primary_management_group"
 MIGRATION_V9 = "0009_title_requests"
+MIGRATION_V10 = "0010_response_blocked_users"
 DEFAULT_MANAGEMENT_GROUP_ID = 1
 DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
@@ -116,6 +117,10 @@ class Database:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V9, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V10, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -439,6 +444,15 @@ class Database:
             VALUES (1, ?)
             """,
             (int(time.time()),),
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS response_blocked_users (
+                user_id INTEGER PRIMARY KEY,
+                added_by INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
         )
 
     @staticmethod
@@ -1534,6 +1548,39 @@ class Database:
 
     async def remove_super_admin(self, user_id: int) -> bool:
         return await self._delete_by_key("super_admins", "user_id", user_id)
+
+    async def list_response_blocked_users(self) -> list[dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    "SELECT * FROM response_blocked_users ORDER BY user_id"
+                ).fetchall()
+            ]
+
+        return await self._read(select)
+
+    async def add_response_blocked_user(self, user_id: int, added_by: int) -> bool:
+        def insert(connection: sqlite3.Connection) -> bool:
+            cursor = connection.execute(
+                """
+                INSERT OR IGNORE INTO response_blocked_users(user_id, added_by, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, added_by, int(time.time())),
+            )
+            return cursor.rowcount == 1
+
+        return await self._write(insert)
+
+    async def remove_response_blocked_user(self, user_id: int) -> bool:
+        def delete(connection: sqlite3.Connection) -> bool:
+            return connection.execute(
+                "DELETE FROM response_blocked_users WHERE user_id = ?",
+                (user_id,),
+            ).rowcount == 1
+
+        return await self._write(delete)
 
     async def list_group_aliases(self) -> list[dict[str, Any]]:
         return await self._list_table("group_aliases", "group_id")
@@ -2832,6 +2879,7 @@ class Database:
             "management_groups", "management_group_members",
             "management_group_blacklist", "management_group_forbidden_words",
             "qa_entries", "qa_group_settings",
+            "response_blocked_users",
         )
 
         def select(connection: sqlite3.Connection) -> dict[str, int]:

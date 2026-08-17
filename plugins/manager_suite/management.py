@@ -64,6 +64,7 @@ from .qa import (
     validate_qa_payload,
 )
 from .report_renderer import render_markdown_to_png
+from .response_blocks import response_blocks
 from .utils import format_timestamp
 
 
@@ -446,6 +447,8 @@ async def execute_confirmation(
         "group_alias_delete": "super_admin",
         "super_admin_add": "owner",
         "super_admin_delete": "owner",
+        "response_block_add": "super_admin",
+        "response_block_remove": "super_admin",
         "global_lock": "super_admin",
         "blacklist_clear": "owner",
         "join_verification_update": "group_owner",
@@ -2422,6 +2425,48 @@ async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext
     )
 
 
+async def handle_response_blocked_users(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    parts = ctx.command.arguments.split()
+    if not parts:
+        user_ids = await response_blocks.user_ids()
+        return (
+            "响应屏蔽对象："
+            f"{'、'.join(map(str, user_ids)) if user_ids else '无'}"
+        )
+    if (
+        len(parts) != 2
+        or parts[0] not in {"加", "删"}
+        or not parts[1].isdecimal()
+        or int(parts[1]) <= 0
+    ):
+        raise InputError(
+            "屏蔽对象格式无效。",
+            example="@Bot 屏蔽对象 加 <QQ号>",
+        )
+
+    user_id = int(parts[1])
+    ctx.target_user_id = user_id
+    if parts[0] == "加":
+        if user_id == int(plugin_config.owner_user_id):
+            raise InputError("不能屏蔽主人。")
+        if user_id == ctx.actor_id:
+            raise InputError("不能屏蔽自己。")
+        if user_id == int(bot.self_id):
+            raise InputError("不能屏蔽当前 Bot。")
+
+    action = "response_block_add" if parts[0] == "加" else "response_block_remove"
+    return await _save_draft(
+        ctx,
+        action=action,
+        payload={"command": ctx.command, "user_id": user_id},
+        prompt=f"将{parts[0]}响应屏蔽对象 {user_id}",
+    )
+
+
 async def confirm_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     user_id = int(ctx.target_user_id)
     await _validate_target(bot, ctx, user_id)
@@ -2646,6 +2691,43 @@ async def confirm_super_admin_delete(bot: Bot, event: MessageEvent, ctx: Command
     return f"已删除数据库超管：{user_id}" if deleted else f"{user_id} 不是数据库增补超管"
 
 
+async def confirm_response_block_add(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    user_id = int(ctx.parameters["user_id"])
+    if user_id == int(plugin_config.owner_user_id):
+        raise InputError("不能屏蔽主人。")
+    if user_id == ctx.actor_id:
+        raise InputError("不能屏蔽自己。")
+    if user_id == int(bot.self_id):
+        raise InputError("不能屏蔽当前 Bot。")
+
+    await _start_write(ctx, "response_block_add")
+    added = await store.add_response_blocked_user(user_id, ctx.actor_id)
+    await response_blocks.refresh()
+    await _finish_write(ctx, outcome="success", detail=f"added={added}")
+    if added:
+        return f"已添加响应屏蔽对象：{user_id}"
+    return f"响应屏蔽对象已存在：{user_id}"
+
+
+async def confirm_response_block_remove(
+    bot: Bot,
+    event: MessageEvent,
+    ctx: CommandContext,
+) -> str:
+    user_id = int(ctx.parameters["user_id"])
+    await _start_write(ctx, "response_block_remove")
+    removed = await store.remove_response_blocked_user(user_id)
+    await response_blocks.refresh()
+    await _finish_write(ctx, outcome="success", detail=f"removed={removed}")
+    if removed:
+        return f"已移除响应屏蔽对象：{user_id}"
+    return f"响应屏蔽对象不存在：{user_id}"
+
+
 async def confirm_global_lock(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     management_group_id = int(ctx.parameters["management_group_id"])
     management_group_name = str(ctx.parameters["management_group_name"])
@@ -2718,6 +2800,7 @@ HANDLERS: dict[str, Handler] = {
     "blacklist_clear": handle_blacklist_clear,
     "group_alias": handle_group_alias,
     "super_admins": handle_super_admins,
+    "response_blocked_users": handle_response_blocked_users,
 }
 
 CONFIRM_HANDLERS: dict[str, Handler] = {
@@ -2733,6 +2816,8 @@ CONFIRM_HANDLERS: dict[str, Handler] = {
     "group_alias_delete": confirm_group_alias_delete,
     "super_admin_add": confirm_super_admin_add,
     "super_admin_delete": confirm_super_admin_delete,
+    "response_block_add": confirm_response_block_add,
+    "response_block_remove": confirm_response_block_remove,
     "global_lock": confirm_global_lock,
     "blacklist_clear": confirm_blacklist_clear,
 }

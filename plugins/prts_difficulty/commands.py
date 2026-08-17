@@ -15,6 +15,7 @@ from nonebot.typing import T_State
 
 from plugins.manager_suite.database import plugin_config as manager_config
 from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.response_blocks import response_blocks
 
 from .models import OperatorScore, StageScore, SyncStatus
 from .runtime import get_service, plugin_config
@@ -129,6 +130,8 @@ async def prts_command_rule(
     state: T_State,
 ) -> bool:
     if not isinstance(event, (GroupMessageEvent, FriendMessageEvent)):
+        return False
+    if not await response_blocks.allows_response(bot, event):
         return False
 
     plaintext = event.get_plaintext()

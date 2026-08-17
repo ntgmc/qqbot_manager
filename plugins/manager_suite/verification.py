@@ -27,6 +27,7 @@ from .database import plugin_config, store
 from .interaction import InputError, ManagementError, new_operation_id
 from .notifications import send_owner_alert
 from .permissions import permissions, target_group_ids
+from .response_blocks import response_blocks
 
 
 VerificationMode = Literal["off", "group", "private"]
@@ -639,6 +640,8 @@ member_decrease = on_type(GroupMemberDecreaseEvent, priority=2, block=False)
 async def handle_group_verification_answer(
     bot: Bot, event: GroupMessageEvent, state: T_State
 ) -> None:
+    if not await response_blocks.allows_response(bot, event):
+        return
     group_id = int(event.data.peer_id)
     user_id = int(event.data.sender_id)
     challenge = await store.find_verification_challenge(
@@ -821,6 +824,8 @@ async def handle_private_verification_message(
     event: MessageEvent,
     state: T_State,
 ) -> None:
+    if not await response_blocks.allows_response(bot, event):
+        return
     text = event.get_plaintext().strip()
     if await _handle_question_command(bot, event, text):
         return
