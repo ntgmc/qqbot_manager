@@ -8,7 +8,6 @@ from nonebot.adapters.milky.event import (
     GroupMessageEvent,
     MessageEvent,
 )
-
 from .database import plugin_config, store
 from .interaction import (
     CommandContext,
@@ -20,6 +19,7 @@ from .interaction import (
 )
 from .management import confirmations, execute_command, execute_confirmation
 from .permissions import permissions
+from .utils import build_group_user_reply
 
 
 admin_commands = on_message(priority=8, block=False)
@@ -57,6 +57,19 @@ def _chat_scope_id(event: MessageEvent) -> int:
     # Friend peer IDs are user IDs, which can numerically overlap with a group
     # ID. A negative value keeps private and group confirmation drafts apart.
     return -peer_id if isinstance(event, FriendMessageEvent) else peer_id
+
+
+async def _send_command_reply(
+    bot: Bot,
+    event: MessageEvent,
+    *,
+    user_id: int,
+    message: str,
+) -> None:
+    if isinstance(event, GroupMessageEvent):
+        await bot.send(event, build_group_user_reply(user_id, message))
+        return
+    await bot.send(event, message)
 
 
 async def _audit_error(
@@ -163,7 +176,12 @@ async def handle_admin_command(
                 group_id=None if is_private else chat_group_id,
             ):
                 return
-            await bot.send(event, "命令未识别。示例：@Bot 帮助")
+            await _send_command_reply(
+                bot,
+                event,
+                user_id=actor_id,
+                message="命令未识别。示例：@Bot 帮助",
+            )
             return
         if parsed_value == "confirm":
             draft = confirmations.pop(
@@ -178,10 +196,20 @@ async def handle_admin_command(
                     target_group_id=None,
                     outcome="confirmation_expired",
                 )
-                await bot.send(event, "没有可确认的操作，或确认已超过 120 秒")
+                await _send_command_reply(
+                    bot,
+                    event,
+                    user_id=actor_id,
+                    message="没有可确认的操作，或确认已超过 120 秒",
+                )
                 return
             result = await execute_confirmation(bot, event, draft)
-            await bot.send(event, result)
+            await _send_command_reply(
+                bot,
+                event,
+                user_id=actor_id,
+                message=result,
+            )
             return
 
         parsed = parsed_value
@@ -216,7 +244,12 @@ async def handle_admin_command(
             },
         )
         result = await execute_command(bot, event, ctx)
-        await bot.send(event, result)
+        await _send_command_reply(
+            bot,
+            event,
+            user_id=actor_id,
+            message=result,
+        )
         logger.info(
             "管理命令执行成功：operation_id={}, action={}",
             operation_id,
@@ -234,7 +267,12 @@ async def handle_admin_command(
             already_started=bool(ctx and ctx.parameters.get("audit_started")),
         )
         suffix = f" 示例：{error.example}" if error.example else ""
-        await bot.send(event, f"{error}{suffix}")
+        await _send_command_reply(
+            bot,
+            event,
+            user_id=actor_id,
+            message=f"{error}{suffix}",
+        )
     except Exception:
         logger.exception(
             "V3 管理命令执行失败：actor_id={}, operation_id={}",
@@ -253,4 +291,9 @@ async def handle_admin_command(
             target_user_id=ctx.target_user_id if ctx is not None else None,
             already_started=bool(ctx and ctx.parameters.get("audit_started")),
         )
-        await bot.send(event, f"系统处理失败；操作编号 {operation_id}")
+        await _send_command_reply(
+            bot,
+            event,
+            user_id=actor_id,
+            message=f"系统处理失败；操作编号 {operation_id}",
+        )

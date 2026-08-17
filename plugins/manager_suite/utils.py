@@ -6,6 +6,8 @@ from datetime import datetime
 from typing import Any, Iterable
 from zoneinfo import ZoneInfo
 
+from nonebot.adapters.milky.message import Message, MessageSegment
+
 
 RANGE_PATTERN = re.compile(
     r"^(?P<group_id>\d+)\s+(?P<start>.+?)\s+(?:至|到|~)\s+(?P<end>.+?)$"
@@ -103,3 +105,20 @@ def compact_text(text: str, limit: int = 160) -> str:
     if len(value) <= limit:
         return value
     return f"{value[:limit]}……"
+
+
+def build_group_user_reply(
+    user_id: int,
+    message: str | Message,
+) -> Message:
+    reply = Message(
+        [
+            MessageSegment.mention(user_id),
+            MessageSegment.text(" "),
+        ]
+    )
+    if isinstance(message, Message):
+        reply.extend(message)
+    else:
+        reply.append(MessageSegment.text(message))
+    return reply

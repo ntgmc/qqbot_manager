@@ -271,7 +271,14 @@ class QATriggerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.sent, [])
             await handle_qa_trigger(bot, make_event(with_mention=True))
         self.assertEqual(len(bot.sent), 1)
-        self.assertEqual(str(bot.sent[0]), "单群答案")
+        self.assertEqual(
+            [(segment.type, segment.data) for segment in bot.sent[0]],
+            [
+                ("mention", {"user_id": 3000}),
+                ("text", {"text": " "}),
+                ("text", {"text": "单群答案"}),
+            ],
+        )
 
 
 class QADatabaseTests(unittest.IsolatedAsyncioTestCase):

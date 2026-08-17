@@ -19,6 +19,7 @@ from nonebot.adapters.milky.message import Message, MessageSegment
 from .database import plugin_config, store
 from .interaction import InputError, PlatformFailure, role_allows
 from .permissions import permissions
+from .utils import build_group_user_reply
 
 
 MATCH_MODES = {"精确": "exact", "模糊": "fuzzy", "正则": "regex"}
@@ -354,13 +355,19 @@ async def handle_qa_trigger(bot: Bot, event: GroupMessageEvent) -> None:
         if not allowed:
             restricted_message = str(setting.get("restricted_message", "")).strip()
             if restricted_message:
-                await bot.send(event, restricted_message)
+                await bot.send(
+                    event,
+                    build_group_user_reply(int(event.get_user_id()), restricted_message),
+                )
             return
 
         answer = build_qa_message(entry)
         if not answer:
             return
-        await bot.send(event, answer)
+        await bot.send(
+            event,
+            build_group_user_reply(int(event.get_user_id()), answer),
+        )
     except Exception:
         logger.exception(
             "问答触发失败：group_id={}, message_seq={}",

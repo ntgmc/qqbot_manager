@@ -523,6 +523,63 @@ class ParserTests(unittest.TestCase):
 
 
 class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_group_command_reply_mentions_actor(self) -> None:
+        event = GroupMessageEvent.model_validate(
+            {
+                "time": 1,
+                "self_id": 99,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2_101,
+                    "message_seq": 6,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        {"type": "mention", "data": {"user_id": 99}},
+                        {"type": "text", "data": {"text": "状态"}},
+                    ],
+                },
+            }
+        )
+
+        class GroupBot:
+            self_id = "99"
+
+            def __init__(self) -> None:
+                self.sent: list[object] = []
+
+            async def send(self, _event, message) -> None:
+                self.sent.append(message)
+
+        bot = GroupBot()
+        with (
+            patch.object(
+                manager_commands.permissions,
+                "alias_map",
+                new=AsyncMock(return_value={}),
+            ),
+            patch.object(
+                manager_commands.permissions,
+                "require_role",
+                new=AsyncMock(return_value="member"),
+            ),
+            patch.object(
+                manager_commands,
+                "execute_command",
+                new=AsyncMock(return_value="已处理"),
+            ),
+        ):
+            await manager_commands.handle_admin_command(bot, event, {})
+
+        self.assertEqual(
+            [(segment.type, segment.data) for segment in bot.sent[0]],
+            [
+                ("mention", {"user_id": 30}),
+                ("text", {"text": " "}),
+                ("text", {"text": "已处理"}),
+            ],
+        )
+
     async def test_private_message_dispatches_without_mention(self) -> None:
         event = FriendMessageEvent.model_validate(
             {
@@ -770,7 +827,14 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             await manager_commands.handle_admin_command(bot, event, {})
-        self.assertEqual(bot.sent, ["命令未识别。示例：@Bot 帮助"])
+        self.assertEqual(
+            [(segment.type, segment.data) for segment in bot.sent[0]],
+            [
+                ("mention", {"user_id": 20}),
+                ("text", {"text": " "}),
+                ("text", {"text": "命令未识别。示例：@Bot 帮助"}),
+            ],
+        )
 
 class PermissionHintCacheTests(unittest.IsolatedAsyncioTestCase):
     async def test_hint_cache_reuses_role_result(self) -> None:
