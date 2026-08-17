@@ -29,6 +29,7 @@ from .permissions import permissions, target_group_ids
 
 VerificationMode = Literal["off", "group", "private"]
 ACTIVE_STATES = ("initializing", "pending", "passing", "timing_out", "cancelling")
+EASTER_EGG_CHANCE_PER_10K = 325
 _last_alert_at = 0.0
 
 
@@ -61,7 +62,27 @@ def generate_arithmetic_question() -> VerificationQuestion:
     return VerificationQuestion(prompt, (hash_verification_answer(str(answer)),))
 
 
+def generate_325_easter_egg_question() -> VerificationQuestion:
+    prompt = (
+        "所以325是什么意思🤔，难道是出自明日方舟 UP 主魔法ZC目录\n"
+        "2024年3月11日的直播，彼时由龙哥哥今天又鸽了主办的\n"
+        "明日方舟集成战略民间赛事仙术杯第五届正在如火如荼地展开中，\n"
+        "本届仙术杯采取团队赛的形式，ZC 代表冠军厨小队的第二位出战，\n"
+        "使用科学分队焰影苇草开，但由于临场过于紧张、运气 Maybe\n"
+        "和肉鸽基础不够扎实等原因，在第三层关底“利刃所指”暴毙，\n"
+        "局内结算325分吗？\n\n"
+        "请回答：是"
+    )
+    answers = ("是", "是的", "对", "没错", "yes", "325")
+    return VerificationQuestion(
+        prompt,
+        tuple(hash_verification_answer(answer) for answer in answers),
+    )
+
+
 async def choose_verification_question(group_id: int) -> VerificationQuestion:
+    if secrets.randbelow(10_000) < EASTER_EGG_CHANCE_PER_10K:
+        return generate_325_easter_egg_question()
     rows = await store.list_verification_questions(group_id)
     if not rows:
         return generate_arithmetic_question()

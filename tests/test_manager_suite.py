@@ -102,6 +102,8 @@ from plugins.manager_suite.permissions import (
 )
 from plugins.manager_suite.verification import (
     cancel_group_verifications,
+    choose_verification_question,
+    generate_325_easter_egg_question,
     generate_arithmetic_question,
     handle_group_verification_answer,
     handle_private_verification_message,
@@ -2238,6 +2240,14 @@ class VerificationFunctionTests(unittest.TestCase):
             self.assertGreaterEqual(expected, 0)
             self.assertIn(hash_verification_answer(str(expected)), question.answer_hashes)
 
+    def test_325_easter_egg_question_accepts_reviewed_answers(self) -> None:
+        question = generate_325_easter_egg_question()
+        self.assertIn("所以325是什么意思", question.prompt)
+        self.assertIn("2024年3月11日", question.prompt)
+        self.assertIn("局内结算325分吗", question.prompt)
+        for answer in ("是", "是的", "对", "没错", "yes", "325"):
+            self.assertIn(hash_verification_answer(answer), question.answer_hashes)
+
 
 class VerificationBot:
     self_id = "99"
@@ -2349,6 +2359,31 @@ class JoinVerificationTests(unittest.IsolatedAsyncioTestCase):
             answer_hashes_json=json.dumps([hash_verification_answer(answer)]),
             added_by=2_000,
         )
+
+    async def test_325_easter_egg_probability_boundary_precedes_question_pool(
+        self,
+    ) -> None:
+        with (
+            patch(
+                "plugins.manager_suite.verification.secrets.randbelow",
+                return_value=324,
+            ),
+            patch.object(
+                self.database,
+                "list_verification_questions",
+                AsyncMock(side_effect=AssertionError("question pool must not be read")),
+            ),
+        ):
+            question = await choose_verification_question(2101)
+        self.assertIn("所以325是什么意思", question.prompt)
+
+        await self.configure(2101, mode="group", answer="custom-answer")
+        with patch(
+            "plugins.manager_suite.verification.secrets.randbelow",
+            return_value=325,
+        ):
+            question = await choose_verification_question(2101)
+        self.assertEqual(question.prompt, "群 2101 的问题")
 
     @staticmethod
     def message_event(group_id: int, user_id: int, message_seq: int, text: str):
