@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import json
+import tempfile
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import nonebot
+
+
+nonebot.init(
+    driver="~none",
+    management_group_id=1_000,
+    owner_user_id=2_000,
+    super_admin_user_ids={2_001},
+    managed_group_ids={2_101, 2_102},
+    arknights_reminders_enabled=False,
+)
+
+from plugins.arknights_reminders.config import Config
+from plugins.arknights_reminders.database import ReminderDatabase
+from plugins.arknights_reminders.models import (
+    DEFAULT_LEAD_SECONDS,
+    Delivery,
+    OfficialNewsItem,
+    SourceObservation,
+    canonical_event_key,
+)
+from plugins.arknights_reminders.parsing import (
+    extract_prts_announcement_title,
+    parse_deadline_from_text,
+    parse_official_article,
+    parse_official_news_list,
+    parse_prts_announcement,
+    parse_prts_ask,
+)
+from plugins.arknights_reminders.service import ReminderService
+
+
+class DummySourceClient:
+    pass
+
+
+class ConfigTests(unittest.TestCase):
+    def test_enabled_plugin_requires_groups(self) -> None:
+        with self.assertRaisesRegex(ValueError, "目标群"):
+            Config(arknights_reminders_enabled=True)
+
+    def test_local_http_and_limits_are_validated(self) -> None:
+        config = Config(
+            arknights_reminders_enabled=True,
+            arknights_reminder_group_ids={123},
+            arknights_prts_api_url="http://localhost:8080/api.php/",
+            arknights_reminder_max_mentions_per_message=2,
+        )
+        self.assertEqual(config.arknights_prts_api_url, "http://localhost:8080/api.php")
+        self.assertEqual(config.arknights_reminder_max_mentions_per_message, 2)
+
+
+class ParsingTests(unittest.TestCase):
+    def test_prts_ask_creates_activity_and_exchange_deadlines(self) -> None:
+        payload = {
+            "query": {
+                "results": {
+                    "直到大地变成一颗酸橙": {
+                        "fulltext": "直到大地变成一颗酸橙",
+                        "fullurl": "//prts.wiki/w/test",
+                        "printouts": {
+                            "活动开始时间cn": [{"timestamp": "1785585600"}],
+                            "活动结束时间": [{"timestamp": "1787342340"}],
+                            "兑换结束时间": [{"timestamp": "1787947140"}],
+                        },
+                    }
+                }
+            }
+        }
+        activities, observations = parse_prts_ask(payload)
+        self.assertEqual(len(activities), 1)
+        self.assertEqual(
+            {observation.category for observation in observations},
+            {"活动关卡", "活动商店"},
+        )
+        self.assertTrue(all(item.source_url.startswith("https://") for item in observations))
+
+    def test_announcement_link_and_deadline_categories(self) -> None:
+        wikitext = """
+{{活动信息
+|活动开始时间=2026-08-01 12:00
+|公告=夏活2026/活动公告#夏日嘉年华活动 Part.1
+}}
+==「夏日嘉年华」，SideStory「直到大地变成一颗酸橙」活动开启==
+'''【旅行者的背包】'''
+'''开放时间：'''08月01日 12:00 - 08月29日 03:59
+==「夏日嘉年华」，【车辙与风的归所】限定寻访开启==
+'''活动时间：'''08月01日 12:00 - 08月15日 03:59
+'''寻访数据契约交换所开启时间：'''08月01日 12:00 - 08月18日 03:59
+==「夏日嘉年华」，特别登录活动开启==
+'''[搭车漫游寻访凭证]'''
+◆[搭车漫游寻访凭证] 过期时间为：08月15日03:59
+==「夏日嘉年华」，限定寻访每日赠送==
+'''活动时间：'''08月01日 12:00 - 08月15日 03:59
+"""
+        self.assertEqual(
+            extract_prts_announcement_title(wikitext),
+            "夏活2026/活动公告#夏日嘉年华活动 Part.1",
+        )
+        observations = parse_prts_announcement(
+            page_title="夏活2026/活动公告",
+            wikitext=wikitext,
+            activity_key="夏活2026",
+            revision="410371",
+            reference_at=int(
+                datetime(2026, 8, 1, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+            ),
+            timezone_name="Asia/Shanghai",
+            api_url="https://prts.wiki/api.php",
+        )
+        categories = {observation.category for observation in observations}
+        self.assertIn("活动商店", categories)
+        self.assertIn("寻访", categories)
+        self.assertIn("寻访交换所", categories)
+        self.assertIn("限时物品", categories)
+        self.assertIn("免费寻访", categories)
+
+    def test_deadline_parser_handles_cross_year(self) -> None:
+        reference = int(
+            datetime(2026, 12, 20, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        )
+        result = parse_deadline_from_text(
+            "活动时间：12月24日 16:00 - 01月07日 03:59",
+            reference_at=reference,
+            timezone_name="Asia/Shanghai",
+        )
+        parsed = datetime.fromtimestamp(result or 0, ZoneInfo("Asia/Shanghai"))
+        self.assertEqual((parsed.year, parsed.month, parsed.day), (2027, 1, 7))
+
+    def test_official_hydration_and_article_html(self) -> None:
+        list_html = (
+            '<script>self.__next_f.push([1,"{\\"cid\\":\\"8571\\",'
+            '\\"title\\":\\"[活动预告]夏日嘉年华限时活动即将开启\\",'
+            '\\"displayTime\\":1784982000}"])</script>'
+        )
+        items = parse_official_news_list(list_html, "https://ak.example/news")
+        self.assertEqual([item.article_id for item in items], ["8571"])
+        article = """
+        <html><body>
+        <h2>【车辙与风的归所】限定寻访开启</h2>
+        <p><strong>活动时间：</strong>08月01日 12:00 - 08月15日 03:59</p>
+        <h2>限定寻访每日赠送</h2>
+        <p><strong>活动时间：</strong>08月01日 12:00 - 08月15日 03:59</p>
+        </body></html>
+        """
+        observations = parse_official_article(
+            article,
+            item=OfficialNewsItem(
+                "8571",
+                "夏日嘉年华",
+                int(datetime(2026, 7, 25, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()),
+                "https://ak.example/news/8571",
+            ),
+            timezone_name="Asia/Shanghai",
+        )
+        self.assertEqual(
+            {observation.category for observation in observations},
+            {"寻访", "免费寻访"},
+        )
+
+
+class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.database = ReminderDatabase(Path(self.temporary.name) / "reminders.sqlite3")
+        await self.database.initialize()
+
+    async def asyncTearDown(self) -> None:
+        self.temporary.cleanup()
+
+    async def test_event_preference_overrides_category_subscription(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="event-one",
+            title="测试活动商店",
+            category="活动商店",
+            body="及时兑换",
+            deadline_at=now + 10_000,
+            scope_group_id=None,
+        )
+        await self.database.set_category_subscription(2_101, 10, "活动商店", (86_400,))
+        await self.database.set_category_subscription(2_101, 11, "活动商店", (86_400,))
+        await self.database.set_event_preference(2_101, 11, event.id, "mute", ())
+        await self.database.set_event_preference(2_101, 12, event.id, "subscribe", (3_600,))
+        subscribers = await self.database.effective_subscribers(event, {2_101, 2_102})
+        self.assertEqual(subscribers[2_101], {10: (86_400,), 12: (3_600,)})
+        self.assertEqual(subscribers[2_102], {})
+
+    async def test_claim_keeps_only_latest_missed_lead_per_user(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="event-two",
+            title="测试截止",
+            category="自定义",
+            body="测试",
+            deadline_at=now + 1_800,
+            scope_group_id=None,
+        )
+        await self.database.insert_deliveries(
+            event.id,
+            (
+                (2_101, 10, 7_200, now - 5_400),
+                (2_101, 10, 3_600, now - 1_800),
+            ),
+        )
+        batches = await self.database.claim_due_deliveries(
+            now=now, grace_seconds=7_200
+        )
+        self.assertEqual(len(batches), 1)
+        self.assertEqual(len(batches[0].deliveries), 1)
+        self.assertEqual(batches[0].lead_seconds, 3_600)
+
+    async def test_failed_delivery_uses_all_retry_delays(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="retry-event",
+            title="重试测试",
+            category="自定义",
+            body="测试",
+            deadline_at=now + 100_000,
+            scope_group_id=None,
+        )
+        delivery = Delivery(
+            id=1,
+            event_id=event.id,
+            group_id=2_101,
+            user_id=10,
+            lead_seconds=3_600,
+            scheduled_at=now,
+            attempts=3,
+            deadline_at=event.deadline_at,
+        )
+        await self.database.insert_deliveries(
+            event.id,
+            ((delivery.group_id, delivery.user_id, delivery.lead_seconds, now),),
+        )
+        final = await self.database.mark_deliveries_failed(
+            (delivery,), now=now, error="send:RuntimeError"
+        )
+        self.assertEqual(final, 0)
+
+        def read_retry(connection):
+            return dict(
+                connection.execute(
+                    "SELECT status, attempts, next_attempt_at FROM deliveries"
+                ).fetchone()
+            )
+
+        row = await self.database._read(read_retry)
+        self.assertEqual(row["status"], "failed")
+        self.assertEqual(row["attempts"], 4)
+        self.assertEqual(row["next_attempt_at"], now + 1_800)
+
+
+class ServiceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.database = ReminderDatabase(Path(self.temporary.name) / "service.sqlite3")
+        self.config = Config(
+            arknights_reminders_enabled=True,
+            arknights_reminder_group_ids={2_101},
+            arknights_reminder_database_path=Path(self.temporary.name) / "service.sqlite3",
+            arknights_reminder_max_mentions_per_message=2,
+        )
+        self.service = ReminderService(
+            self.config,
+            self.database,
+            DummySourceClient(),  # type: ignore[arg-type]
+            DummySourceClient(),  # type: ignore[arg-type]
+        )
+        await self.service.initialize()
+
+    async def asyncTearDown(self) -> None:
+        self.temporary.cleanup()
+
+    async def test_conflicting_observations_create_candidate(self) -> None:
+        now = int(time.time())
+        canonical = canonical_event_key("测试活动", "寻访", "测试寻访")
+        first = SourceObservation(
+            "prts:test",
+            canonical,
+            "prts",
+            "测试活动",
+            "测试公告",
+            "1",
+            "寻访",
+            "测试寻访",
+            "测试寻访",
+            "寻访即将结束",
+            now + 10_000,
+            "https://prts.example/test",
+            "活动时间",
+            "high",
+        )
+        second = SourceObservation(
+            "official:test",
+            canonical,
+            "official",
+            "测试活动",
+            "测试公告",
+            "2",
+            "寻访",
+            "测试寻访",
+            "测试寻访",
+            "寻访即将结束",
+            now + 20_000,
+            "https://ak.example/test",
+            "活动时间",
+            "high",
+        )
+        self.assertEqual(await self.service._process_observation(first, now=now), (1, 0))
+        self.assertEqual(await self.service._process_observation(second, now=now), (0, 1))
+        candidates = await self.database.list_candidates(10)
+        self.assertEqual(candidates[0]["reason"], "source_conflict")
+
+    async def test_dispatch_batches_mentions_and_filters_departed_users(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="dispatch-event",
+            title="批量提醒测试",
+            category="自定义",
+            body="请处理事项",
+            deadline_at=now + 600,
+            scope_group_id=None,
+        )
+        await self.database.insert_deliveries(
+            event.id,
+            [
+                (2_101, user_id, 601, now - 1)
+                for user_id in (10, 11, 12, 13, 99)
+            ],
+        )
+        bot = SimpleNamespace(
+            get_group_member_list=AsyncMock(
+                return_value=[SimpleNamespace(user_id=value) for value in (10, 11, 12, 13)]
+            ),
+            send_group_message=AsyncMock(),
+        )
+        sent = await self.service.dispatch_due(bot)  # type: ignore[arg-type]
+        self.assertEqual(sent, 4)
+        self.assertEqual(bot.send_group_message.await_count, 2)
+
+    async def test_recurring_events_are_materialized(self) -> None:
+        now = int(
+            datetime(2026, 8, 17, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        )
+        await self.service.ensure_recurring_events(now)
+        weekly = await self.database.list_active_events(now=now, category="周常")
+        monthly = await self.database.list_active_events(now=now, category="月常")
+        self.assertGreaterEqual(len(weekly), 8)
+        self.assertGreaterEqual(len(monthly), 3)
+        first_weekly = datetime.fromtimestamp(
+            min(item.deadline_at for item in weekly), ZoneInfo("Asia/Shanghai")
+        )
+        self.assertEqual((first_weekly.weekday(), first_weekly.hour), (0, 4))
+
+    async def test_recurring_refresh_preserves_manual_override(self) -> None:
+        now = int(
+            datetime(2026, 8, 17, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        )
+        await self.service.ensure_recurring_events(now)
+        weekly = min(
+            await self.database.list_active_events(now=now, category="周常"),
+            key=lambda item: item.deadline_at,
+        )
+        changed_deadline = weekly.deadline_at + 3_600
+        await self.service.modify_event(
+            actor_id=2_000,
+            event_id=weekly.id,
+            field="deadline_at",
+            value=changed_deadline,
+        )
+
+        await self.service.ensure_recurring_events(now)
+
+        refreshed = await self.database.get_event(weekly.id)
+        self.assertIsNotNone(refreshed)
+        assert refreshed is not None
+        self.assertEqual(refreshed.deadline_at, changed_deadline)
+        self.assertTrue(refreshed.manual_locked)
+
+
+if __name__ == "__main__":
+    unittest.main()

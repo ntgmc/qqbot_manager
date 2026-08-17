@@ -289,6 +289,26 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "刷新作业数据",
         "刷新 PRTS 作业数据",
     ),
+    CommandSpec(
+        "提醒",
+        "group",
+        "member",
+        "none",
+        False,
+        "arknights_reminders",
+        "提醒 [列表|订阅事项|订阅分类|忽略|恢复|我的 ...]",
+        "管理明日方舟截止提醒订阅",
+    ),
+    CommandSpec(
+        "提醒管理",
+        "global",
+        "super_admin",
+        "none",
+        False,
+        "arknights_reminder_admin",
+        "提醒管理 [候选|新建|修改|刷新|状态 ...]",
+        "管理明日方舟截止事项与数据源",
+    ),
 )
 
 GROUP_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "group"}
@@ -304,6 +324,7 @@ HELP_CATEGORIES: tuple[str, ...] = (
     "查询分析",
     "问答",
     "PRTS作业",
+    "截止提醒",
     "全局管理",
     "系统",
 )
@@ -357,6 +378,8 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "干员统计": "PRTS作业",
     "作业数据状态": "PRTS作业",
     "刷新作业数据": "PRTS作业",
+    "提醒": "截止提醒",
+    "提醒管理": "截止提醒",
     "问答": "问答",
     "全局问答": "问答",
     "群别名": "全局管理",

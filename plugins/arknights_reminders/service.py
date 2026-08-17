@@ -1,0 +1,790 @@
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import secrets
+import time
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from nonebot import logger
+from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky.message import MessageSegment
+
+from plugins.manager_suite.notifications import send_admin_alert
+
+from .client import OfficialClient, PrtsClient
+from .config import Config
+from .database import ReminderDatabase
+from .models import (
+    CATEGORIES,
+    DEFAULT_LEAD_SECONDS,
+    LEAD_LABELS,
+    Delivery,
+    ReminderEvent,
+    SourceObservation,
+    SyncSummary,
+    canonical_event_key,
+    normalize_identity,
+)
+from .parsing import (
+    extract_prts_announcement_title,
+    parse_official_article,
+    parse_official_news_list,
+    parse_prts_announcement,
+    parse_prts_ask,
+)
+
+
+class RefreshAlreadyRunning(RuntimeError):
+    pass
+
+
+def _related_identity(left: str, right: str) -> bool:
+    first = normalize_identity(left)
+    second = normalize_identity(right)
+    if not first or not second:
+        return False
+    return first in second or second in first or any(
+        first[index : index + 4] in second
+        for index in range(max(0, len(first) - 3))
+    )
+
+
+def _observation_from_payload(payload: dict[str, Any]) -> SourceObservation:
+    return SourceObservation(**payload)  # type: ignore[arg-type]
+
+
+class ReminderService:
+    def __init__(
+        self,
+        config: Config,
+        database: ReminderDatabase,
+        prts_client: PrtsClient,
+        official_client: OfficialClient,
+    ):
+        self.config = config
+        self.database = database
+        self.prts_client = prts_client
+        self.official_client = official_client
+        self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[list[SyncSummary]] | None = None
+        self._last_sync: dict[str, dict[str, Any]] = {}
+        self._source_failure_counts: dict[str, int] = {}
+
+    @property
+    def group_ids(self) -> set[int]:
+        return set(self.config.arknights_reminder_group_ids)
+
+    async def initialize(self) -> None:
+        await self.database.initialize()
+        await self.ensure_recurring_events()
+        await self.database.expire_events(int(time.time()))
+
+    async def _match_existing_canonical(
+        self, observation: SourceObservation
+    ) -> SourceObservation:
+        existing = await self.database.get_event_by_canonical(
+            observation.canonical_key
+        )
+        if existing is not None:
+            return observation
+        near = await self.database.find_events_near(
+            observation.category, observation.deadline_at
+        )
+        for event in near:
+            if _related_identity(observation.activity_key, event.title):
+                return replace(observation, canonical_key=event.canonical_key)
+        return observation
+
+    async def _process_observation(
+        self, observation: SourceObservation, *, now: int
+    ) -> tuple[int, int]:
+        if observation.deadline_at <= now:
+            return 0, 0
+        observation = await self._match_existing_canonical(observation)
+        await self.database.upsert_observation(observation)
+        rows = await self.database.list_observations(observation.canonical_key)
+        deadlines = sorted({int(row["deadline_at"]) for row in rows})
+        event = await self.database.get_event_by_canonical(observation.canonical_key)
+        if deadlines and deadlines[-1] - deadlines[0] > 60:
+            created = await self.database.create_candidate(
+                observation.canonical_key,
+                "source_conflict",
+                {
+                    "observation": asdict(observation),
+                    "deadlines": deadlines,
+                    "existing_event_id": None if event is None else event.id,
+                },
+            )
+            return 0, int(created)
+        if event is not None and event.manual_locked:
+            if (
+                event.deadline_at != observation.deadline_at
+                or event.title != observation.title
+                or event.body != observation.body
+            ):
+                created = await self.database.create_candidate(
+                    observation.canonical_key,
+                    "manual_lock_changed",
+                    {
+                        "observation": asdict(observation),
+                        "existing_event_id": event.id,
+                    },
+                )
+                return 0, int(created)
+            return 0, 0
+
+        source_names = sorted({str(row["source"]) for row in rows})
+        source_kind = "+".join(source_names) or observation.source
+        preferred = next(
+            (
+                row
+                for row in rows
+                if row["confidence"] == "structured" and row["source"] == "prts"
+            ),
+            None,
+        )
+        if preferred is None:
+            preferred = next(
+                (row for row in rows if row["source"] == "prts"),
+                rows[0] if rows else None,
+            )
+        chosen = observation
+        if preferred is not None:
+            chosen = replace(
+                observation,
+                title=str(preferred["title"]),
+                body=str(preferred["body"]),
+                source_url=str(preferred["source_url"]),
+            )
+        deadline_at = int(preferred["deadline_at"]) if preferred else observation.deadline_at
+        event, changed, created = await self.database.upsert_auto_event(
+            chosen,
+            deadline_at=deadline_at,
+            source_kind=source_kind,
+        )
+        if changed:
+            await self.rebuild_event_deliveries(event, now=now, allow_catchup=True)
+        return int(created), 0
+
+    async def refresh_prts(self) -> SyncSummary:
+        now = int(time.time())
+        published = 0
+        candidates = 0
+        errors: list[str] = []
+        payload = await self.prts_client.fetch_activities()
+        activities, observations = parse_prts_ask(payload)
+        active_activities = [
+            activity
+            for activity in activities
+            if max(
+                activity.start_at or 0,
+                activity.end_at or 0,
+                activity.exchange_end_at or 0,
+            )
+            >= now - 86_400
+            and (activity.start_at or now) >= now - 180 * 86_400
+        ][:30]
+        active_titles = [activity.title for activity in active_activities]
+        revisions = await self.prts_client.fetch_revisions(active_titles)
+        announcement_refs: dict[str, int] = {}
+
+        for observation in observations:
+            created, candidate = await self._process_observation(observation, now=now)
+            published += created
+            candidates += candidate
+
+        for activity in active_activities:
+            revision = revisions.get(activity.title, "")
+            cache_key = f"prts:announcement:{activity.title}"
+            announcement = await self.database.get_meta(cache_key)
+            previous_revision = await self.database.get_source_revision(
+                "prts", activity.title
+            )
+            if not announcement or revision != previous_revision:
+                try:
+                    wikitext, _ = await self.prts_client.fetch_page(activity.title)
+                    announcement = extract_prts_announcement_title(wikitext)
+                    if announcement:
+                        await self.database.set_meta(cache_key, announcement)
+                    if revision:
+                        await self.database.set_source_revision(
+                            "prts", activity.title, revision
+                        )
+                except Exception as error:
+                    errors.append(f"{activity.title}: {type(error).__name__}")
+                    continue
+            if announcement:
+                page_title = announcement.split("#", 1)[0].strip()
+                if page_title:
+                    reference = activity.start_at or now
+                    announcement_refs[page_title] = min(
+                        announcement_refs.get(page_title, reference), reference
+                    )
+
+        announcement_titles = sorted(announcement_refs)
+        announcement_revisions = await self.prts_client.fetch_revisions(
+            announcement_titles
+        )
+        for page_title in announcement_titles:
+            revision = announcement_revisions.get(page_title, "")
+            previous = await self.database.get_source_revision("prts", page_title)
+            if revision and revision == previous:
+                continue
+            try:
+                wikitext, _ = await self.prts_client.fetch_page(page_title)
+                parsed = parse_prts_announcement(
+                    page_title=page_title,
+                    wikitext=wikitext,
+                    activity_key=page_title,
+                    revision=revision,
+                    reference_at=announcement_refs[page_title],
+                    timezone_name=self.config.timezone,
+                    api_url=self.config.arknights_prts_api_url,
+                )
+                # The structured activity index already supplies the canonical
+                # activity/shop deadlines. Keep announcement-specific items
+                # here to avoid publishing duplicate generic rows.
+                parsed = [
+                    observation
+                    for observation in parsed
+                    if observation.category not in {"活动关卡", "活动商店"}
+                ]
+                for observation in parsed:
+                    created, candidate = await self._process_observation(
+                        observation, now=now
+                    )
+                    published += created
+                    candidates += candidate
+                if revision:
+                    await self.database.set_source_revision(
+                        "prts", page_title, revision
+                    )
+            except Exception as error:
+                errors.append(f"{page_title}: {type(error).__name__}")
+        return SyncSummary(
+            "PRTS",
+            len(observations),
+            published,
+            candidates,
+            tuple(errors),
+        )
+
+    async def refresh_official(self) -> SyncSummary:
+        now = int(time.time())
+        published = 0
+        candidates = 0
+        errors: list[str] = []
+        list_html = await self.official_client.fetch_news_list()
+        items = parse_official_news_list(
+            list_html, self.config.arknights_official_news_url
+        )
+        observations_count = 0
+        for item in items[:12]:
+            if item.published_at < now - 120 * 86_400:
+                continue
+            try:
+                article_html = await self.official_client.fetch_article(item.url)
+                parsed = parse_official_article(
+                    article_html,
+                    item=item,
+                    timezone_name=self.config.timezone,
+                )
+                revision = parsed[0].revision if parsed else ""
+                previous = await self.database.get_source_revision(
+                    "official", item.article_id
+                )
+                if revision and revision == previous:
+                    continue
+                observations_count += len(parsed)
+                for observation in parsed:
+                    created, candidate = await self._process_observation(
+                        observation, now=now
+                    )
+                    published += created
+                    candidates += candidate
+                if revision:
+                    await self.database.set_source_revision(
+                        "official", item.article_id, revision
+                    )
+            except Exception as error:
+                errors.append(f"{item.article_id}: {type(error).__name__}")
+        return SyncSummary(
+            "官网",
+            observations_count,
+            published,
+            candidates,
+            tuple(errors),
+        )
+
+    async def refresh(self, source: str = "全部") -> list[SyncSummary]:
+        if self._refresh_lock.locked():
+            raise RefreshAlreadyRunning
+        async with self._refresh_lock:
+            started_at = int(time.time())
+            summaries: list[SyncSummary] = []
+            requested = source.casefold()
+            if requested in {"全部", "prts"}:
+                try:
+                    summaries.append(await self.refresh_prts())
+                except Exception as error:
+                    logger.exception("明日方舟 PRTS 截止事项刷新失败")
+                    summaries.append(
+                        SyncSummary("PRTS", 0, 0, 0, (type(error).__name__,))
+                    )
+            if requested in {"全部", "官网"}:
+                try:
+                    summaries.append(await self.refresh_official())
+                except Exception as error:
+                    logger.exception("明日方舟官网截止事项刷新失败")
+                    summaries.append(
+                        SyncSummary("官网", 0, 0, 0, (type(error).__name__,))
+                    )
+            await self.ensure_recurring_events()
+            await self.database.expire_events(int(time.time()))
+            self._last_sync = {
+                summary.source: {
+                    **asdict(summary),
+                    "started_at": started_at,
+                    "finished_at": int(time.time()),
+                }
+                for summary in summaries
+            }
+            candidate_total = sum(summary.candidates for summary in summaries)
+            error_total = 0
+            alert_errors: list[str] = []
+            for summary in summaries:
+                if summary.errors:
+                    self._source_failure_counts[summary.source] = (
+                        self._source_failure_counts.get(summary.source, 0) + 1
+                    )
+                    error_total += len(summary.errors)
+                    if self._source_failure_counts[summary.source] >= 3:
+                        alert_errors.extend(
+                            f"{summary.source}: {error}" for error in summary.errors
+                        )
+                else:
+                    self._source_failure_counts[summary.source] = 0
+            if candidate_total or alert_errors:
+                with contextlib.suppress(Exception):
+                    await send_admin_alert(
+                        self._active_bot_for_alert(),
+                        "明日方舟提醒同步完成："
+                        f"待审候选 {candidate_total}，来源错误 {error_total}。"
+                        + ("\n" + "；".join(alert_errors[:4]) if alert_errors else "")
+                    )
+            return summaries
+
+    def _active_bot_for_alert(self) -> Bot:
+        from nonebot import get_bots
+
+        bot = next(
+            (value for value in get_bots().values() if isinstance(value, Bot)),
+            None,
+        )
+        if bot is None:
+            raise RuntimeError("当前没有可用 Milky Bot")
+        return bot
+
+    def schedule_refresh(self, source: str = "全部") -> bool:
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return False
+        self._refresh_task = asyncio.create_task(
+            self.refresh(source), name="qqbot-arknights-reminder-refresh"
+        )
+        return True
+
+    async def cancel_refresh(self) -> None:
+        if self._refresh_task is None:
+            return
+        self._refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await self._refresh_task
+        self._refresh_task = None
+
+    async def ensure_recurring_events(self, now: int | None = None) -> None:
+        current_timestamp = int(time.time()) if now is None else now
+        zone = ZoneInfo(self.config.timezone)
+        current = datetime.fromtimestamp(current_timestamp, zone)
+
+        async def materialize(
+            key: str,
+            title: str,
+            category: str,
+            body: str,
+            deadline: datetime,
+        ) -> None:
+            if await self.database.get_event_by_canonical(key) is not None:
+                return
+            event = await self.database.create_manual_event(
+                canonical_key=key,
+                title=title,
+                category=category,
+                body=body,
+                deadline_at=int(deadline.timestamp()),
+                scope_group_id=None,
+                source_kind="recurring",
+                manual_locked=False,
+            )
+            await self.rebuild_event_deliveries(
+                event, now=current_timestamp, allow_catchup=False
+            )
+
+        weekly = current.replace(hour=4, minute=0, second=0, microsecond=0)
+        weekly += timedelta(days=(7 - weekly.weekday()) % 7)
+        if weekly <= current:
+            weekly += timedelta(days=7)
+        for index in range(8):
+            deadline = weekly + timedelta(days=7 * index)
+            key = f"recurring:weekly:{deadline.date().isoformat()}"
+            await materialize(
+                key,
+                "明日方舟周常重置",
+                "周常",
+                "请检查剿灭、周任务，以及本周可能过期的限时理智药剂。",
+                deadline,
+            )
+
+        year = current.year
+        month = current.month
+        for _ in range(4):
+            candidate = datetime(year, month, 1, 4, 0, tzinfo=zone)
+            if candidate > current:
+                key = f"recurring:monthly:{candidate.date().isoformat()}"
+                await materialize(
+                    key,
+                    "明日方舟月常重置",
+                    "月常",
+                    "请检查凭证交易所和当月限定内容。",
+                    candidate,
+                )
+            month += 1
+            if month == 13:
+                month = 1
+                year += 1
+
+    async def rebuild_event_deliveries(
+        self,
+        event: ReminderEvent,
+        *,
+        now: int,
+        allow_catchup: bool,
+    ) -> int:
+        await self.database.cancel_pending_deliveries(event_id=event.id)
+        subscribers = await self.database.effective_subscribers(event, self.group_ids)
+        rows: list[tuple[int, int, int, int]] = []
+        grace = self.config.arknights_reminder_catchup_grace_minutes * 60
+        for group_id, users in subscribers.items():
+            for user_id, leads in users.items():
+                for lead in leads:
+                    scheduled = event.deadline_at - lead
+                    if scheduled > now or (
+                        allow_catchup and now - scheduled <= grace and event.deadline_at > now
+                    ):
+                        rows.append((group_id, user_id, lead, scheduled))
+        return await self.database.insert_deliveries(event.id, rows)
+
+    async def subscribe_category(
+        self, group_id: int, user_id: int, category: str, leads: tuple[int, ...]
+    ) -> None:
+        await self.database.set_category_subscription(group_id, user_id, category, leads)
+        now = int(time.time())
+        for event in await self.database.list_active_events(now=now, category=category):
+            if event.scope_group_id not in (None, group_id):
+                continue
+            await self.rebuild_event_deliveries(event, now=now, allow_catchup=False)
+
+    async def unsubscribe_category(
+        self, group_id: int, user_id: int, category: str
+    ) -> bool:
+        removed = await self.database.remove_category_subscription(
+            group_id, user_id, category
+        )
+        now = int(time.time())
+        for event in await self.database.list_active_events(now=now, category=category):
+            await self.rebuild_event_deliveries(event, now=now, allow_catchup=False)
+        return removed
+
+    async def subscribe_event(
+        self, group_id: int, user_id: int, event_id: int, leads: tuple[int, ...]
+    ) -> ReminderEvent:
+        event = await self.database.get_event(event_id)
+        if (
+            event is None
+            or event.status != "active"
+            or event.deadline_at <= int(time.time())
+            or event.scope_group_id not in (None, group_id)
+        ):
+            raise ValueError("事项不存在、已截止或不属于当前群")
+        await self.database.set_event_preference(
+            group_id, user_id, event_id, "subscribe", leads
+        )
+        await self.rebuild_event_deliveries(
+            event, now=int(time.time()), allow_catchup=False
+        )
+        return event
+
+    async def mute_event(
+        self, group_id: int, user_id: int, event_id: int
+    ) -> ReminderEvent:
+        event = await self.database.get_event(event_id)
+        if event is None or event.scope_group_id not in (None, group_id):
+            raise ValueError("事项不存在或不属于当前群")
+        await self.database.set_event_preference(
+            group_id, user_id, event_id, "mute", ()
+        )
+        await self.rebuild_event_deliveries(
+            event, now=int(time.time()), allow_catchup=False
+        )
+        return event
+
+    async def restore_event(
+        self, group_id: int, user_id: int, event_id: int
+    ) -> ReminderEvent:
+        event = await self.database.get_event(event_id)
+        if event is None or event.scope_group_id not in (None, group_id):
+            raise ValueError("事项不存在或不属于当前群")
+        await self.database.remove_event_preference(group_id, user_id, event_id)
+        await self.rebuild_event_deliveries(
+            event, now=int(time.time()), allow_catchup=False
+        )
+        return event
+
+    async def create_manual_event(
+        self,
+        *,
+        actor_id: int,
+        title: str,
+        category: str,
+        body: str,
+        deadline_at: int,
+        scope_group_id: int | None,
+    ) -> ReminderEvent:
+        if category not in CATEGORIES:
+            raise ValueError("未知提醒模板")
+        if deadline_at <= int(time.time()):
+            raise ValueError("截止时间必须晚于当前时间")
+        key = canonical_event_key(
+            f"manual-{secrets.token_hex(8)}", category, title
+        )
+        event = await self.database.create_manual_event(
+            canonical_key=key,
+            title=title,
+            category=category,
+            body=body,
+            deadline_at=deadline_at,
+            scope_group_id=scope_group_id,
+        )
+        await self.database.record_admin_audit(actor_id, "create", event.id, title)
+        await self.rebuild_event_deliveries(
+            event, now=int(time.time()), allow_catchup=False
+        )
+        return event
+
+    async def modify_event(
+        self, *, actor_id: int, event_id: int, field: str, value: Any
+    ) -> ReminderEvent:
+        if field == "category" and value not in CATEGORIES:
+            raise ValueError("未知事项分类")
+        if field == "deadline_at" and int(value) <= int(time.time()):
+            raise ValueError("截止时间必须晚于当前时间")
+        if not await self.database.update_event(event_id, field, value):
+            raise ValueError("事项不存在")
+        event = await self.database.get_event(event_id)
+        assert event is not None
+        await self.database.record_admin_audit(
+            actor_id, "modify", event_id, f"{field}={value}"
+        )
+        await self.rebuild_event_deliveries(
+            event, now=int(time.time()), allow_catchup=True
+        )
+        return event
+
+    async def set_event_status(
+        self, *, actor_id: int, event_id: int, status: str
+    ) -> ReminderEvent:
+        if not await self.database.set_event_status(event_id, status):
+            raise ValueError("事项不存在")
+        event = await self.database.get_event(event_id)
+        assert event is not None
+        await self.database.record_admin_audit(actor_id, status, event_id, event.title)
+        if status == "active":
+            await self.rebuild_event_deliveries(
+                event, now=int(time.time()), allow_catchup=True
+            )
+        return event
+
+    async def delete_event(self, *, actor_id: int, event_id: int) -> bool:
+        event = await self.database.get_event(event_id)
+        if event is None:
+            return False
+        deleted = await self.database.delete_event(event_id)
+        if deleted:
+            await self.database.record_admin_audit(
+                actor_id, "delete", event_id, event.title
+            )
+        return deleted
+
+    async def sync_source(self, *, actor_id: int, event_id: int) -> ReminderEvent:
+        if not await self.database.unlock_event(event_id):
+            raise ValueError("事项不存在")
+        event = await self.database.get_event(event_id)
+        assert event is not None
+        observations = await self.database.list_observations(event.canonical_key)
+        if observations:
+            observation = _observation_from_payload(
+                {
+                    key: observations[-1][key]
+                    for key in SourceObservation.__dataclass_fields__
+                }
+            )
+            await self._process_observation(observation, now=int(time.time()))
+        await self.database.record_admin_audit(
+            actor_id, "sync_source", event_id, event.title
+        )
+        refreshed = await self.database.get_event(event_id)
+        assert refreshed is not None
+        return refreshed
+
+    async def publish_candidate(
+        self, *, actor_id: int, candidate_id: int
+    ) -> ReminderEvent:
+        candidate = await self.database.get_candidate(candidate_id)
+        if candidate is None or candidate["status"] != "pending":
+            raise ValueError("候选不存在或已处理")
+        payload = json.loads(str(candidate["payload_json"]))
+        observation = _observation_from_payload(payload["observation"])
+        existing_id = payload.get("existing_event_id")
+        if existing_id:
+            event = await self.modify_event(
+                actor_id=actor_id,
+                event_id=int(existing_id),
+                field="deadline_at",
+                value=observation.deadline_at,
+            )
+        else:
+            event = await self.database.create_manual_event(
+                canonical_key=observation.canonical_key,
+                title=observation.title,
+                category=observation.category,
+                body=observation.body,
+                deadline_at=observation.deadline_at,
+                scope_group_id=None,
+                source_kind=observation.source,
+                source_url=observation.source_url,
+                manual_locked=True,
+            )
+            await self.rebuild_event_deliveries(
+                event, now=int(time.time()), allow_catchup=True
+            )
+        await self.database.resolve_candidate(candidate_id, "published")
+        await self.database.record_admin_audit(
+            actor_id, "publish_candidate", candidate_id, event.title
+        )
+        return event
+
+    async def reject_candidate(self, *, actor_id: int, candidate_id: int) -> bool:
+        resolved = await self.database.resolve_candidate(candidate_id, "rejected")
+        if resolved:
+            await self.database.record_admin_audit(
+                actor_id, "reject_candidate", candidate_id, ""
+            )
+        return resolved
+
+    async def dispatch_due(self, bot: Bot) -> int:
+        now = int(time.time())
+        batches = await self.database.claim_due_deliveries(
+            now=now,
+            grace_seconds=self.config.arknights_reminder_catchup_grace_minutes * 60,
+        )
+        sent = 0
+        final_failures = 0
+        member_cache: dict[int, set[int]] = {}
+        for batch in batches:
+            if batch.group_id not in member_cache:
+                try:
+                    members = await bot.get_group_member_list(
+                        group_id=batch.group_id, no_cache=True
+                    )
+                    member_cache[batch.group_id] = {
+                        int(member.user_id) for member in members
+                    }
+                except Exception as error:
+                    final_failures += await self.database.mark_deliveries_failed(
+                        batch.deliveries,
+                        now=now,
+                        error=f"member_list:{type(error).__name__}",
+                    )
+                    continue
+            valid_members = member_cache[batch.group_id]
+            valid = [
+                delivery
+                for delivery in batch.deliveries
+                if delivery.user_id in valid_members
+            ]
+            missing = [
+                delivery.id
+                for delivery in batch.deliveries
+                if delivery.user_id not in valid_members
+            ]
+            await self.database.mark_deliveries_skipped(missing, "not_group_member")
+            max_mentions = self.config.arknights_reminder_max_mentions_per_message
+            for index in range(0, len(valid), max_mentions):
+                chunk = valid[index : index + max_mentions]
+                message: list[MessageSegment] = []
+                for delivery in chunk:
+                    message.extend(
+                        [
+                            MessageSegment.mention(delivery.user_id),
+                            MessageSegment.text(" "),
+                        ]
+                    )
+                deadline = datetime.fromtimestamp(
+                    batch.event.deadline_at, ZoneInfo(self.config.timezone)
+                ).strftime("%Y-%m-%d %H:%M")
+                lead = LEAD_LABELS.get(batch.lead_seconds, f"{batch.lead_seconds}秒")
+                body = (
+                    f"\n【明日方舟截止提醒｜提前{lead}】\n"
+                    f"{batch.event.title}\n"
+                    f"截止：{deadline}\n"
+                    f"{batch.event.body}"
+                )
+                if batch.event.source_url:
+                    body += f"\n来源：{batch.event.source_url}"
+                message.append(MessageSegment.text(body))
+                try:
+                    await bot.send_group_message(
+                        group_id=batch.group_id,
+                        message=message,
+                    )
+                    await self.database.mark_deliveries_sent(
+                        (delivery.id for delivery in chunk), now
+                    )
+                    sent += len(chunk)
+                except Exception as error:
+                    final_failures += await self.database.mark_deliveries_failed(
+                        chunk,
+                        now=now,
+                        error=f"send:{type(error).__name__}",
+                    )
+        if final_failures:
+            with contextlib.suppress(Exception):
+                await send_admin_alert(
+                    bot,
+                    f"明日方舟截止提醒有 {final_failures} 条投递重试耗尽。",
+                )
+        return sent
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "refresh_running": self._refresh_lock.locked(),
+            "last_sync": dict(self._last_sync),
+        }
+
+
+def default_leads() -> tuple[int, ...]:
+    return DEFAULT_LEAD_SECONDS

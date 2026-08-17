@@ -211,6 +211,18 @@ PRTS_STALE_HOURS=36
 
 抓取地址、请求超时、重试次数、分页大小和详情请求速率可在 `.env.example` 中配置。插件只接受 HTTPS 远程地址，本机联调地址除外。评分口径和数据刷新机制见 [plugins/prts_difficulty/README.md](plugins/prts_difficulty/README.md)。
 
+### 明日方舟截止提醒
+
+该插件默认关闭。启用后从 PRTS Wiki 和明日方舟国服官网同步活动关卡、活动商店、寻访、交换所、免费寻访、限时物品和售卖截止时间，并按群成员订阅批量提醒。
+
+```dotenv
+ARKNIGHTS_REMINDERS_ENABLED=true
+ARKNIGHTS_REMINDER_GROUP_IDS=[200000004]
+ARKNIGHTS_REMINDER_DATABASE_PATH=data/arknights_reminders.sqlite3
+```
+
+成员可使用 `@Bot 提醒 列表` 查看事项，并订阅单个事项或分类。固定提醒档位为 7 天、3 天、1 天、12 小时、3 小时和 1 小时，默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
+
 ## 命令概览
 
 以下示例展示常用入口。完整语法、权限要求、参数范围和确认规则见 [plugins/manager_suite/README.md](plugins/manager_suite/README.md)。
