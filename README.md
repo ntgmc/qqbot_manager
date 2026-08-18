@@ -213,7 +213,7 @@ PRTS_STALE_HOURS=36
 
 ### 明日方舟截止提醒
 
-该插件默认关闭。启用后从 PRTS Wiki 和明日方舟国服官网同步活动关卡、活动商店、寻访、交换所、免费寻访、限时物品和售卖截止时间，并按群成员订阅批量提醒。
+该插件默认关闭。启用后从 PRTS Wiki 和明日方舟国服官网同步活动关卡、活动商店、寻访、交换所、免费寻访、限时物品和售卖截止时间，并生成周常、月常及高级凭证区 180 黄票干员轮换事项，按群成员订阅批量提醒。
 
 ```dotenv
 ARKNIGHTS_REMINDERS_ENABLED=true
@@ -221,7 +221,7 @@ ARKNIGHTS_REMINDER_GROUP_IDS=[200000004]
 ARKNIGHTS_REMINDER_DATABASE_PATH=data/arknights_reminders.sqlite3
 ```
 
-成员可使用 `@Bot 提醒 列表` 查看事项，并订阅单个事项或分类。固定提醒档位为 7 天、3 天、1 天、12 小时、3 小时和 1 小时，默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
+成员可使用 `@Bot 提醒 列表` 查看事项，并按分类持续订阅，直到主动取消。固定提醒档位为 7 天、3 天、1 天、12 小时、3 小时和 1 小时，默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
 
 ## 命令概览
 

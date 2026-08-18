@@ -15,15 +15,13 @@ EventCategory = Literal[
     "寻访交换所",
     "免费寻访",
     "限时售卖",
+    "黄票商店",
     "周常",
     "月常",
     "自定义",
 ]
 EventSource = Literal["prts", "official", "recurring", "manual"]
 EventStatus = Literal["active", "paused", "expired"]
-PreferenceMode = Literal["subscribe", "mute"]
-
-
 CATEGORIES: tuple[EventCategory, ...] = (
     "活动关卡",
     "活动商店",
@@ -33,6 +31,7 @@ CATEGORIES: tuple[EventCategory, ...] = (
     "寻访交换所",
     "免费寻访",
     "限时售卖",
+    "黄票商店",
     "周常",
     "月常",
     "自定义",

@@ -178,9 +178,8 @@ def _member_help() -> str:
     return (
         "【明日方舟提醒】\n"
         "提醒 列表 [分类] [页码]\n"
-        "提醒 订阅事项 <ID> [7天 3天 1天 12小时 3小时 1小时]\n"
-        "提醒 订阅分类 <分类> [档位...]\n"
-        "提醒 忽略 <ID>｜提醒 恢复 <ID>\n"
+        "提醒 分类\n"
+        "提醒 订阅分类 <分类> [7天 3天 1天 12小时 3小时 1小时]\n"
         "提醒 取消分类 <分类>｜提醒 我的"
     )
 
@@ -225,16 +224,13 @@ async def _handle_member_command(
                 f"#{item.id}｜{item.category}｜{item.title}\n"
                 f"截止：{_format_deadline(item.deadline_at)}"
             )
-        lines.append("发送“提醒 订阅事项 <ID> [档位...]”加入提醒。")
+        lines.append("发送“提醒 订阅分类 <分类> [档位...]”持续订阅同类事项。")
         return "\n".join(lines)
     if arguments == "订阅事项" or arguments.startswith("订阅事项 "):
-        parts = arguments[len("订阅事项") :].split()
-        if not parts:
-            raise ValueError("格式：提醒 订阅事项 <ID> [档位...]")
-        event_id = _parse_event_id(parts[0])
-        leads = _parse_leads(parts[1:])
-        event_item = await service.subscribe_event(group_id, user_id, event_id, leads)
-        return f"已订阅 #{event_item.id} {event_item.title}：{_format_leads(leads)}。"
+        return (
+            "已不支持单次事项订阅。请使用“提醒 订阅分类 <分类> [档位...]”；"
+            "订阅后会持续提醒同类事项，直到发送“提醒 取消分类 <分类>”。"
+        )
     if arguments == "订阅分类" or arguments.startswith("订阅分类 "):
         parts = arguments[len("订阅分类") :].split()
         if not parts or parts[0] not in CATEGORIES:
@@ -250,30 +246,19 @@ async def _handle_member_command(
         removed = await service.unsubscribe_category(group_id, user_id, category)
         return "已取消分类订阅。" if removed else "你尚未订阅该分类。"
     if arguments == "忽略" or arguments.startswith("忽略 "):
-        event_item = await service.mute_event(
-            group_id, user_id, _parse_event_id(arguments[len("忽略") :])
-        )
-        return f"已忽略 #{event_item.id} {event_item.title}。"
+        return "已不支持忽略单个事项；如需停止提醒，请使用“提醒 取消分类 <分类>”。"
     if arguments == "恢复" or arguments.startswith("恢复 "):
-        event_item = await service.restore_event(
-            group_id, user_id, _parse_event_id(arguments[len("恢复") :])
-        )
-        return f"已恢复 #{event_item.id} 的分类继承；未订阅对应分类时将不再提醒。"
+        return "已不支持恢复单个事项；请使用“提醒 订阅分类 <分类> [档位...]”。"
     if arguments == "我的":
-        categories, events = await service.database.list_user_subscriptions(
+        categories = await service.database.list_user_subscriptions(
             group_id, user_id
         )
-        if not categories and not events:
+        if not categories:
             return "你还没有任何提醒订阅。"
         lines = ["【我的提醒】"]
         for row in categories:
             leads = json.loads(str(row["lead_times_json"]))
             lines.append(f"分类｜{row['category']}｜{_format_leads(leads)}")
-        for row in events:
-            mode = "忽略" if row["mode"] == "mute" else "事项"
-            leads = json.loads(str(row["lead_times_json"]))
-            suffix = "" if mode == "忽略" else f"｜{_format_leads(leads)}"
-            lines.append(f"{mode}｜#{row['event_id']} {row['title']}{suffix}")
         return "\n".join(lines)
     raise ValueError("提醒命令未识别；发送“提醒 帮助”查看用法")
 

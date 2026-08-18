@@ -45,10 +45,10 @@ class ReminderDatabase:
 
             return await asyncio.to_thread(run)
 
-    async def initialize(self) -> None:
+    async def initialize(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-        def run(connection: sqlite3.Connection) -> None:
+        def run(connection: sqlite3.Connection) -> bool:
             connection.execute("PRAGMA journal_mode=WAL")
             connection.execute("PRAGMA synchronous=NORMAL")
             connection.executescript(
@@ -160,8 +160,49 @@ class ReminderDatabase:
                 """,
                 (int(time.time()),),
             )
+            preferences = connection.execute(
+                """
+                SELECT p.group_id, p.user_id, p.mode, p.lead_times_json,
+                       e.category
+                FROM event_preferences p JOIN events e ON e.id = p.event_id
+                """
+            ).fetchall()
+            now = int(time.time())
+            for row in preferences:
+                if row["mode"] != "subscribe":
+                    continue
+                existing = connection.execute(
+                    """
+                    SELECT lead_times_json FROM category_subscriptions
+                    WHERE group_id = ? AND user_id = ? AND category = ?
+                    """,
+                    (row["group_id"], row["user_id"], row["category"]),
+                ).fetchone()
+                leads = set(self._decode_leads(str(row["lead_times_json"])))
+                if existing is not None:
+                    leads.update(self._decode_leads(str(existing["lead_times_json"])))
+                connection.execute(
+                    """
+                    INSERT INTO category_subscriptions(
+                        group_id, user_id, category, lead_times_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(group_id, user_id, category) DO UPDATE SET
+                        lead_times_json = excluded.lead_times_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        row["group_id"],
+                        row["user_id"],
+                        row["category"],
+                        self._encode_leads(leads),
+                        now,
+                    ),
+                )
+            if preferences:
+                connection.execute("DELETE FROM event_preferences")
+            return bool(preferences)
 
-        await self._write(run)
+        return await self._write(run)
 
     async def get_meta(self, key: str) -> str | None:
         def run(connection: sqlite3.Connection) -> str | None:
@@ -743,53 +784,11 @@ class ReminderDatabase:
 
         return await self._write(run)
 
-    async def set_event_preference(
-        self,
-        group_id: int,
-        user_id: int,
-        event_id: int,
-        mode: str,
-        leads: Iterable[int],
-    ) -> None:
-        now = int(time.time())
-        encoded = self._encode_leads(leads)
-
-        def run(connection: sqlite3.Connection) -> None:
-            connection.execute(
-                """
-                INSERT INTO event_preferences(
-                    group_id, user_id, event_id, mode, lead_times_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(group_id, user_id, event_id) DO UPDATE SET
-                    mode = excluded.mode,
-                    lead_times_json = excluded.lead_times_json,
-                    updated_at = excluded.updated_at
-                """,
-                (group_id, user_id, event_id, mode, encoded, now),
-            )
-
-        await self._write(run)
-
-    async def remove_event_preference(
-        self, group_id: int, user_id: int, event_id: int
-    ) -> bool:
-        def run(connection: sqlite3.Connection) -> bool:
-            cursor = connection.execute(
-                """
-                DELETE FROM event_preferences
-                WHERE group_id = ? AND user_id = ? AND event_id = ?
-                """,
-                (group_id, user_id, event_id),
-            )
-            return cursor.rowcount > 0
-
-        return await self._write(run)
-
     async def list_user_subscriptions(
         self, group_id: int, user_id: int
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        def run(connection: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-            categories = [
+    ) -> list[dict[str, Any]]:
+        def run(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            return [
                 dict(row)
                 for row in connection.execute(
                     """
@@ -799,19 +798,6 @@ class ReminderDatabase:
                     (group_id, user_id),
                 )
             ]
-            events = [
-                dict(row)
-                for row in connection.execute(
-                    """
-                    SELECT p.*, e.title, e.deadline_at
-                    FROM event_preferences p JOIN events e ON e.id = p.event_id
-                    WHERE p.group_id = ? AND p.user_id = ?
-                    ORDER BY e.deadline_at
-                    """,
-                    (group_id, user_id),
-                )
-            ]
-            return categories, events
 
         return await self._read(run)
 
@@ -842,22 +828,6 @@ class ReminderDatabase:
                 subscriptions[int(row["group_id"])][int(row["user_id"])] = (
                     self._decode_leads(str(row["lead_times_json"]))
                 )
-            preferences = connection.execute(
-                f"""
-                SELECT * FROM event_preferences
-                WHERE event_id = ? AND group_id IN ({placeholders})
-                """,
-                (event.id, *sorted(allowed)),
-            ).fetchall()
-            for row in preferences:
-                group_id = int(row["group_id"])
-                user_id = int(row["user_id"])
-                if row["mode"] == "mute":
-                    subscriptions[group_id].pop(user_id, None)
-                else:
-                    subscriptions[group_id][user_id] = self._decode_leads(
-                        str(row["lead_times_json"])
-                    )
             return subscriptions
 
         return await self._read(run)

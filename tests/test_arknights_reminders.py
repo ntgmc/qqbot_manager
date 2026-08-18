@@ -7,7 +7,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import nonebot
@@ -23,6 +23,7 @@ nonebot.init(
 )
 
 from plugins.arknights_reminders.config import Config
+from plugins.arknights_reminders.commands import _handle_member_command, _member_help
 from plugins.arknights_reminders.database import ReminderDatabase
 from plugins.arknights_reminders.models import (
     DEFAULT_LEAD_SECONDS,
@@ -209,9 +210,9 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self) -> None:
         self.temporary.cleanup()
 
-    async def test_event_preference_overrides_category_subscription(self) -> None:
+    async def test_event_preferences_migrate_to_category_subscriptions(self) -> None:
         now = int(time.time())
-        event = await self.database.create_manual_event(
+        first = await self.database.create_manual_event(
             canonical_key="event-one",
             title="测试活动商店",
             category="活动商店",
@@ -219,13 +220,80 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             deadline_at=now + 10_000,
             scope_group_id=None,
         )
-        await self.database.set_category_subscription(2_101, 10, "活动商店", (86_400,))
+        second = await self.database.create_manual_event(
+            canonical_key="event-two",
+            title="后续活动商店",
+            category="活动商店",
+            body="及时兑换",
+            deadline_at=now + 20_000,
+            scope_group_id=None,
+        )
         await self.database.set_category_subscription(2_101, 11, "活动商店", (86_400,))
-        await self.database.set_event_preference(2_101, 11, event.id, "mute", ())
-        await self.database.set_event_preference(2_101, 12, event.id, "subscribe", (3_600,))
-        subscribers = await self.database.effective_subscribers(event, {2_101, 2_102})
-        self.assertEqual(subscribers[2_101], {10: (86_400,), 12: (3_600,)})
-        self.assertEqual(subscribers[2_102], {})
+        await self.database.set_category_subscription(2_101, 12, "活动商店", (86_400,))
+
+        def insert_legacy_preferences(connection):
+            connection.executemany(
+                """
+                INSERT INTO event_preferences(
+                    group_id, user_id, event_id, mode,
+                    lead_times_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    (2_101, 11, first.id, "mute", "[]", now),
+                    (2_101, 12, first.id, "subscribe", "[3600]", now),
+                    (2_101, 13, first.id, "subscribe", "[43200]", now),
+                ),
+            )
+
+        await self.database._write(insert_legacy_preferences)
+        self.assertTrue(await self.database.initialize())
+
+        expected = {
+            11: (86_400,),
+            12: (3_600, 86_400),
+            13: (43_200,),
+        }
+        for event in (first, second):
+            subscribers = await self.database.effective_subscribers(
+                event, {2_101, 2_102}
+            )
+            self.assertEqual(subscribers[2_101], expected)
+            self.assertEqual(subscribers[2_102], {})
+
+        def count_preferences(connection):
+            return int(
+                connection.execute("SELECT COUNT(*) FROM event_preferences").fetchone()[0]
+            )
+
+        self.assertEqual(await self.database._read(count_preferences), 0)
+
+    async def test_effective_subscribers_ignore_legacy_event_preferences(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="category-only",
+            title="分类订阅测试",
+            category="活动商店",
+            body="及时兑换",
+            deadline_at=now + 10_000,
+            scope_group_id=None,
+        )
+        await self.database.set_category_subscription(2_101, 10, "活动商店", (86_400,))
+
+        def insert_legacy_mute(connection):
+            connection.execute(
+                """
+                INSERT INTO event_preferences(
+                    group_id, user_id, event_id, mode,
+                    lead_times_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (2_101, 10, event.id, "mute", "[]", now),
+            )
+
+        await self.database._write(insert_legacy_mute)
+        subscribers = await self.database.effective_subscribers(event, {2_101})
+        self.assertEqual(subscribers[2_101], {10: (86_400,)})
 
     async def test_claim_keeps_only_latest_missed_lead_per_user(self) -> None:
         now = int(time.time())
@@ -477,6 +545,54 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sent, 4)
         self.assertEqual(bot.send_group_message.await_count, 2)
 
+    async def test_initialize_rebuilds_deliveries_after_preference_migration(self) -> None:
+        now = int(time.time())
+        events = [
+            await self.database.create_manual_event(
+                canonical_key=f"legacy-subscription-{index}",
+                title=f"奖励领取 {index}",
+                category="奖励领取",
+                body="及时领取",
+                deadline_at=now + 10_000 + index,
+                scope_group_id=None,
+            )
+            for index in range(2)
+        ]
+
+        def insert_legacy_subscription(connection):
+            connection.execute(
+                """
+                INSERT INTO event_preferences(
+                    group_id, user_id, event_id, mode,
+                    lead_times_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (2_101, 14, events[0].id, "subscribe", "[3600]", now),
+            )
+
+        await self.database._write(insert_legacy_subscription)
+        await self.service.initialize()
+
+        def read_deliveries(connection):
+            return connection.execute(
+                """
+                SELECT event_id, lead_seconds, status FROM deliveries
+                WHERE group_id = ? AND user_id = ?
+                  AND event_id IN (?, ?)
+                ORDER BY event_id
+                """,
+                (2_101, 14, events[0].id, events[1].id),
+            ).fetchall()
+
+        deliveries = await self.database._read(read_deliveries)
+        self.assertEqual(
+            [(row["event_id"], row["lead_seconds"], row["status"]) for row in deliveries],
+            [
+                (events[0].id, 3_600, "pending"),
+                (events[1].id, 3_600, "pending"),
+            ],
+        )
+
     async def test_recurring_events_are_materialized(self) -> None:
         now = int(
             datetime(2026, 8, 17, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
@@ -484,12 +600,31 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.ensure_recurring_events(now)
         weekly = await self.database.list_active_events(now=now, category="周常")
         monthly = await self.database.list_active_events(now=now, category="月常")
+        yellow_shop = await self.database.list_active_events(
+            now=now, category="黄票商店"
+        )
         self.assertGreaterEqual(len(weekly), 8)
         self.assertGreaterEqual(len(monthly), 3)
+        self.assertGreaterEqual(len(yellow_shop), 8)
         first_weekly = datetime.fromtimestamp(
             min(item.deadline_at for item in weekly), ZoneInfo("Asia/Shanghai")
         )
         self.assertEqual((first_weekly.weekday(), first_weekly.hour), (0, 4))
+        self.assertIn("每周任务", weekly[0].body)
+        self.assertIn("剿灭", weekly[0].body)
+        self.assertIn("绿票商店", monthly[0].body)
+        self.assertIn("黄票商店", monthly[0].body)
+        self.assertIn("保全派驻", monthly[0].body)
+        rotations = sorted(
+            datetime.fromtimestamp(item.deadline_at, ZoneInfo("Asia/Shanghai"))
+            for item in yellow_shop
+        )
+        self.assertEqual(
+            rotations[0],
+            datetime(2026, 8, 27, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        self.assertEqual((rotations[1] - rotations[0]).days, 14)
+        self.assertIn("180", yellow_shop[0].body)
 
     async def test_recurring_refresh_preserves_manual_override(self) -> None:
         now = int(
@@ -515,6 +650,37 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         assert refreshed is not None
         self.assertEqual(refreshed.deadline_at, changed_deadline)
         self.assertTrue(refreshed.manual_locked)
+
+
+class CommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_member_help_only_offers_category_subscriptions(self) -> None:
+        help_text = _member_help()
+        self.assertIn("提醒 订阅分类", help_text)
+        self.assertNotIn("提醒 订阅事项", help_text)
+        self.assertNotIn("提醒 忽略", help_text)
+
+    async def test_legacy_event_commands_explain_category_subscription(self) -> None:
+        event = SimpleNamespace(
+            data=SimpleNamespace(peer_id=2_101),
+            get_user_id=lambda: "10",
+        )
+        with patch(
+            "plugins.arknights_reminders.commands.get_service",
+            return_value=SimpleNamespace(),
+        ):
+            subscribe = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅事项 12"
+            )
+            mute = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 忽略 12"
+            )
+            restore = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 恢复 12"
+            )
+        self.assertIn("不支持单次事项订阅", subscribe)
+        self.assertIn("订阅分类", subscribe)
+        self.assertIn("取消分类", mute)
+        self.assertIn("订阅分类", restore)
 
 
 if __name__ == "__main__":

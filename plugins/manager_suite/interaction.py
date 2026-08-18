@@ -296,7 +296,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "none",
         False,
         "arknights_reminders",
-        "提醒 [列表|订阅事项|订阅分类|忽略|恢复|我的 ...]",
+        "提醒 [列表|分类|订阅分类|取消分类|我的 ...]",
         "管理明日方舟截止提醒订阅",
     ),
     CommandSpec(

@@ -83,9 +83,15 @@ class ReminderService:
         return set(self.config.arknights_reminder_group_ids)
 
     async def initialize(self) -> None:
-        await self.database.initialize()
-        await self.ensure_recurring_events()
-        await self.database.expire_events(int(time.time()))
+        migrated_preferences = await self.database.initialize()
+        now = int(time.time())
+        await self.ensure_recurring_events(now)
+        await self.database.expire_events(now)
+        if migrated_preferences:
+            for event in await self.database.list_active_events(now=now):
+                await self.rebuild_event_deliveries(
+                    event, now=now, allow_catchup=False
+                )
 
     async def _match_existing_canonical(
         self, observation: SourceObservation
@@ -477,7 +483,7 @@ class ReminderService:
                 key,
                 "明日方舟周常重置",
                 "周常",
-                "请检查剿灭、周任务，以及本周可能过期的限时理智药剂。",
+                "请完成每周任务，检查本周剿灭作战进度与报酬，并使用可能过期的周期限理智药剂。",
                 deadline,
             )
 
@@ -491,13 +497,31 @@ class ReminderService:
                     key,
                     "明日方舟月常重置",
                     "月常",
-                    "请检查凭证交易所和当月限定内容。",
+                    "请检查绿票商店、黄票商店和保全派驻的月度刷新内容。",
                     candidate,
                 )
             month += 1
             if month == 13:
                 month = 1
                 year += 1
+
+        rotation_interval = timedelta(days=14)
+        yellow_shop = datetime(2026, 8, 13, 4, 0, tzinfo=zone)
+        if yellow_shop <= current:
+            elapsed = current - yellow_shop
+            yellow_shop += rotation_interval * (
+                elapsed // rotation_interval + 1
+            )
+        for index in range(8):
+            deadline = yellow_shop + rotation_interval * index
+            key = f"recurring:yellow-shop:{deadline.date().isoformat()}"
+            await materialize(
+                key,
+                "高级凭证区180黄票干员刷新",
+                "黄票商店",
+                "高级凭证区可用180高级凭证兑换的六星干员即将轮换，请按需在刷新前完成兑换。",
+                deadline,
+            )
 
     async def rebuild_event_deliveries(
         self,
@@ -540,51 +564,6 @@ class ReminderService:
         for event in await self.database.list_active_events(now=now, category=category):
             await self.rebuild_event_deliveries(event, now=now, allow_catchup=False)
         return removed
-
-    async def subscribe_event(
-        self, group_id: int, user_id: int, event_id: int, leads: tuple[int, ...]
-    ) -> ReminderEvent:
-        event = await self.database.get_event(event_id)
-        if (
-            event is None
-            or event.status != "active"
-            or event.deadline_at <= int(time.time())
-            or event.scope_group_id not in (None, group_id)
-        ):
-            raise ValueError("事项不存在、已截止或不属于当前群")
-        await self.database.set_event_preference(
-            group_id, user_id, event_id, "subscribe", leads
-        )
-        await self.rebuild_event_deliveries(
-            event, now=int(time.time()), allow_catchup=False
-        )
-        return event
-
-    async def mute_event(
-        self, group_id: int, user_id: int, event_id: int
-    ) -> ReminderEvent:
-        event = await self.database.get_event(event_id)
-        if event is None or event.scope_group_id not in (None, group_id):
-            raise ValueError("事项不存在或不属于当前群")
-        await self.database.set_event_preference(
-            group_id, user_id, event_id, "mute", ()
-        )
-        await self.rebuild_event_deliveries(
-            event, now=int(time.time()), allow_catchup=False
-        )
-        return event
-
-    async def restore_event(
-        self, group_id: int, user_id: int, event_id: int
-    ) -> ReminderEvent:
-        event = await self.database.get_event(event_id)
-        if event is None or event.scope_group_id not in (None, group_id):
-            raise ValueError("事项不存在或不属于当前群")
-        await self.database.remove_event_preference(group_id, user_id, event_id)
-        await self.rebuild_event_deliveries(
-            event, now=int(time.time()), allow_catchup=False
-        )
-        return event
 
     async def create_manual_event(
         self,
