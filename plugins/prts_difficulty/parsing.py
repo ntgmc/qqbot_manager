@@ -112,11 +112,42 @@ class OperatorCatalog:
         self.by_name = {operator.name: operator for operator in operators}
 
     @classmethod
-    def from_payload(cls, payload: Any) -> "OperatorCatalog":
+    def from_payload(
+        cls,
+        payload: Any,
+        *,
+        progression_payload: Any = None,
+        release_payload: Any = None,
+    ) -> "OperatorCatalog":
         rows = payload.get("OPERATORS", []) if isinstance(payload, dict) else payload
         operators: list[OperatorInfo] = []
         if not isinstance(rows, list):
             raise ValueError("干员元数据格式不正确")
+        progression_rows = progression_payload
+        if isinstance(progression_rows, dict) and isinstance(
+            progression_rows.get("data"), dict
+        ):
+            progression_rows = progression_rows["data"]
+        if isinstance(progression_rows, dict):
+            progression_rows = progression_rows.get("result", [])
+        progression_by_id = {
+            str(row.get("charId", "")): row
+            for row in progression_rows or []
+            if isinstance(row, dict) and str(row.get("charId", ""))
+        }
+        releases = release_payload if isinstance(release_payload, dict) else {}
+
+        def count_at_least(values: Any, target: int, denominator: int) -> float:
+            if not isinstance(values, dict) or denominator <= 0:
+                return 0.0
+            total = 0
+            for rank in range(target, 4):
+                try:
+                    total += max(0, int(values.get(str(rank), values.get(rank, 0))))
+                except (TypeError, ValueError):
+                    continue
+            return min(1.0, total / denominator)
+
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -133,11 +164,66 @@ class OperatorCatalog:
                 rarity = max(0, min(6, int(row.get("rarity", 6))))
             except (TypeError, ValueError):
                 rarity = 6
+            progression = progression_by_id.get(operator_id, {})
+            try:
+                own = max(0, int(progression.get("own", 0)))
+                sample_size = max(0, int(progression.get("sampleSize", 0)))
+            except (TypeError, ValueError):
+                own = 0
+                sample_size = 0
+            own_rate = min(1.0, own / sample_size) if sample_size > 0 else None
+            elite2_rate = (
+                count_at_least(progression.get("elite"), 2, own)
+                if own > 0
+                else None
+            )
+            skill_rates = (
+                tuple(
+                    tuple(
+                        count_at_least(
+                            progression.get(f"skill{index}"),
+                            target,
+                            own,
+                        )
+                        for target in range(1, 4)
+                    )
+                    for index in range(1, 4)
+                )
+                if own > 0
+                else ()
+            )
+            module_rows = [
+                progression.get(f"mod{module_type}")
+                for module_type in ("X", "Y", "D", "A", "B")
+                if isinstance(progression.get(f"mod{module_type}"), dict)
+            ]
+            module_rates = (
+                tuple(
+                    max(
+                        count_at_least(module, target, own)
+                        for module in module_rows
+                    )
+                    for target in range(1, 4)
+                )
+                if own > 0 and module_rows
+                else None
+            )
+            release = releases.get(operator_id, {})
+            if not isinstance(release, dict):
+                release = {}
+            release_date = str(release.get("updateTime", ""))[:10].replace("/", "-")
             operators.append(
                 OperatorInfo(
                     name=name,
                     rarity=rarity,
                     operator_id=operator_id,
+                    own_rate=own_rate,
+                    elite2_rate=elite2_rate,
+                    skill_mastery_rates=skill_rates,
+                    module_rank_rates=module_rates,
+                    progression_sample_size=sample_size,
+                    obtain_approach=str(release.get("obtainApproach", "")),
+                    release_date=release_date,
                 )
             )
         if not operators:
@@ -295,6 +381,7 @@ def resolve_requirement(
         if values:
             for key, value in values.items():
                 setattr(requirement, key, value)
+                requirement.specified_fields.add(key)
             requirement.sources.add(source)
     structured = _structured_requirement(operator.get("requirements"))
     if structured is not None:
@@ -304,5 +391,6 @@ def resolve_requirement(
             if key in {"level", "skill_level", "potentiality"} and value == 0:
                 continue
             setattr(requirement, key, value)
+            requirement.specified_fields.add(key)
         requirement.sources.add("structured")
     return requirement

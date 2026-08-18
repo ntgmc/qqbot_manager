@@ -17,6 +17,12 @@ class Config(BaseModel):
         "https://raw.githubusercontent.com/ZOOT-Plus/zoot-plus-frontend/"
         "dev/src/models/generated/operators.json"
     )
+    prts_operator_statistics_url: str = (
+        "https://backend.yituliu.cn/survey/operator/result/v2"
+    )
+    prts_operator_release_url: str = (
+        "https://ark.yituliu.cn/json/operator_update_time.json"
+    )
     prts_refresh_time: str = "04:30"
     prts_stale_hours: int = Field(default=36, ge=1, le=24 * 30)
     prts_request_timeout_seconds: float = Field(default=15, gt=0, le=120)
@@ -49,6 +55,14 @@ class Config(BaseModel):
         self.prts_operator_metadata_url = self._validate_remote_url(
             self.prts_operator_metadata_url,
             "PRTS_OPERATOR_METADATA_URL",
+        )
+        self.prts_operator_statistics_url = self._validate_remote_url(
+            self.prts_operator_statistics_url,
+            "PRTS_OPERATOR_STATISTICS_URL",
+        )
+        self.prts_operator_release_url = self._validate_remote_url(
+            self.prts_operator_release_url,
+            "PRTS_OPERATOR_RELEASE_URL",
         )
         try:
             hour_text, minute_text = self.prts_refresh_time.split(":", 1)

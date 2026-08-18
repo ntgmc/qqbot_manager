@@ -22,6 +22,13 @@ class OperatorInfo:
     name: str
     rarity: int
     operator_id: str = ""
+    own_rate: float | None = None
+    elite2_rate: float | None = None
+    skill_mastery_rates: tuple[tuple[float, float, float], ...] = ()
+    module_rank_rates: tuple[float, float, float] | None = None
+    progression_sample_size: int = 0
+    obtain_approach: str = ""
+    release_date: str = ""
 
 
 @dataclass(slots=True)
@@ -32,6 +39,7 @@ class Requirement:
     module: int = 0
     potentiality: int = 1
     sources: set[str] = field(default_factory=set)
+    specified_fields: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +69,8 @@ class OperatorObservation:
     rarity_score: float = 0.0
     training_score: float = 0.0
     source_type: str = "prts_homework"
+    training_specified: bool = False
+    availability_known: bool = False
 
 
 @dataclass(slots=True)
@@ -89,6 +99,8 @@ class HomeworkScore:
     requirement_sources: tuple[str, ...]
     summary_hash: str
     operator_observations: tuple[OperatorObservation, ...] = ()
+    training_specified: bool = False
+    availability_coverage: float = 0.0
 
     @property
     def aggregation_weight(self) -> float:
@@ -120,6 +132,8 @@ class StageScore:
     insufficient_samples: bool = False
     low_score_fallback: bool = False
     computed_at: int = 0
+    training_coverage: float = 0.0
+    availability_coverage: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +221,8 @@ class OperatorScore:
     typical_percentile: float = 0
     correlation_label: str = ""
     stage_id: str = ""
+    training_coverage: float = 0.0
+    availability_coverage: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

@@ -74,16 +74,15 @@ class DifficultyService:
             self._refresh_task is not None and not self._refresh_task.done()
         )
 
-    async def _operator_catalog(self) -> OperatorCatalog:
+    async def _operator_payload(self) -> Any:
         try:
             payload = await self.client.fetch_operator_payload()
-            catalog = OperatorCatalog.from_payload(payload)
             self.operator_cache_path.parent.mkdir(parents=True, exist_ok=True)
             self.operator_cache_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            return catalog
+            return payload
         except Exception as error:
             logger.warning(
                 "更新 PRTS 干员元数据失败，使用本地缓存：error_type={}",
@@ -92,10 +91,60 @@ class DifficultyService:
         for path in (self.operator_cache_path, self.bundled_operator_path):
             try:
                 if path.is_file():
-                    return OperatorCatalog.from_file(path)
+                    return json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError, json.JSONDecodeError):
                 logger.warning("读取 PRTS 干员元数据失败：path={}", path)
         raise RuntimeError("没有可用的 PRTS 干员元数据")
+
+    async def _optional_operator_payload(
+        self,
+        method_name: str,
+        cache_name: str,
+        label: str,
+    ) -> Any:
+        cache_path = self.operator_cache_path.parent / cache_name
+        fetcher = getattr(self.client, method_name, None)
+        if callable(fetcher):
+            try:
+                payload = await fetcher()
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(
+                    json.dumps(payload, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+                return payload
+            except Exception as error:
+                logger.warning(
+                    "更新{}失败，使用本地缓存：error_type={}",
+                    label,
+                    type(error).__name__,
+                )
+        try:
+            if cache_path.is_file():
+                return json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError):
+            logger.warning("读取{}缓存失败：path={}", label, cache_path)
+        return None
+
+    async def _operator_catalog(self) -> OperatorCatalog:
+        payload, progression, releases = await asyncio.gather(
+            self._operator_payload(),
+            self._optional_operator_payload(
+                "fetch_operator_statistics_payload",
+                "prts_operator_statistics.json",
+                "一图流干员统计",
+            ),
+            self._optional_operator_payload(
+                "fetch_operator_release_payload",
+                "prts_operator_releases.json",
+                "一图流干员实装信息",
+            ),
+        )
+        return OperatorCatalog.from_payload(
+            payload,
+            progression_payload=progression,
+            release_payload=releases,
+        )
 
     @staticmethod
     def _eligible_summary(
@@ -696,6 +745,11 @@ def combine_stage_scores(rows: list[StageScore]) -> list[StageScore]:
                     row.low_score_fallback for row in modes.values()
                 ),
                 computed_at=max(row.computed_at for row in modes.values()),
+                training_coverage=round(combined_value("training_coverage"), 4),
+                availability_coverage=round(
+                    combined_value("availability_coverage"),
+                    4,
+                ),
             )
         )
 

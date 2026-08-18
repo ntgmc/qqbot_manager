@@ -333,6 +333,8 @@ class DifficultyDatabase:
                         "rarity_score": observation.rarity_score,
                         "training_score": observation.training_score,
                         "source_type": observation.source_type,
+                        "training_specified": observation.training_specified,
+                        "availability_known": observation.availability_known,
                     },
                     ensure_ascii=False,
                     separators=(",", ":"),

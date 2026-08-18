@@ -6,7 +6,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
@@ -28,6 +28,7 @@ nonebot.init(
 
 from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
 from plugins.prts_difficulty.commands import (
+    _format_stage,
     _format_stage_identity,
     _format_status,
     _handle_event_ranking,
@@ -50,8 +51,10 @@ from plugins.prts_difficulty.models import (
     HomeworkScore,
     HomeworkSummary,
     OperatorObservation,
+    OperatorInfo,
     OperatorRankingPage,
     OperatorScore,
+    Requirement,
     StageInfo,
     StageScore,
     SyncStatus,
@@ -70,10 +73,12 @@ from plugins.prts_difficulty.scoring import (
     aggregate_stage_scores,
     aggregate_operator_scores,
     confidence_score,
+    acquisition_cost,
     execution_cost,
     extract_operator_observations,
     rarity_cost,
     score_homework,
+    training_cost,
     weighted_quantile,
 )
 from plugins.prts_difficulty.service import (
@@ -146,6 +151,8 @@ def make_homework_score(
         requirement_sources=("default",),
         summary_hash=f"hash-{homework_id}",
         operator_observations=operator_observations,
+        training_specified=True,
+        availability_coverage=1,
     )
 
 
@@ -178,6 +185,8 @@ def make_stage_score(
         training_score=40,
         execution_score=50,
         computed_at=1_786_787_200,
+        training_coverage=1,
+        availability_coverage=1,
     )
 
 
@@ -302,6 +311,43 @@ class ParsingTests(unittest.TestCase):
             (requirement.elite, requirement.level, requirement.skill_level),
             (2, 60, 10),
         )
+        self.assertEqual(requirement.specified_fields, set())
+
+    def test_operator_catalog_merges_progression_and_release_data(self) -> None:
+        catalog = OperatorCatalog.from_payload(
+            {"OPERATORS": [{"id": "char_test", "name": "测试", "rarity": 6}]},
+            progression_payload={
+                "code": 200,
+                "data": {
+                    "result": [
+                        {
+                            "charId": "char_test",
+                            "own": 100,
+                            "sampleSize": 200,
+                            "elite": {"0": 20, "1": 20, "2": 60},
+                            "skill1": {"0": 40, "1": 10, "2": 20, "3": 30},
+                            "skill2": {"0": 100},
+                            "skill3": {"0": 100},
+                            "modX": {"0": 70, "1": 10, "2": 10, "3": 10},
+                        }
+                    ]
+                },
+            },
+            release_payload={
+                "char_test": {
+                    "updateTime": "2026/07/17 12:00:00",
+                    "obtainApproach": "限定干员",
+                }
+            },
+        )
+        info, known = catalog.get("测试")
+        self.assertTrue(known)
+        self.assertEqual(info.own_rate, 0.5)
+        self.assertEqual(info.elite2_rate, 0.6)
+        self.assertEqual(info.skill_mastery_rates[0], (0.6, 0.5, 0.3))
+        self.assertEqual(info.module_rank_rates, (0.3, 0.2, 0.1))
+        self.assertEqual(info.obtain_approach, "限定干员")
+        self.assertEqual(info.release_date, "2026-07-17")
 
 
 class ScoringTests(unittest.TestCase):
@@ -350,6 +396,88 @@ class ScoringTests(unittest.TestCase):
         self.assertAlmostEqual(rarity_cost(4) * 100, 100 / 9)
         self.assertAlmostEqual(rarity_cost(5) * 100, 400 / 9)
         self.assertEqual(rarity_cost(6), 1)
+
+    def test_acquisition_cost_distinguishes_channel_and_recency(self) -> None:
+        regular_old = OperatorInfo(
+            name="老常驻",
+            rarity=6,
+            own_rate=0.5,
+            obtain_approach="常驻干员",
+            release_date="2020-01-01",
+        )
+        limited_old = OperatorInfo(
+            name="老限定",
+            rarity=6,
+            own_rate=0.5,
+            obtain_approach="限定干员",
+            release_date="2020-01-01",
+        )
+        regular_new = OperatorInfo(
+            name="新常驻",
+            rarity=6,
+            own_rate=0.5,
+            obtain_approach="常驻干员",
+            release_date="2026-08-01",
+        )
+        scored_on = date(2026, 8, 18)
+        self.assertGreater(
+            acquisition_cost(limited_old, scored_on=scored_on),
+            acquisition_cost(regular_old, scored_on=scored_on),
+        )
+        self.assertGreater(
+            acquisition_cost(regular_new, scored_on=scored_on),
+            acquisition_cost(regular_old, scored_on=scored_on),
+        )
+
+    def test_training_cost_uses_empirical_milestone_rates(self) -> None:
+        common_training = OperatorInfo(
+            name="常见练度",
+            rarity=6,
+            elite2_rate=0.9,
+            skill_mastery_rates=((0.8, 0.7, 0.6),) * 3,
+            module_rank_rates=(0.7, 0.6, 0.5),
+        )
+        rare_training = OperatorInfo(
+            name="罕见练度",
+            rarity=6,
+            elite2_rate=0.2,
+            skill_mastery_rates=((0.2, 0.1, 0.05),) * 3,
+            module_rank_rates=(0.2, 0.1, 0.05),
+        )
+        requirement = Requirement(
+            elite=2,
+            level=60,
+            skill_level=10,
+            module=3,
+            specified_fields={"elite", "level", "skill_level", "module"},
+        )
+        common_cost = training_cost(common_training, requirement, skill_index=1)
+        rare_cost = training_cost(rare_training, requirement, skill_index=1)
+        self.assertIsNotNone(common_cost)
+        self.assertIsNotNone(rare_cost)
+        self.assertGreater(rare_cost, common_cost)
+
+    def test_unspecified_training_is_excluded_instead_of_defaulted(self) -> None:
+        summary = make_summary(
+            10,
+            {
+                "stage_name": "main_01-01",
+                "doc": {},
+                "opers": [{"name": "六星"}],
+                "groups": [],
+                "actions": [],
+            },
+        )
+        score = score_homework(
+            summary,
+            stage=self.stage,
+            mode_mask=MODE_NORMAL,
+            catalog=self.catalog,
+            p95_views=1_000,
+            p95_votes=100,
+        )
+        self.assertFalse(score.training_specified)
+        self.assertEqual(score.training_score, 0)
 
     def test_execution_cost_increases_with_actions(self) -> None:
         simple = execution_cost([{"type": "Deploy", "name": "六星"}])
@@ -755,6 +883,29 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(PrtsApiError):
                 await client.fetch_stages()
 
+    async def test_fetches_operator_statistics_and_release_payloads(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/statistics":
+                return httpx.Response(
+                    200,
+                    json={"code": 200, "data": {"result": []}},
+                )
+            if request.url.path == "/releases":
+                return httpx.Response(200, json={"char_test": {}})
+            raise AssertionError(request.url)
+
+        config = Config(
+            prts_request_retries=0,
+            prts_operator_statistics_url="http://localhost/statistics",
+            prts_operator_release_url="http://localhost/releases",
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            client = PrtsClient(config, http)
+            statistics = await client.fetch_operator_statistics_payload()
+            releases = await client.fetch_operator_release_payload()
+        self.assertEqual(statistics["code"], 200)
+        self.assertIn("char_test", releases)
+
     async def test_decodes_github_operator_content(self) -> None:
         source = json.dumps(
             {"OPERATORS": [{"id": "one", "name": "测试", "rarity": 6}]}
@@ -954,6 +1105,33 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                     ]
                 }
 
+            async def fetch_operator_statistics_payload(self):
+                return {
+                    "code": 200,
+                    "data": {
+                        "result": [
+                            {
+                                "charId": "six",
+                                "own": 50,
+                                "sampleSize": 100,
+                                "elite": {"0": 5, "1": 5, "2": 40},
+                                "skill1": {"0": 20, "3": 30},
+                                "skill2": {"0": 50},
+                                "skill3": {"0": 50},
+                                "modX": {"0": 50},
+                            }
+                        ]
+                    },
+                }
+
+            async def fetch_operator_release_payload(self):
+                return {
+                    "six": {
+                        "updateTime": "2026/01/01 12:00:00",
+                        "obtainApproach": "常驻干员",
+                    }
+                }
+
             async def fetch_detail(self, _homework_id: int):
                 return {
                     **content,
@@ -988,6 +1166,14 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.details_total, 1)
         self.assertEqual(len(rows), 1)
         self.assertGreater(rows[0].typical_score, 0)
+        self.assertEqual(rows[0].availability_coverage, 1)
+        self.assertEqual(rows[0].training_coverage, 1)
+        self.assertTrue(
+            (Path(self.temp.name) / "prts_operator_statistics.json").is_file()
+        )
+        self.assertTrue(
+            (Path(self.temp.name) / "prts_operator_releases.json").is_file()
+        )
         self.assertEqual(ranking.items[0].stage_id, "main_01-01")
         self.assertEqual(operator_ranking.items[0].operator_name, "测试六星")
         self.assertEqual(stage_operators[0].operator_name, "测试六星")
@@ -1304,6 +1490,15 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandAndRuntimeTests(unittest.TestCase):
+    def test_stage_format_reports_acquisition_and_training_coverage(self) -> None:
+        score = make_stage_score(50)
+        score.training_coverage = 0
+        score.availability_coverage = 0.75
+        output = _format_stage(score)
+        self.assertIn("获取 30.0（覆盖 75%）", output)
+        self.assertIn("培养 未标注", output)
+        self.assertNotIn("星级", output)
+
     @staticmethod
     def _group_event(*segments: MessageSegment, to_me: bool = False) -> GroupMessageEvent:
         event = GroupMessageEvent.model_validate(

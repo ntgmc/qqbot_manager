@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date
 from statistics import mean
 from typing import Any, Iterable, Sequence
 
@@ -11,7 +13,9 @@ from .models import (
     HomeworkScore,
     HomeworkSummary,
     OperatorObservation,
+    OperatorInfo,
     OperatorScore,
+    Requirement,
     StageInfo,
     StageScore,
 )
@@ -59,44 +63,94 @@ def confidence_score(
     return round(100 * volume * reputation, 4)
 
 
-def _level_progress(rarity: int, elite: int, level: int) -> float:
-    rarity = max(0, min(6, rarity))
-    elite = max(0, min(2, elite))
-    level = max(1, level)
-    if rarity >= 6:
-        elite_one, elite_two, maximum = 50, 80, 90
-    elif rarity == 5:
-        elite_one, elite_two, maximum = 50, 70, 80
-    elif rarity == 4:
-        elite_one, elite_two, maximum = 50, 60, 70
-    elif rarity == 3:
-        elite_one, elite_two, maximum = 50, 0, 55
-    else:
-        elite_one, elite_two, maximum = 0, 0, 30
-
-    if elite >= 2 and elite_two:
-        cumulative = elite_one + elite_two + min(level, maximum)
-        total = elite_one + elite_two + maximum
-    elif elite >= 1 and elite_one:
-        cumulative = elite_one + min(level, elite_two or maximum)
-        total = elite_one + elite_two + maximum
-    else:
-        cumulative = min(level, elite_one or maximum)
-        total = elite_one + elite_two + maximum
-    return min(1.0, cumulative / max(1, total))
-
-
-def training_cost(rarity: int, requirement: Any) -> float:
-    level = _level_progress(rarity, requirement.elite, requirement.level)
-    skill = min(1.0, max(0.0, (requirement.skill_level - 1) / 9))
-    module = min(1.0, max(0.0, requirement.module / 3))
-    potential = min(1.0, max(0.0, (requirement.potentiality - 1) / 5))
-    return 0.55 * level + 0.30 * skill + 0.10 * module + 0.05 * potential
-
-
 def rarity_cost(rarity: int) -> float:
     normalized = min(1.0, max(0.0, (rarity - 3) / 3))
     return normalized * normalized
+
+
+def acquisition_cost(info: OperatorInfo, *, scored_on: date | None = None) -> float:
+    if info.own_rate is None:
+        scarcity = rarity_cost(info.rarity)
+    else:
+        own_rate = min(0.90, max(0.05, info.own_rate))
+        scarcity = math.log(0.90 / own_rate) / math.log(18)
+    approach = info.obtain_approach
+    channel = 1.0 if "限定" in approach else 0.1 if "赠送" in approach else 0.0
+    recency = 0.0
+    if info.release_date:
+        try:
+            released = date.fromisoformat(info.release_date)
+            age_days = max(0, ((scored_on or date.today()) - released).days)
+            recency = 2 ** (-age_days / 365)
+        except ValueError:
+            pass
+    return min(1.0, max(0.0, 0.70 * scarcity + 0.20 * channel + 0.10 * recency))
+
+
+def training_cost(
+    info: OperatorInfo,
+    requirement: Requirement,
+    *,
+    skill_index: int | None = None,
+) -> float | None:
+    fields = requirement.specified_fields
+    components: list[tuple[float, float]] = []
+    if "elite" in fields or "level" in fields:
+        if "elite" not in fields:
+            promotion = 0.5 * min(1.0, max(0.0, requirement.level / 90))
+        elif requirement.elite >= 2:
+            elite_scarcity = (
+                1 - info.elite2_rate
+                if info.elite2_rate is not None
+                else 0.65
+            )
+            level_effort = 0.60 + 0.40 * min(
+                1.0,
+                max(0.0, requirement.level / 90),
+            )
+            promotion = 0.65 * elite_scarcity + 0.35 * level_effort
+        elif requirement.elite == 1:
+            promotion = 0.30 + 0.25 * min(
+                1.0,
+                max(0.0, requirement.level / 80),
+            )
+        else:
+            promotion = 0.15 * min(1.0, max(0.0, requirement.level / 50))
+        components.append((0.45, promotion))
+
+    if "skill_level" in fields:
+        if requirement.skill_level <= 7:
+            skill = 0.20 * min(1.0, max(0.0, requirement.skill_level / 7))
+        else:
+            target = min(3, max(1, requirement.skill_level - 7))
+            rates = info.skill_mastery_rates
+            if rates:
+                if skill_index is not None and 1 <= skill_index <= len(rates):
+                    mastery_rate = rates[skill_index - 1][target - 1]
+                else:
+                    mastery_rate = max(rate[target - 1] for rate in rates)
+                skill = 1 - mastery_rate
+            else:
+                skill = (0.45, 0.70, 1.0)[target - 1]
+        components.append((0.35, skill))
+
+    if "module" in fields and requirement.module > 0:
+        target = min(3, max(1, requirement.module))
+        module = (
+            1 - info.module_rank_rates[target - 1]
+            if info.module_rank_rates is not None
+            else (0.40, 0.70, 1.0)[target - 1]
+        )
+        components.append((0.15, module))
+
+    if "potentiality" in fields and requirement.potentiality > 1:
+        potential = min(1.0, max(0.0, (requirement.potentiality - 1) / 5))
+        components.append((0.05, potential))
+
+    if not components:
+        return None
+    weight = sum(item[0] for item in components)
+    return min(1.0, max(0.0, sum(w * value for w, value in components) / weight))
 
 
 def execution_cost(actions: Any) -> float | None:
@@ -131,12 +185,23 @@ def execution_cost(actions: Any) -> float | None:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OperatorCost:
+    name: str
+    acquisition: float
+    training: float | None
+    known: bool
+    availability_known: bool
+    sources: set[str]
+
+
 def _operator_values(
     operator: dict[str, Any],
     catalog: OperatorCatalog,
     operator_text: dict[str, dict[str, int]],
     global_text: dict[str, int],
-) -> tuple[float, float, bool, set[str]]:
+    scored_on: date | None,
+) -> _OperatorCost:
     name = str(operator.get("name", "")).strip()
     info, known = catalog.get(name)
     requirement = resolve_requirement(
@@ -145,8 +210,22 @@ def _operator_values(
         operator_text.get(name),
         global_text,
     )
-    rarity = rarity_cost(info.rarity)
-    return rarity, training_cost(info.rarity, requirement), known, requirement.sources
+    try:
+        skill_index = int(operator.get("skill", 0))
+    except (TypeError, ValueError):
+        skill_index = 0
+    return _OperatorCost(
+        name=name,
+        acquisition=acquisition_cost(info, scored_on=scored_on),
+        training=training_cost(
+            info,
+            requirement,
+            skill_index=skill_index if 1 <= skill_index <= 3 else None,
+        ),
+        known=known,
+        availability_known=info.own_rate is not None,
+        sources=requirement.sources,
+    )
 
 
 def _finite_float(value: Any, default: float | None = None) -> float | None:
@@ -189,6 +268,8 @@ def _is_public_operator_observation(observation: OperatorObservation) -> bool:
 def extract_operator_observations(
     content: dict[str, Any],
     catalog: OperatorCatalog,
+    *,
+    scored_on: date | None = None,
 ) -> tuple[OperatorObservation, ...]:
     """Extract fixed and alternative roster mentions with per-homework weights."""
     raw_operators = content.get("opers") if isinstance(content.get("opers"), list) else []
@@ -223,8 +304,17 @@ def extract_operator_observations(
             operator_text.get(name),
             global_text,
         )
-        rarity_score = 100 * rarity_cost(info.rarity)
-        training_score_value = 100 * training_cost(info.rarity, requirement)
+        try:
+            skill_index = int(operator.get("skill", 0))
+        except (TypeError, ValueError):
+            skill_index = 0
+        training = training_cost(
+            info,
+            requirement,
+            skill_index=skill_index if 1 <= skill_index <= 3 else None,
+        )
+        rarity_score = 100 * acquisition_cost(info, scored_on=scored_on)
+        training_score_value = 100 * (training or 0)
         previous = observations.get(name)
         if previous is None:
             observations[name] = OperatorObservation(
@@ -236,6 +326,8 @@ def extract_operator_observations(
                 known=known,
                 rarity_score=round(rarity_score, 4),
                 training_score=round(training_score_value, 4),
+                training_specified=training is not None,
+                availability_known=info.own_rate is not None,
             )
             return
         merged_weight = min(1.0, previous.occurrence_weight + max(0.0, weight))
@@ -248,6 +340,8 @@ def extract_operator_observations(
             known=previous.known and known,
             rarity_score=max(previous.rarity_score, rarity_score),
             training_score=max(previous.training_score, training_score_value),
+            training_specified=previous.training_specified or training is not None,
+            availability_known=previous.availability_known or info.own_rate is not None,
         )
 
     fixed_names: set[str] = set()
@@ -286,6 +380,7 @@ def score_homework(
     p95_views: int,
     p95_votes: int,
     detail_content: dict[str, Any] | None = None,
+    scored_on: date | None = None,
 ) -> HomeworkScore:
     content = dict(summary.content)
     if detail_content:
@@ -308,9 +403,13 @@ def score_homework(
     doc = content.get("doc") if isinstance(content.get("doc"), dict) else {}
     description = f"{doc.get('title', '')}\n{doc.get('details', '')}"
     operator_text, global_text = parse_text_requirements(description, names)
-    observations = extract_operator_observations(content, catalog)
+    observations = extract_operator_observations(
+        content,
+        catalog,
+        scored_on=scored_on,
+    )
 
-    selected: list[tuple[str, float, float, bool, set[str]]] = []
+    selected: list[_OperatorCost] = []
     selected_names: set[str] = set()
     for operator in raw_operators:
         if not isinstance(operator, dict):
@@ -318,59 +417,75 @@ def score_homework(
         name = str(operator.get("name", "")).strip()
         if not name or name in selected_names:
             continue
-        rarity, training, known, sources = _operator_values(
+        value = _operator_values(
             operator,
             catalog,
             operator_text,
             global_text,
+            scored_on,
         )
-        selected.append((name, rarity, training, known, sources))
+        selected.append(value)
         selected_names.add(name)
 
     for group in raw_groups:
         if not isinstance(group, dict):
             continue
-        candidates: list[tuple[str, float, float, bool, set[str]]] = []
+        candidates: list[_OperatorCost] = []
         for operator in group.get("opers", []):
             if not isinstance(operator, dict):
                 continue
             name = str(operator.get("name", "")).strip()
             if not name:
                 continue
-            rarity, training, known, sources = _operator_values(
+            value = _operator_values(
                 operator,
                 catalog,
                 operator_text,
                 global_text,
+                scored_on,
             )
-            candidates.append((name, rarity, training, known, sources))
+            candidates.append(value)
         if not candidates:
             continue
-        candidate = min(candidates, key=lambda value: 0.4 * value[1] + 0.6 * value[2])
-        if candidate[0] not in selected_names:
+        candidate = min(
+            candidates,
+            key=lambda value: 0.70 * value.acquisition
+            + 0.30 * (value.training or 0),
+        )
+        if candidate.name not in selected_names:
             selected.append(candidate)
-            selected_names.add(candidate[0])
+            selected_names.add(candidate.name)
 
     roster = min(len(selected) / 12, 1)
-    rarity = mean(value[1] for value in selected) if selected else 0
-    training = mean(value[2] for value in selected) if selected else 0
-    known_count = sum(1 for value in selected if value[3])
+    acquisition_values = [value.acquisition for value in selected]
+    acquisition = (
+        0.65 * max(acquisition_values) + 0.35 * mean(acquisition_values)
+        if acquisition_values
+        else 0
+    )
+    training_values = [
+        value.training for value in selected if value.training is not None
+    ]
+    training = (
+        0.60 * max(training_values) + 0.40 * mean(training_values)
+        if training_values
+        else None
+    )
+    known_count = sum(1 for value in selected if value.known)
+    availability_count = sum(1 for value in selected if value.availability_known)
     metadata_coverage = known_count / len(selected) if selected else 0
-    sources = sorted({source for value in selected for source in value[4]})
+    availability_coverage = availability_count / len(selected) if selected else 0
+    sources = sorted({source for value in selected for source in value.sources})
     execution = execution_cost(content.get("actions"))
-    if execution is None:
-        difficulty = 100 * (
-            0.20 / 0.80 * roster
-            + 0.25 / 0.80 * rarity
-            + 0.35 / 0.80 * training
-        )
-    else:
-        difficulty = 100 * (
-            0.20 * roster
-            + 0.25 * rarity
-            + 0.35 * training
-            + 0.20 * execution
-        )
+    components = [(0.15, roster), (0.35, acquisition)]
+    if training is not None:
+        components.append((0.25, training))
+    if execution is not None:
+        components.append((0.25, execution))
+    component_weight = sum(weight for weight, _ in components)
+    difficulty = 100 * sum(
+        weight * value for weight, value in components
+    ) / component_weight
     confidence = confidence_score(
         views=summary.views,
         likes=summary.likes,
@@ -378,7 +493,14 @@ def score_homework(
         p95_views=p95_views,
         p95_votes=p95_votes,
     )
-    data_quality = (metadata_coverage + (1 if execution is not None else 0.8)) / 2
+    acquisition_quality = 0.6 + 0.4 * availability_coverage
+    training_quality = 1.0 if training is not None else 0.65
+    execution_quality = 1.0 if execution is not None else 0.65
+    data_quality = (
+        0.50 * acquisition_quality
+        + 0.25 * training_quality
+        + 0.25 * execution_quality
+    )
     return HomeworkScore(
         homework_id=summary.homework_id,
         stage_id=stage.stage_id,
@@ -393,8 +515,8 @@ def score_homework(
         not_enough_rating=summary.not_enough_rating,
         confidence=confidence,
         roster_score=round(100 * roster, 4),
-        rarity_score=round(100 * rarity, 4),
-        training_score=round(100 * training, 4),
+        rarity_score=round(100 * acquisition, 4),
+        training_score=round(100 * (training or 0), 4),
         execution_score=None if execution is None else round(100 * execution, 4),
         difficulty_score=round(difficulty, 4),
         data_quality=round(data_quality, 4),
@@ -404,6 +526,8 @@ def score_homework(
         requirement_sources=tuple(sources),
         summary_hash=summary.summary_hash,
         operator_observations=observations,
+        training_specified=training is not None,
+        availability_coverage=round(availability_coverage, 4),
     )
 
 
@@ -431,6 +555,10 @@ def _aggregate_component(scores: Sequence[HomeworkScore], attribute: str) -> flo
     values: list[tuple[float, float]] = []
     unweighted: list[tuple[float, float]] = []
     for score in scores:
+        if attribute == "training_score" and not bool(
+            getattr(score, "training_specified", False)
+        ):
+            continue
         value = getattr(score, attribute)
         if value is None:
             continue
@@ -505,6 +633,15 @@ def aggregate_stage_scores(
                 insufficient_samples=len(members) < 3,
                 low_score_fallback=low_fallback,
                 computed_at=computed_at,
+                training_coverage=round(
+                    sum(bool(member.training_specified) for member in members)
+                    / len(members),
+                    4,
+                ),
+                availability_coverage=round(
+                    mean(member.availability_coverage for member in members),
+                    4,
+                ),
             )
         )
 
@@ -642,10 +779,12 @@ def aggregate_operator_scores(
                         "roster": 0.0,
                         "rarity_score": 0.0,
                         "training_score": 0.0,
+                        "training_weight": 0.0,
                         "execution_score": 0.0,
                         "execution_weight": 0.0,
                         "detail_quality": 0.0,
                         "known": 0.0,
+                        "availability_known": 0.0,
                         "homework_ids": set(),
                         "stage_ids": set(),
                     },
@@ -660,9 +799,11 @@ def aggregate_operator_scores(
                 item["rarity_score"] += presence_weight * (
                     _finite_float(observation.rarity_score, 0.0) or 0.0
                 )
-                item["training_score"] += presence_weight * (
-                    _finite_float(observation.training_score, 0.0) or 0.0
-                )
+                if bool(getattr(observation, "training_specified", False)):
+                    item["training_score"] += presence_weight * (
+                        _finite_float(observation.training_score, 0.0) or 0.0
+                    )
+                    item["training_weight"] += presence_weight
                 if execution_score is not None:
                     item["execution_score"] += presence_weight * execution_score
                     item["execution_weight"] += presence_weight
@@ -670,6 +811,9 @@ def aggregate_operator_scores(
                 else:
                     item["detail_quality"] += presence_weight * 0.8
                 item["known"] += presence_weight * (1 if bool(observation.known) else 0)
+                item["availability_known"] += presence_weight * (
+                    1 if bool(getattr(observation, "availability_known", False)) else 0
+                )
                 item["homework_ids"].add(score.homework_id)
                 item["stage_ids"].add(score.stage_id)
 
@@ -714,8 +858,13 @@ def aggregate_operator_scores(
             else 0
         )
         metadata_coverage = item["known"] / presence
+        availability_coverage = item["availability_known"] / presence
         detail_quality = item["detail_quality"] / presence
-        data_quality = 0.5 * metadata_coverage + 0.5 * detail_quality
+        data_quality = (
+            0.35 * metadata_coverage
+            + 0.30 * availability_coverage
+            + 0.35 * detail_quality
+        )
         confidence = 100 * (
             1 - math.exp(-presence / 3)
         ) * min(1.0, effective / 5) * data_quality
@@ -742,7 +891,11 @@ def aggregate_operator_scores(
                 difficulty_correlation=correlation,
                 roster_score=round(item["roster"] / presence, 4),
                 rarity_score=round(item["rarity_score"] / presence, 4),
-                training_score=round(item["training_score"] / presence, 4),
+                training_score=(
+                    round(item["training_score"] / item["training_weight"], 4)
+                    if item["training_weight"] > 0
+                    else 0.0
+                ),
                 execution_score=(
                     round(
                         item["execution_score"] / item["execution_weight"],
@@ -757,6 +910,8 @@ def aggregate_operator_scores(
                 low_sample=low_sample,
                 correlation_label=relation_label,
                 stage_id=stage_id or "",
+                training_coverage=round(item["training_weight"] / presence, 4),
+                availability_coverage=round(availability_coverage, 4),
             )
         )
 

@@ -194,3 +194,20 @@ class PrtsClient:
             except (ValueError, json.JSONDecodeError) as error:
                 raise PrtsApiError("GitHub 干员元数据内容无效") from error
         return payload
+
+    async def fetch_operator_statistics_payload(self) -> dict[str, Any]:
+        payload = await self._request_json(self.config.prts_operator_statistics_url)
+        if (
+            not isinstance(payload, dict)
+            or payload.get("code") != 200
+            or not isinstance(payload.get("data"), dict)
+            or not isinstance(payload["data"].get("result"), list)
+        ):
+            raise PrtsApiError("一图流干员统计格式不正确")
+        return payload
+
+    async def fetch_operator_release_payload(self) -> dict[str, Any]:
+        payload = await self._request_json(self.config.prts_operator_release_url)
+        if not isinstance(payload, dict):
+            raise PrtsApiError("一图流干员实装信息格式不正确")
+        return payload

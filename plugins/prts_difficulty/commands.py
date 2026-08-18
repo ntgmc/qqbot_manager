@@ -195,6 +195,14 @@ def _format_stage(score: StageScore) -> str:
     if score.low_score_fallback:
         notes.append("低配样本不足")
     note = f"（{'，'.join(notes)}）" if notes else ""
+    training = (
+        f"{score.training_score:.1f}（标注 {score.training_coverage * 100:.0f}%）"
+        if score.training_coverage > 0
+        else "未标注"
+    )
+    availability = (
+        f"{score.rarity_score:.1f}（覆盖 {score.availability_coverage * 100:.0f}%）"
+    )
     return (
         f"{score.mode}：典型 {score.typical_score:.1f} "
         f"{difficulty_label(score.typical_score)}（P{score.typical_percentile:.0f}）\n"
@@ -202,8 +210,8 @@ def _format_stage(score: StageScore) -> str:
         f"{difficulty_label(score.low_score)}（P{score.low_percentile:.0f}）{note}\n"
         f"置信度：{score.confidence:.1f}｜作业 {score.sample_count}｜"
         f"详情 {score.enriched_count}/{score.sample_count}\n"
-        f"构成：人数 {score.roster_score:.1f}｜星级 {score.rarity_score:.1f}｜"
-        f"培养 {score.training_score:.1f}｜操作 {score.execution_score:.1f}"
+        f"构成：人数 {score.roster_score:.1f}｜获取 {availability}｜"
+        f"培养 {training}｜操作 {score.execution_score:.1f}"
     )
 
 
@@ -518,6 +526,11 @@ async def _handle_operator_query(command: str) -> str:
             else f"{row.difficulty_delta:+.1f}（无明显相关）"
         )
     unknown = "｜元数据缺失" if row.metadata_coverage < 1 else ""
+    training = (
+        f"{row.training_score:.1f}（标注 {row.training_coverage * 100:.0f}%）"
+        if row.training_coverage > 0
+        else "未标注"
+    )
     return "\n".join(
         [
             f"【PRTS 干员统计】{row.operator_name}｜{mode}",
@@ -527,8 +540,9 @@ async def _handle_operator_query(command: str) -> str:
             f"难度差 {relation}",
             f"样本：加权作业 {row.weighted_homework_count:.1f}｜关卡 {row.stage_count}｜"
             f"置信 {row.confidence:.1f}｜完整度 {row.data_quality:.2f}{unknown}",
-            f"平均门槛：人数 {row.roster_score:.1f}｜星级 {row.rarity_score:.1f}｜"
-            f"培养 {row.training_score:.1f}｜操作 {row.execution_score:.1f}",
+            f"平均门槛：人数 {row.roster_score:.1f}｜获取 {row.rarity_score:.1f}"
+            f"（覆盖 {row.availability_coverage * 100:.0f}%）｜培养 {training}｜"
+            f"操作 {row.execution_score:.1f}",
             "以上仅表示统计关联，不代表因果关系。",
         ]
     )
