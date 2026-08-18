@@ -72,6 +72,7 @@ from plugins.prts_difficulty.scoring import (
     confidence_score,
     execution_cost,
     extract_operator_observations,
+    rarity_cost,
     score_homework,
     weighted_quantile,
 )
@@ -310,6 +311,8 @@ class ScoringTests(unittest.TestCase):
             {
                 "OPERATORS": [
                     {"id": "six", "name": "六星", "rarity": 6},
+                    {"id": "five", "name": "五星", "rarity": 5},
+                    {"id": "four", "name": "四星", "rarity": 4},
                     {"id": "three", "name": "三星", "rarity": 3},
                     {"id": "other", "name": "另一六星", "rarity": 6},
                 ]
@@ -342,6 +345,12 @@ class ScoringTests(unittest.TestCase):
         self.assertGreater(trusted, sparse)
         self.assertGreater(trusted, disputed)
 
+    def test_rarity_cost_compresses_common_low_rarities(self) -> None:
+        self.assertEqual([rarity_cost(rarity) for rarity in range(1, 4)], [0, 0, 0])
+        self.assertAlmostEqual(rarity_cost(4) * 100, 100 / 9)
+        self.assertAlmostEqual(rarity_cost(5) * 100, 400 / 9)
+        self.assertEqual(rarity_cost(6), 1)
+
     def test_execution_cost_increases_with_actions(self) -> None:
         simple = execution_cost([{"type": "Deploy", "name": "六星"}])
         complex_actions = [
@@ -351,7 +360,10 @@ class ScoringTests(unittest.TestCase):
             {"type": "Deploy", "name": "六星", "pre_delay": 500},
         ]
         self.assertIsNotNone(simple)
-        self.assertGreater(execution_cost(complex_actions), simple)
+        complex_score = execution_cost(complex_actions)
+        self.assertIsNotNone(complex_score)
+        self.assertGreater(complex_score, simple)
+        self.assertGreater(complex_score, 0.25)
         self.assertIsNone(execution_cost(None))
 
     def test_high_rarity_roster_and_training_raise_difficulty(self) -> None:
@@ -421,7 +433,7 @@ class ScoringTests(unittest.TestCase):
             p95_views=1_000,
             p95_votes=100,
         )
-        self.assertAlmostEqual(score.rarity_score, 40)
+        self.assertEqual(score.rarity_score, 0)
         self.assertEqual(score.roster_score, round(100 / 12, 4))
 
     def test_operator_observations_deduplicate_and_split_groups(self) -> None:

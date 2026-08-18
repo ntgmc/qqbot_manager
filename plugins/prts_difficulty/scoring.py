@@ -94,6 +94,11 @@ def training_cost(rarity: int, requirement: Any) -> float:
     return 0.55 * level + 0.30 * skill + 0.10 * module + 0.05 * potential
 
 
+def rarity_cost(rarity: int) -> float:
+    normalized = min(1.0, max(0.0, (rarity - 3) / 3))
+    return normalized * normalized
+
+
 def execution_cost(actions: Any) -> float | None:
     if not isinstance(actions, list):
         return None
@@ -119,10 +124,10 @@ def execution_cost(actions: Any) -> float | None:
     repeated_deploys = sum(max(0, count - 1) for count in deploy_counts.values())
     redeploy = retreats + repeated_deploys
     return (
-        0.35 * min(len(actions) / 40, 1)
-        + 0.30 * min(manual_skills / 10, 1)
-        + 0.20 * min(redeploy / 6, 1)
-        + 0.15 * min(timing_constraints / 12, 1)
+        0.35 * min(len(actions) / 24, 1)
+        + 0.30 * min(manual_skills / 6, 1)
+        + 0.20 * min(redeploy / 4, 1)
+        + 0.15 * min(timing_constraints / 8, 1)
     )
 
 
@@ -140,7 +145,7 @@ def _operator_values(
         operator_text.get(name),
         global_text,
     )
-    rarity = min(1.0, max(0.0, (info.rarity - 1) / 5))
+    rarity = rarity_cost(info.rarity)
     return rarity, training_cost(info.rarity, requirement), known, requirement.sources
 
 
@@ -218,7 +223,7 @@ def extract_operator_observations(
             operator_text.get(name),
             global_text,
         )
-        rarity_score = 100 * min(1.0, max(0.0, (info.rarity - 1) / 5))
+        rarity_score = 100 * rarity_cost(info.rarity)
         training_score_value = 100 * training_cost(info.rarity, requirement)
         previous = observations.get(name)
         if previous is None:
