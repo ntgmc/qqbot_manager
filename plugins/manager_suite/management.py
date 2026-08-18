@@ -1412,10 +1412,9 @@ def _parse_qa_upsert_arguments(
     value: str,
     *,
     update: bool,
-) -> tuple[int | None, str, str, str]:
+) -> tuple[int | None, str | None, str | None, str | None, str]:
     parts = value.strip().split(maxsplit=3 if update else 2)
-    expected_action = "改" if update else "加"
-    if not parts or parts[0] != expected_action:
+    if not parts:
         raise InputError(
             "问答格式无效。",
             example=(
@@ -1424,25 +1423,53 @@ def _parse_qa_upsert_arguments(
                 else "@Bot 问答 加 精确 <问题> => <答案>"
             ),
         )
-    if update:
+    action = parts[0]
+    if not update:
+        if action != "加" or len(parts) != 3:
+            raise InputError("问答新增格式无效。")
+        entry_id = None
+        mode_label = parts[1]
+        remainder = parts[2]
+        update_part = "add"
+    elif action == "改":
         if len(parts) != 4 or not parts[1].isdecimal():
             raise InputError("问答修改格式无效。")
         entry_id = int(parts[1])
         mode_label = parts[2]
         remainder = parts[3]
+        update_part = "all"
+    elif action == "改问":
+        question_parts = value.strip().split(maxsplit=2)
+        if len(question_parts) != 3 or not question_parts[1].isdecimal():
+            raise InputError(
+                "问答问题修改格式无效。",
+                example="@Bot 问答 改问 <ID> [精确|模糊|正则] <新问题>",
+            )
+        entry_id = int(question_parts[1])
+        question_value = question_parts[2].strip()
+        mode_label, separator, remainder = question_value.partition(" ")
+        match_mode = MATCH_MODES.get(mode_label) if separator else None
+        question = remainder.strip() if match_mode is not None else question_value
+        return entry_id, match_mode, question, None, "question"
+    elif action == "改答":
+        answer_parts = value.strip().split(maxsplit=2)
+        if len(answer_parts) < 2 or not answer_parts[1].isdecimal():
+            raise InputError(
+                "问答答案修改格式无效。",
+                example="@Bot 问答 改答 <ID> <新答案>",
+            )
+        entry_id = int(answer_parts[1])
+        answer_text = answer_parts[2].strip() if len(answer_parts) == 3 else ""
+        return entry_id, None, None, answer_text, "answer"
     else:
-        if len(parts) != 3:
-            raise InputError("问答新增格式无效。")
-        entry_id = None
-        mode_label = parts[1]
-        remainder = parts[2]
+        raise InputError("问答修改格式无效。")
     match_mode = MATCH_MODES.get(mode_label)
     if match_mode is None:
         raise InputError("匹配模式必须是精确、模糊或正则。")
     question, separator, answer_text = remainder.partition("=>")
     if not separator:
         raise InputError("问答答案必须使用 => 分隔。")
-    return entry_id, match_mode, question.strip(), answer_text.strip()
+    return entry_id, match_mode, question.strip(), answer_text.strip(), update_part
 
 
 async def _qa_upsert(
@@ -1456,18 +1483,12 @@ async def _qa_upsert(
     update: bool,
     value: str,
 ) -> str:
-    entry_id, match_mode, question, answer_text = _parse_qa_upsert_arguments(
-        value,
-        update=update,
+    entry_id, parsed_match_mode, parsed_question, parsed_answer_text, update_part = (
+        _parse_qa_upsert_arguments(
+            value,
+            update=update,
+        )
     )
-    image_count = _qa_image_count(event)
-    _, question, answer_text = validate_qa_payload(
-        match_mode=match_mode,
-        question=question,
-        answer_text=answer_text,
-        image_count=image_count,
-    )
-    normalized_question = normalize_qa_text(question)
 
     previous: dict[str, Any] | None = None
     if update:
@@ -1480,12 +1501,63 @@ async def _qa_upsert(
         ):
             raise InputError("问答规则不存在，或不属于当前作用域。")
 
-    action = "qa_update" if update else "qa_add"
+    match_mode = (
+        str(previous["match_mode"])
+        if parsed_match_mode is None and previous is not None
+        else str(parsed_match_mode)
+    )
+    question = (
+        str(previous["question"])
+        if parsed_question is None and previous is not None
+        else str(parsed_question)
+    )
+    answer_text = (
+        str(previous["answer_text"])
+        if parsed_answer_text is None and previous is not None
+        else str(parsed_answer_text)
+    )
+    incoming_image_count = _qa_image_count(event)
+    preserve_images = update_part == "question" or (
+        update_part == "answer" and incoming_image_count == 0
+    )
+    preserved_images: list[str] = []
+    if update_part == "question":
+        if incoming_image_count:
+            raise InputError("只修改问题时不能附带图片。")
+    if preserve_images:
+        assert previous is not None
+        try:
+            preserved_images = image_filenames(str(previous["answer_images_json"]))
+        except ValueError as error:
+            raise InputError("现有问答图片记录无效，无法执行部分修改。") from error
+        image_count = len(preserved_images)
+    else:
+        image_count = incoming_image_count
+    _, question, answer_text = validate_qa_payload(
+        match_mode=match_mode,
+        question=question,
+        answer_text=answer_text,
+        image_count=image_count,
+    )
+    normalized_question = normalize_qa_text(question)
+
+    action = {
+        "add": "qa_add",
+        "all": "qa_update",
+        "question": "qa_update_question",
+        "answer": "qa_update_answer",
+    }[update_part]
     await _start_write(ctx, action)
     new_images: list[str] = []
     try:
-        new_images = await save_uploaded_images(bot, event)
-        images_json = json.dumps(new_images, ensure_ascii=False)
+        if preserve_images:
+            assert previous is not None
+            images_json = str(previous["answer_images_json"])
+            final_image_count = len(preserved_images)
+        else:
+            new_images = await save_uploaded_images(bot, event)
+            images_json = json.dumps(new_images, ensure_ascii=False)
+            final_image_count = len(new_images)
         if update:
             assert entry_id is not None
             replaced = await store.update_qa_entry(
@@ -1539,7 +1611,7 @@ async def _qa_upsert(
         )
         raise PlatformFailure(f"问答写入失败；操作编号 {ctx.operation_id}") from error
 
-    if update and previous is not None:
+    if update and previous is not None and not preserve_images:
         try:
             cleanup_image_filenames(image_filenames(str(previous["answer_images_json"])))
         except ValueError:
@@ -1549,13 +1621,14 @@ async def _qa_upsert(
         outcome="success",
         detail=(
             f"scope={scope_type}:{scope_id};entry_id={entry_id};"
-            f"match_mode={match_mode};image_count={len(new_images)}"
+            f"match_mode={match_mode};update_part={update_part};"
+            f"image_count={final_image_count}"
         ),
     )
     operation = "修改" if update else "新增"
     return (
         f"已{operation}{scope_label}问答 #{entry_id}：{question}"
-        f"（{MATCH_MODE_LABELS[match_mode]}，图片 {len(new_images)} 张）"
+        f"（{MATCH_MODE_LABELS[match_mode]}，图片 {final_image_count} 张）"
     )
 
 
@@ -1694,7 +1767,10 @@ async def handle_qa(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
             update=False,
             value=value,
         )
-    if value == "改" or value.startswith("改 "):
+    if any(
+        value == action or value.startswith(f"{action} ")
+        for action in ("改", "改问", "改答")
+    ):
         return await _qa_upsert(
             bot,
             event,
@@ -1737,7 +1813,10 @@ async def handle_global_qa(bot: Bot, event: MessageEvent, ctx: CommandContext) -
             update=False,
             value=value,
         )
-    if value == "改" or value.startswith("改 "):
+    if any(
+        value == action or value.startswith(f"{action} ")
+        for action in ("改", "改问", "改答")
+    ):
         return await _qa_upsert(
             bot,
             event,

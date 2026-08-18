@@ -23,7 +23,13 @@ nonebot.init(
 from nonebot.adapters.milky.message import Message, MessageSegment
 
 from plugins.manager_suite.database import Database, MIGRATION_V7
-from plugins.manager_suite.interaction import COMMAND_SPECS, InputError, parse_flat_command
+from plugins.manager_suite.interaction import (
+    COMMAND_SPECS,
+    CommandContext,
+    InputError,
+    parse_flat_command,
+)
+from plugins.manager_suite.management import handle_global_qa, handle_qa
 from plugins.manager_suite.qa import (
     build_qa_message,
     image_filenames,
@@ -212,6 +218,207 @@ class QACommandParserTests(unittest.TestCase):
             managed_group_ids={2101},
         )
         self.assertEqual(global_command.action, "全局问答")
+
+
+class QAManagementTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.database = Database(Path(self.temp_directory.name) / "test.sqlite3")
+        await self.database.initialize()
+
+    async def asyncTearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    @staticmethod
+    def context(command_text: str, operation_id: str) -> CommandContext:
+        parsed = parse_flat_command(
+            command_text,
+            chat_group_id=2101,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        assert parsed not in {None, "confirm"}
+        return CommandContext(
+            bot_id=9999,
+            chat_group_id=2101,
+            actor_id=2000,
+            actor_role="owner",
+            command=parsed,
+            target_group_id=2101,
+            operation_id=operation_id,
+        )
+
+    async def test_partial_updates_preserve_the_other_side(self) -> None:
+        entry_id = await self.database.add_qa_entry(
+            scope_type="group",
+            scope_id=2101,
+            match_mode="exact",
+            question="旧问题",
+            normalized_question="旧问题",
+            answer_text="旧答案",
+            answer_images_json=json.dumps(["keep.png"]),
+            actor_id=2000,
+        )
+        event = SimpleNamespace(original_message=Message())
+        bot = SimpleNamespace()
+        from plugins.manager_suite import management
+
+        with (
+            patch.object(management, "store", self.database),
+            patch.object(management, "save_uploaded_images", new=AsyncMock()) as save,
+            patch.object(management, "cleanup_image_filenames") as cleanup,
+        ):
+            await handle_qa(
+                bot,
+                event,
+                self.context(
+                    f"问答 改问 {entry_id} 新问题",
+                    "QA-QUESTION",
+                ),
+            )
+            save.assert_not_awaited()
+            cleanup.assert_not_called()
+
+        question_updated = await self.database.get_qa_entry(entry_id)
+        assert question_updated is not None
+        self.assertEqual(question_updated["match_mode"], "exact")
+        self.assertEqual(question_updated["question"], "新问题")
+        self.assertEqual(question_updated["answer_text"], "旧答案")
+        self.assertEqual(
+            json.loads(question_updated["answer_images_json"]),
+            ["keep.png"],
+        )
+
+        with (
+            patch.object(management, "store", self.database),
+            patch.object(management, "save_uploaded_images", new=AsyncMock()) as save,
+            patch.object(management, "cleanup_image_filenames") as cleanup,
+        ):
+            await handle_qa(
+                bot,
+                event,
+                self.context(
+                    f"问答 改答 {entry_id} 新答案",
+                    "QA-ANSWER",
+                ),
+            )
+            save.assert_not_awaited()
+            cleanup.assert_not_called()
+
+        answer_updated = await self.database.get_qa_entry(entry_id)
+        assert answer_updated is not None
+        self.assertEqual(answer_updated["match_mode"], "exact")
+        self.assertEqual(answer_updated["question"], "新问题")
+        self.assertEqual(answer_updated["answer_text"], "新答案")
+        self.assertEqual(
+            json.loads(answer_updated["answer_images_json"]),
+            ["keep.png"],
+        )
+
+        image_event = SimpleNamespace(
+            original_message=Message([MessageSegment.image(raw=b"new-image")])
+        )
+        with (
+            patch.object(management, "store", self.database),
+            patch.object(
+                management,
+                "save_uploaded_images",
+                new=AsyncMock(return_value=["replacement.png"]),
+            ) as save,
+            patch.object(management, "cleanup_image_filenames") as cleanup,
+        ):
+            await handle_qa(
+                bot,
+                image_event,
+                self.context(
+                    f"问答 改答 {entry_id} 带新图的答案",
+                    "QA-ANSWER-IMAGE",
+                ),
+            )
+            save.assert_awaited_once_with(bot, image_event)
+            cleanup.assert_called_once_with(["keep.png"])
+
+        image_updated = await self.database.get_qa_entry(entry_id)
+        assert image_updated is not None
+        self.assertEqual(image_updated["question"], "新问题")
+        self.assertEqual(image_updated["answer_text"], "带新图的答案")
+        self.assertEqual(
+            json.loads(image_updated["answer_images_json"]),
+            ["replacement.png"],
+        )
+
+        with (
+            patch.object(management, "store", self.database),
+            patch.object(
+                management,
+                "save_uploaded_images",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch.object(management, "cleanup_image_filenames"),
+        ):
+            await handle_qa(
+                bot,
+                event,
+                self.context(
+                    f"问答 改 {entry_id} 模糊 完整问题 => 完整答案",
+                    "QA-FULL",
+                ),
+            )
+
+        fully_updated = await self.database.get_qa_entry(entry_id)
+        assert fully_updated is not None
+        self.assertEqual(fully_updated["match_mode"], "fuzzy")
+        self.assertEqual(fully_updated["question"], "完整问题")
+        self.assertEqual(fully_updated["answer_text"], "完整答案")
+
+    async def test_global_answer_update_uses_the_same_partial_update_path(self) -> None:
+        primary = await self.database.get_primary_management_group()
+        entry_id = await self.database.add_qa_entry(
+            scope_type="management_group",
+            scope_id=int(primary["id"]),
+            match_mode="fuzzy",
+            question="全局问题",
+            normalized_question="全局问题",
+            answer_text="旧全局答案",
+            answer_images_json="[]",
+            actor_id=2000,
+        )
+        parsed = parse_flat_command(
+            f"全局问答 改答 {entry_id} 新全局答案",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101},
+        )
+        assert parsed not in {None, "confirm"}
+        context = CommandContext(
+            bot_id=9999,
+            chat_group_id=1000,
+            actor_id=2000,
+            actor_role="owner",
+            command=parsed,
+            target_group_id=None,
+            operation_id="QA-GLOBAL-ANSWER",
+        )
+        event = SimpleNamespace(original_message=Message())
+        bot = SimpleNamespace()
+        from plugins.manager_suite import management
+
+        with (
+            patch.object(management, "store", self.database),
+            patch.object(
+                management,
+                "save_uploaded_images",
+                new=AsyncMock(return_value=[]),
+            ),
+            patch.object(management, "cleanup_image_filenames"),
+        ):
+            await handle_global_qa(bot, event, context)
+
+        updated = await self.database.get_qa_entry(entry_id)
+        assert updated is not None
+        self.assertEqual(updated["match_mode"], "fuzzy")
+        self.assertEqual(updated["question"], "全局问题")
+        self.assertEqual(updated["answer_text"], "新全局答案")
 
 
 class QATriggerTests(unittest.IsolatedAsyncioTestCase):
