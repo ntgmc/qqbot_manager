@@ -27,7 +27,6 @@ from plugins.manager_suite.qa import (
     build_qa_message,
     image_filenames,
     match_entry,
-    message_mentions_bot,
     normalize_qa_text,
     save_uploaded_images,
     validate_qa_payload,
@@ -68,18 +67,6 @@ class QAMatchingTests(unittest.TestCase):
             {"id": 9, "match_mode": "fuzzy", "normalized_question": "今天的天气"},
         ]
         self.assertEqual(match_entry(entries, "请问今天的天气如何")["id"], 9)
-
-    def test_mention_and_command_guards(self) -> None:
-        event = SimpleNamespace(
-            original_message=Message(
-                [
-                    MessageSegment.text("问题 "),
-                    MessageSegment.mention(1234),
-                ]
-            )
-        )
-        self.assertTrue(message_mentions_bot(event, 1234))
-        self.assertFalse(message_mentions_bot(event, 9999))
 
     def test_payload_validation(self) -> None:
         self.assertEqual(
@@ -201,7 +188,7 @@ class QACommandParserTests(unittest.TestCase):
 
 
 class QATriggerTests(unittest.IsolatedAsyncioTestCase):
-    async def test_requires_mention_and_prefers_local_scope(self) -> None:
+    async def test_accepts_plain_or_mentioned_messages_and_prefers_local_scope(self) -> None:
         class FakeBot:
             self_id = "9999"
 
@@ -268,17 +255,17 @@ class QATriggerTests(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             await handle_qa_trigger(bot, make_event(with_mention=False))
-            self.assertEqual(bot.sent, [])
             await handle_qa_trigger(bot, make_event(with_mention=True))
-        self.assertEqual(len(bot.sent), 1)
-        self.assertEqual(
-            [(segment.type, segment.data) for segment in bot.sent[0]],
-            [
-                ("mention", {"user_id": 3000}),
-                ("text", {"text": " "}),
-                ("text", {"text": "单群答案"}),
-            ],
-        )
+        self.assertEqual(len(bot.sent), 2)
+        for message in bot.sent:
+            self.assertEqual(
+                [(segment.type, segment.data) for segment in message],
+                [
+                    ("mention", {"user_id": 3000}),
+                    ("text", {"text": " "}),
+                    ("text", {"text": "单群答案"}),
+                ],
+            )
 
 
 class QADatabaseTests(unittest.IsolatedAsyncioTestCase):

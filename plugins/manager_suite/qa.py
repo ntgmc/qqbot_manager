@@ -264,14 +264,6 @@ def match_entry(entries: Iterable[dict[str, Any]], text: str) -> dict[str, Any] 
     return None
 
 
-def message_mentions_bot(event: GroupMessageEvent, bot_id: int) -> bool:
-    return any(
-        segment.type == "mention"
-        and str(segment.data.get("user_id")) == str(bot_id)
-        for segment in getattr(event, "original_message", ())
-    )
-
-
 def build_qa_message(entry: dict[str, Any]) -> Message:
     message = Message()
     answer_text = str(entry.get("answer_text", ""))
@@ -325,8 +317,6 @@ async def handle_qa_trigger(bot: Bot, event: GroupMessageEvent) -> None:
     if group_id not in {int(value) for value in plugin_config.managed_group_ids}:
         return
     if int(event.get_user_id()) == int(bot.self_id):
-        return
-    if not message_mentions_bot(event, int(bot.self_id)):
         return
 
     text = event.get_plaintext().strip()
