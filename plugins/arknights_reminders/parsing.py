@@ -33,11 +33,11 @@ SINGLE_TIME_RE = re.compile(
 )
 HEADING_RE = re.compile(r"^={2,6}\s*(.*?)\s*={2,6}$")
 ANNOUNCEMENT_LINK_RE = re.compile(r"^\s*\|公告\s*=\s*([^\n]+)", re.MULTILINE)
-STANDARD_POOL_SECTION_RE = re.compile(
-    r"^==常驻标准寻访==\s*$\n(?P<body>.*?)(?=^==[^=].*==\s*$|\Z)",
-    re.MULTILINE | re.DOTALL,
+YELLOW_SHOP_POOL_SECTIONS = (
+    ("常驻标准寻访", "standard", "shop", "标准"),
+    ("常驻中坚寻访&中坚甄选", "kernel", "shop2", "中坚"),
 )
-STANDARD_POOL_TIME_RE = re.compile(
+YELLOW_SHOP_POOL_TIME_RE = re.compile(
     r"(?P<start>20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2})\s*~\s*"
     r"<br\s*/?>\s*(?P<end>20\d{2}-\d{2}-\d{2}\s+\d{2}:\d{2})"
 )
@@ -150,68 +150,85 @@ def parse_prts_ask(payload: dict[str, Any]) -> tuple[list[PrtsActivity], list[So
     return activities, observations
 
 
-def parse_prts_standard_pools(
+def parse_prts_yellow_shop_rotations(
     *,
     wikitext: str,
     revision: str,
     timezone_name: str,
     api_url: str,
 ) -> list[SourceObservation]:
-    section_match = STANDARD_POOL_SECTION_RE.search(wikitext)
-    if section_match is None:
-        return []
     zone = ZoneInfo(timezone_name)
     base = api_url.rsplit("/", 1)[0] + "/"
     source_url = urljoin(base, f"w/{quote('卡池一览')}")
     observations: list[SourceObservation] = []
-    for row in re.split(r"^\|-\s*$", section_match.group("body"), flags=re.MULTILINE):
-        pool_match = re.search(r"^\|(\d+)\s*$", row, re.MULTILINE)
-        time_match = STANDARD_POOL_TIME_RE.search(row)
-        if pool_match is None or time_match is None:
-            continue
-        after_time = row[time_match.end() :]
-        six_star_cell = re.search(r"^\|([^\n]+)", after_time, re.MULTILINE)
-        if six_star_cell is None:
-            continue
-        operators = []
-        for avatar in OPERATOR_AVATAR_RE.finditer(six_star_cell.group(1)):
-            if re.search(
-                r"\|\s*shop\s*=\s*1(?:\||$)", avatar.group("arguments")
-            ):
-                operators.append(avatar.group("name").strip())
-        if not operators:
-            continue
-        end = datetime.strptime(
-            time_match.group("end"), "%Y-%m-%d %H:%M"
-        ).replace(tzinfo=zone)
-        refresh = end + timedelta(minutes=1)
-        operator_names = "、".join(dict.fromkeys(operators))
-        pool_id = pool_match.group(1)
-        date_key = refresh.date().isoformat()
-        observations.append(
-            SourceObservation(
-                source_key=f"prts:standard-pool:{pool_id}:yellow-shop",
-                canonical_key=f"recurring:yellow-shop:{date_key}",
-                source="prts",
-                activity_key=f"常驻标准寻访#{pool_id}",
-                page_title="卡池一览",
-                revision=revision,
-                category="黄票商店",
-                section_key="高级凭证区180黄票六星干员",
-                title=f"高级凭证区180黄票干员刷新：{operator_names}",
-                body=(
-                    f"高级凭证区可用180高级凭证兑换的六星干员【{operator_names}】"
-                    "即将离店，请按需在刷新前完成兑换。"
-                ),
-                deadline_at=int(refresh.timestamp()),
-                source_url=source_url,
-                excerpt=(
-                    f"常驻标准寻访#{pool_id}；{time_match.group('start')} 至 "
-                    f"{time_match.group('end')}；六星进店：{operator_names}"
-                ),
-                confidence="structured",
-            )
+    for section_title, pool_kind, shop_field, display_kind in YELLOW_SHOP_POOL_SECTIONS:
+        section_match = re.search(
+            rf"^=={re.escape(section_title)}==\s*$\n"
+            r"(?P<body>.*?)(?=^==[^=].*==\s*$|\Z)",
+            wikitext,
+            re.MULTILINE | re.DOTALL,
         )
+        if section_match is None:
+            continue
+        rows = re.split(
+            r"^\|-\s*$", section_match.group("body"), flags=re.MULTILINE
+        )
+        for row in rows:
+            pool_match = re.search(r"^\|(\d+)\s*$", row, re.MULTILINE)
+            time_match = YELLOW_SHOP_POOL_TIME_RE.search(row)
+            if pool_match is None or time_match is None:
+                continue
+            after_time = row[time_match.end() :]
+            six_star_cell = re.search(r"^\|([^\n]+)", after_time, re.MULTILINE)
+            if six_star_cell is None:
+                continue
+            operators = []
+            for avatar in OPERATOR_AVATAR_RE.finditer(six_star_cell.group(1)):
+                if re.search(
+                    rf"\|\s*{shop_field}\s*=\s*1(?:\||$)",
+                    avatar.group("arguments"),
+                ):
+                    operators.append(avatar.group("name").strip())
+            if not operators:
+                continue
+            end = datetime.strptime(
+                time_match.group("end"), "%Y-%m-%d %H:%M"
+            ).replace(tzinfo=zone)
+            refresh = end + timedelta(minutes=1)
+            operator_names = "、".join(dict.fromkeys(operators))
+            pool_id = pool_match.group(1)
+            date_key = refresh.date().isoformat()
+            canonical_key = f"recurring:yellow-shop:{date_key}"
+            if pool_kind == "kernel":
+                canonical_key = f"recurring:yellow-shop:kernel:{date_key}"
+            observations.append(
+                SourceObservation(
+                    source_key=f"prts:{pool_kind}-pool:{pool_id}:yellow-shop",
+                    canonical_key=canonical_key,
+                    source="prts",
+                    activity_key=f"{section_title}#{pool_id}",
+                    page_title="卡池一览",
+                    revision=revision,
+                    category="黄票商店",
+                    section_key=f"高级凭证区180黄票六星干员（{display_kind}）",
+                    title=(
+                        f"高级凭证区180黄票干员刷新（{display_kind}）："
+                        f"{operator_names}"
+                    ),
+                    body=(
+                        f"{display_kind}寻访对应的高级凭证区六星干员"
+                        f"【{operator_names}】即将离店；兑换需要180高级凭证，"
+                        "请按需在刷新前完成兑换。"
+                    ),
+                    deadline_at=int(refresh.timestamp()),
+                    source_url=source_url,
+                    excerpt=(
+                        f"{section_title}#{pool_id}；{time_match.group('start')} 至 "
+                        f"{time_match.group('end')}；六星进店：{operator_names}"
+                    ),
+                    confidence="structured",
+                )
+            )
     return observations
 
 

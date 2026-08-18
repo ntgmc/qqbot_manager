@@ -36,7 +36,7 @@ from .parsing import (
     parse_official_news_list,
     parse_prts_announcement,
     parse_prts_ask,
-    parse_prts_standard_pools,
+    parse_prts_yellow_shop_rotations,
 )
 
 
@@ -221,25 +221,25 @@ class ReminderService:
             published += created
             candidates += candidate
 
-        standard_pool_observations: list[SourceObservation] = []
-        standard_pool_page = "卡池一览"
+        yellow_shop_observations: list[SourceObservation] = []
+        yellow_shop_page = "卡池一览"
         try:
-            standard_revision = (
-                await self.prts_client.fetch_revisions([standard_pool_page])
-            ).get(standard_pool_page, "")
-            revision_source = f"prts:standard-pools-{PARSER_REVISION}"
+            yellow_shop_revision = (
+                await self.prts_client.fetch_revisions([yellow_shop_page])
+            ).get(yellow_shop_page, "")
+            revision_source = f"prts:yellow-shop-pools-{PARSER_REVISION}"
             previous_revision = await self.database.get_source_revision(
-                revision_source, standard_pool_page
+                revision_source, yellow_shop_page
             )
-            if not standard_revision or standard_revision != previous_revision:
-                wikitext, _ = await self.prts_client.fetch_page(standard_pool_page)
-                standard_pool_observations = parse_prts_standard_pools(
+            if not yellow_shop_revision or yellow_shop_revision != previous_revision:
+                wikitext, _ = await self.prts_client.fetch_page(yellow_shop_page)
+                yellow_shop_observations = parse_prts_yellow_shop_rotations(
                     wikitext=wikitext,
-                    revision=standard_revision,
+                    revision=yellow_shop_revision,
                     timezone_name=self.config.timezone,
                     api_url=self.config.arknights_prts_api_url,
                 )
-                for observation in standard_pool_observations:
+                for observation in yellow_shop_observations:
                     if observation.deadline_at <= now:
                         continue
                     created, candidate = await self._process_observation(
@@ -247,12 +247,12 @@ class ReminderService:
                     )
                     published += created
                     candidates += candidate
-                if standard_revision:
+                if yellow_shop_revision:
                     await self.database.set_source_revision(
-                        revision_source, standard_pool_page, standard_revision
+                        revision_source, yellow_shop_page, yellow_shop_revision
                     )
         except Exception as error:
-            errors.append(f"{standard_pool_page}: {type(error).__name__}")
+            errors.append(f"{yellow_shop_page}: {type(error).__name__}")
 
         for activity in active_activities:
             revision = revisions.get(activity.title, "")
@@ -333,7 +333,7 @@ class ReminderService:
                 errors.append(f"{page_title}: {type(error).__name__}")
         return SyncSummary(
             "PRTS",
-            len(observations) + len(standard_pool_observations),
+            len(observations) + len(yellow_shop_observations),
             published,
             candidates,
             tuple(errors),
@@ -540,22 +540,44 @@ class ReminderService:
                 year += 1
 
         rotation_interval = timedelta(days=14)
-        yellow_shop = datetime(2026, 8, 13, 4, 0, tzinfo=zone)
-        if yellow_shop <= current:
-            elapsed = current - yellow_shop
-            yellow_shop += rotation_interval * (
-                elapsed // rotation_interval + 1
-            )
-        for index in range(8):
-            deadline = yellow_shop + rotation_interval * index
-            key = f"recurring:yellow-shop:{deadline.date().isoformat()}"
-            await materialize(
-                key,
-                "高级凭证区180黄票干员刷新",
-                "黄票商店",
-                "高级凭证区可用180高级凭证兑换的六星干员即将轮换，请按需在刷新前完成兑换。",
-                deadline,
-            )
+
+        async def materialize_yellow_shop(
+            *,
+            pool_kind: str,
+            display_kind: str,
+            anchor: datetime,
+        ) -> None:
+            first_refresh = anchor
+            if first_refresh <= current:
+                elapsed = current - first_refresh
+                first_refresh += rotation_interval * (
+                    elapsed // rotation_interval + 1
+                )
+            for index in range(8):
+                deadline = first_refresh + rotation_interval * index
+                date_key = deadline.date().isoformat()
+                key = f"recurring:yellow-shop:{date_key}"
+                if pool_kind == "kernel":
+                    key = f"recurring:yellow-shop:kernel:{date_key}"
+                await materialize(
+                    key,
+                    f"高级凭证区180黄票干员刷新（{display_kind}）",
+                    "黄票商店",
+                    f"{display_kind}寻访对应的高级凭证区六星干员即将轮换；"
+                    "兑换需要180高级凭证，请按需在刷新前完成兑换。",
+                    deadline,
+                )
+
+        await materialize_yellow_shop(
+            pool_kind="standard",
+            display_kind="标准",
+            anchor=datetime(2026, 8, 13, 4, 0, tzinfo=zone),
+        )
+        await materialize_yellow_shop(
+            pool_kind="kernel",
+            display_kind="中坚",
+            anchor=datetime(2026, 8, 6, 4, 0, tzinfo=zone),
+        )
 
     async def rebuild_event_deliveries(
         self,

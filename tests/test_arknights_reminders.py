@@ -39,7 +39,7 @@ from plugins.arknights_reminders.parsing import (
     parse_official_news_list,
     parse_prts_announcement,
     parse_prts_ask,
-    parse_prts_standard_pools,
+    parse_prts_yellow_shop_rotations,
 )
 from plugins.arknights_reminders.service import ReminderService
 from plugins.manager_suite.interaction import build_help_text
@@ -49,7 +49,7 @@ class DummySourceClient:
     pass
 
 
-STANDARD_POOL_WIKITEXT = """
+YELLOW_SHOP_POOL_WIKITEXT = """
 ==常驻标准寻访==
 {|class="wikitable"
 |-
@@ -60,6 +60,15 @@ STANDARD_POOL_WIKITEXT = """
 |{{干员头像|晓歌|shop=1}}{{干员头像|铎铃}}{{干员头像|撷英调香师}}
 |}
 ==常驻中坚寻访&中坚甄选==
+{|class="wikitable"
+|-
+|72
+|[[文件:中坚干员轮换卡池72.jpg|link=寻访模拟/中坚干员轮换卡池72]]
+|2026-08-06 04:00~<br/>2026-08-20 03:59
+|{{干员头像|远牙|shop2=1}}{{干员头像|森蚺}}
+|{{干员头像|雷蛇|shop2=1}}{{干员头像|巫恋}}{{干员头像|崖心}}
+|}
+==新人特惠寻访==
 """
 
 
@@ -185,23 +194,32 @@ class ParsingTests(unittest.TestCase):
         parsed = datetime.fromtimestamp(result or 0, ZoneInfo("Asia/Shanghai"))
         self.assertEqual((parsed.year, parsed.month, parsed.day), (2027, 1, 7))
 
-    def test_standard_pool_extracts_six_star_yellow_shop_operator(self) -> None:
-        observations = parse_prts_standard_pools(
-            wikitext=STANDARD_POOL_WIKITEXT,
+    def test_yellow_shop_extracts_standard_and_kernel_operators(self) -> None:
+        observations = parse_prts_yellow_shop_rotations(
+            wikitext=YELLOW_SHOP_POOL_WIKITEXT,
             revision="191",
             timezone_name="Asia/Shanghai",
             api_url="https://prts.wiki/api.php",
         )
-        self.assertEqual(len(observations), 1)
-        observation = observations[0]
-        self.assertEqual(observation.category, "黄票商店")
-        self.assertIn("逻各斯", observation.title)
-        self.assertNotIn("鸿雪", observation.title)
+        self.assertEqual(len(observations), 2)
+        standard = next(row for row in observations if "（标准）" in row.title)
+        kernel = next(row for row in observations if "（中坚）" in row.title)
+        self.assertTrue(all(row.category == "黄票商店" for row in observations))
+        self.assertIn("逻各斯", standard.title)
+        self.assertNotIn("鸿雪", standard.title)
+        self.assertIn("远牙", kernel.title)
+        self.assertNotIn("森蚺", kernel.title)
         self.assertEqual(
             datetime.fromtimestamp(
-                observation.deadline_at, ZoneInfo("Asia/Shanghai")
+                standard.deadline_at, ZoneInfo("Asia/Shanghai")
             ),
             datetime(2026, 8, 27, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        self.assertEqual(
+            datetime.fromtimestamp(
+                kernel.deadline_at, ZoneInfo("Asia/Shanghai")
+            ),
+            datetime(2026, 8, 20, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
         )
 
     def test_official_hydration_and_article_html(self) -> None:
@@ -640,7 +658,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertGreaterEqual(len(weekly), 8)
         self.assertGreaterEqual(len(monthly), 3)
-        self.assertGreaterEqual(len(yellow_shop), 8)
+        self.assertGreaterEqual(len(yellow_shop), 16)
         first_weekly = datetime.fromtimestamp(
             min(item.deadline_at for item in weekly), ZoneInfo("Asia/Shanghai")
         )
@@ -650,39 +668,60 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("绿票商店", monthly[0].body)
         self.assertIn("黄票商店", monthly[0].body)
         self.assertIn("保全派驻", monthly[0].body)
-        rotations = sorted(
+        standard_rotations = sorted(
             datetime.fromtimestamp(item.deadline_at, ZoneInfo("Asia/Shanghai"))
             for item in yellow_shop
+            if ":kernel:" not in item.canonical_key
+        )
+        kernel_rotations = sorted(
+            datetime.fromtimestamp(item.deadline_at, ZoneInfo("Asia/Shanghai"))
+            for item in yellow_shop
+            if ":kernel:" in item.canonical_key
         )
         self.assertEqual(
-            rotations[0],
+            standard_rotations[0],
             datetime(2026, 8, 27, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
         )
-        self.assertEqual((rotations[1] - rotations[0]).days, 14)
+        self.assertEqual(
+            kernel_rotations[0],
+            datetime(2026, 8, 20, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        self.assertEqual(
+            (standard_rotations[1] - standard_rotations[0]).days, 14
+        )
+        self.assertEqual((kernel_rotations[1] - kernel_rotations[0]).days, 14)
         self.assertIn("180", yellow_shop[0].body)
 
-    async def test_standard_pool_updates_yellow_shop_event_with_operator(self) -> None:
+    async def test_pool_data_updates_both_yellow_shop_events(self) -> None:
         now = int(
             datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
         )
-        observation = parse_prts_standard_pools(
-            wikitext=STANDARD_POOL_WIKITEXT,
+        observations = parse_prts_yellow_shop_rotations(
+            wikitext=YELLOW_SHOP_POOL_WIKITEXT,
             revision="191",
             timezone_name="Asia/Shanghai",
             api_url="https://prts.wiki/api.php",
-        )[0]
-        self.assertEqual(
-            await self.service._process_observation(observation, now=now),
-            (0, 0),
         )
-        event = await self.database.get_event_by_canonical(
+        for observation in observations:
+            self.assertEqual(
+                await self.service._process_observation(observation, now=now),
+                (0, 0),
+            )
+        standard = await self.database.get_event_by_canonical(
             "recurring:yellow-shop:2026-08-27"
         )
-        self.assertIsNotNone(event)
-        assert event is not None
-        self.assertIn("逻各斯", event.title)
-        self.assertIn("逻各斯", event.body)
-        self.assertNotIn("鸿雪", event.title)
+        kernel = await self.database.get_event_by_canonical(
+            "recurring:yellow-shop:kernel:2026-08-20"
+        )
+        self.assertIsNotNone(standard)
+        self.assertIsNotNone(kernel)
+        assert standard is not None and kernel is not None
+        self.assertIn("逻各斯", standard.title)
+        self.assertIn("逻各斯", standard.body)
+        self.assertNotIn("鸿雪", standard.title)
+        self.assertIn("远牙", kernel.title)
+        self.assertIn("远牙", kernel.body)
+        self.assertNotIn("森蚺", kernel.title)
 
     async def test_recurring_refresh_preserves_manual_override(self) -> None:
         now = int(
