@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import tempfile
 import unittest
@@ -32,6 +33,7 @@ from plugins.manager_suite.qa import (
     validate_qa_payload,
 )
 from plugins.manager_suite.qa import handle_qa_trigger
+from plugins.manager_suite.utils import mark_bot_command_handled
 
 
 class QAMatchingTests(unittest.TestCase):
@@ -103,6 +105,31 @@ class QAMatchingTests(unittest.TestCase):
         )
         self.assertEqual(str(message), "答案")
         self.assertEqual(image_filenames("[]"), [])
+
+    def test_message_rendering_embeds_saved_images(self) -> None:
+        image_bytes = b"png-bytes"
+        with tempfile.TemporaryDirectory() as directory:
+            image_path = Path(directory) / "answer.png"
+            image_path.write_bytes(image_bytes)
+            from plugins.manager_suite import qa
+
+            with patch.object(
+                qa.plugin_config,
+                "qa_image_directory",
+                Path(directory),
+            ):
+                message = build_qa_message(
+                    {
+                        "id": 2,
+                        "answer_text": "答案",
+                        "answer_images_json": json.dumps([image_path.name]),
+                    }
+                )
+
+        self.assertEqual([segment.type for segment in message], ["text", "image"])
+        uri = str(message[1].data["uri"])
+        self.assertTrue(uri.startswith("base64://"))
+        self.assertEqual(base64.b64decode(uri.removeprefix("base64://")), image_bytes)
 
     def test_uploaded_image_is_saved_with_generated_filename(self) -> None:
         class FakeResponse:
@@ -266,6 +293,19 @@ class QATriggerTests(unittest.IsolatedAsyncioTestCase):
                     ("text", {"text": "单群答案"}),
                 ],
             )
+
+    async def test_skips_messages_already_handled_as_bot_commands(self) -> None:
+        event = SimpleNamespace()
+        mark_bot_command_handled(event)
+        bot = SimpleNamespace(self_id="9999", send=AsyncMock())
+
+        with patch(
+            "plugins.manager_suite.qa.response_blocks.allows_response",
+            new=AsyncMock(return_value=True),
+        ):
+            await handle_qa_trigger(bot, event)
+
+        bot.send.assert_not_awaited()
 
 
 class QADatabaseTests(unittest.IsolatedAsyncioTestCase):

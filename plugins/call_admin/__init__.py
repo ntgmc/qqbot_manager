@@ -13,6 +13,7 @@ from nonebot.adapters.milky.message import MessageSegment
 from .config import Config
 from plugins.manager_suite.permissions import permissions
 from plugins.manager_suite.response_blocks import response_blocks
+from plugins.manager_suite.utils import mark_bot_command_handled
 
 
 plugin_config = get_plugin_config(Config)
@@ -79,6 +80,7 @@ async def handle_call_admin(bot: Bot, event: MessageEvent) -> None:
     keyword = match_keyword(text)
     if keyword is None:
         return
+    mark_bot_command_handled(event)
 
     sender_id = int(event.get_user_id())
     cooldown_key = (group_id, sender_id)

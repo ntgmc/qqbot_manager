@@ -115,6 +115,7 @@ from plugins.manager_suite.verification import (
     process_verification_challenges,
     start_join_verification,
 )
+from plugins.manager_suite.utils import bot_command_handled
 
 
 def get_spec(word: str, scope: str = "group"):
@@ -693,6 +694,7 @@ class AdminCommandTests(unittest.IsolatedAsyncioTestCase):
                 ("text", {"text": "已处理"}),
             ],
         )
+        self.assertTrue(bot_command_handled(event))
 
     async def test_private_message_dispatches_without_mention(self) -> None:
         event = FriendMessageEvent.model_validate(

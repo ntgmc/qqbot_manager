@@ -20,7 +20,7 @@ from .interaction import (
 from .management import confirmations, execute_command, execute_confirmation
 from .permissions import permissions
 from .response_blocks import response_blocks
-from .utils import build_group_user_reply
+from .utils import build_group_user_reply, mark_bot_command_handled
 
 
 admin_commands = on_message(priority=8, block=False)
@@ -187,6 +187,7 @@ async def handle_admin_command(
             )
             return
         if parsed_value == "confirm":
+            mark_bot_command_handled(event)
             draft = confirmations.pop(
                 int(bot.self_id), chat_scope_id, actor_id
             )
@@ -216,6 +217,7 @@ async def handle_admin_command(
             return
 
         parsed = parsed_value
+        mark_bot_command_handled(event)
         logger.info(
             "管理命令已识别：operation_id={}, action={}, actor_id={}, private={}",
             operation_id,

@@ -23,6 +23,16 @@ TIME_FORMATS = (
     "%Y-%m-%d",
 )
 
+_BOT_COMMAND_HANDLED_ATTR = "_bot_command_handled"
+
+
+def mark_bot_command_handled(event: object) -> None:
+    setattr(event, _BOT_COMMAND_HANDLED_ATTR, True)
+
+
+def bot_command_handled(event: object) -> bool:
+    return bool(getattr(event, _BOT_COMMAND_HANDLED_ATTR, False))
+
 
 def parse_datetime(value: str, timezone: str) -> int:
     value = value.strip()

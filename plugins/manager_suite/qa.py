@@ -20,7 +20,7 @@ from .database import plugin_config, store
 from .interaction import InputError, PlatformFailure, role_allows
 from .permissions import permissions
 from .response_blocks import response_blocks
-from .utils import build_group_user_reply
+from .utils import bot_command_handled, build_group_user_reply
 
 
 MATCH_MODES = {"精确": "exact", "模糊": "fuzzy", "正则": "regex"}
@@ -280,10 +280,20 @@ def build_qa_message(entry: dict[str, Any]) -> Message:
         except ValueError:
             logger.warning("问答图片路径无效：id={}, filename={}", entry.get("id"), filename)
             continue
-        if not path.is_file():
-            logger.warning("问答图片不存在：id={}, filename={}", entry.get("id"), filename)
+        try:
+            image_bytes = path.read_bytes()
+        except OSError as error:
+            logger.warning(
+                "读取问答图片失败：id={}, filename={}, error_type={}",
+                entry.get("id"),
+                filename,
+                type(error).__name__,
+            )
             continue
-        message.append(MessageSegment.image(path=path))
+        if not image_bytes:
+            logger.warning("问答图片内容为空：id={}, filename={}", entry.get("id"), filename)
+            continue
+        message.append(MessageSegment.image(raw=image_bytes))
     return message
 
 
@@ -306,12 +316,14 @@ async def _can_trigger_entry(
     return role_allows(role, "admin"), role
 
 
-qa_trigger = on_type(GroupMessageEvent, priority=7, block=False)
+qa_trigger = on_type(GroupMessageEvent, priority=30, block=False)
 
 
 @qa_trigger.handle()
 async def handle_qa_trigger(bot: Bot, event: GroupMessageEvent) -> None:
     if not await response_blocks.allows_response(bot, event):
+        return
+    if bot_command_handled(event):
         return
     group_id = int(event.data.peer_id)
     if group_id not in {int(value) for value in plugin_config.managed_group_ids}:
