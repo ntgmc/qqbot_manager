@@ -49,7 +49,9 @@ COMPACT_ARGUMENT_PREFIXES = {
         "分类",
         "订阅事项",
         "订阅分类",
+        "取消订阅",
         "取消分类",
+        "订阅",
         "忽略",
         "恢复",
         "我的",
@@ -245,31 +247,38 @@ async def _handle_member_command(
                 f"#{item.id}｜{item.category}｜{item.title}\n"
                 f"截止：{_format_deadline(item.deadline_at)}"
             )
-        lines.append("发送“提醒 订阅分类 <分类> [档位...]”持续订阅同类事项。")
+        lines.append("发送“提醒 订阅 <分类> [档位...]”持续订阅同类事项。")
         return "\n".join(lines)
     if arguments == "订阅事项" or arguments.startswith("订阅事项 "):
         return (
-            "已不支持单次事项订阅。请使用“提醒 订阅分类 <分类> [档位...]”；"
-            "订阅后会持续提醒同类事项，直到发送“提醒 取消分类 <分类>”。"
+            "已不支持单次事项订阅。请使用“提醒 订阅 <分类> [档位...]”；"
+            "订阅后会持续提醒同类事项，直到发送“提醒 取消订阅 <分类>”。"
         )
-    if arguments == "订阅分类" or arguments.startswith("订阅分类 "):
-        parts = arguments[len("订阅分类") :].split()
+    if arguments == "订阅" or arguments.startswith("订阅 "):
+        parts = arguments[len("订阅") :].split()
         if not parts or parts[0] not in CATEGORIES:
-            raise ValueError("格式：提醒 订阅分类 <分类> [档位...]")
+            raise ValueError(
+                "格式：提醒 订阅 <分类> [档位...]；"
+                "档位支持填写一个或多个，也可以省略使用默认值"
+            )
         category = parts[0]
         leads = _parse_leads(parts[1:])
         await service.subscribe_category(group_id, user_id, category, leads)
         return f"已订阅分类“{category}”：{_format_leads(leads)}。"
-    if arguments.startswith("取消分类 "):
-        category = arguments[len("取消分类 ") :].strip()
+    if arguments.startswith("取消订阅 "):
+        category = arguments[len("取消订阅 ") :].strip()
         if category not in CATEGORIES:
             raise ValueError("未知事项分类")
         removed = await service.unsubscribe_category(group_id, user_id, category)
         return "已取消分类订阅。" if removed else "你尚未订阅该分类。"
+    if arguments == "订阅分类" or arguments.startswith("订阅分类 "):
+        return "命令已更名，请使用“提醒 订阅 <分类> [档位...]”。"
+    if arguments == "取消分类" or arguments.startswith("取消分类 "):
+        return "命令已更名，请使用“提醒 取消订阅 <分类>”。"
     if arguments == "忽略" or arguments.startswith("忽略 "):
-        return "已不支持忽略单个事项；如需停止提醒，请使用“提醒 取消分类 <分类>”。"
+        return "已不支持忽略单个事项；如需停止提醒，请使用“提醒 取消订阅 <分类>”。"
     if arguments == "恢复" or arguments.startswith("恢复 "):
-        return "已不支持恢复单个事项；请使用“提醒 订阅分类 <分类> [档位...]”。"
+        return "已不支持恢复单个事项；请使用“提醒 订阅 <分类> [档位...]”。"
     if arguments == "我的":
         categories = await service.database.list_user_subscriptions(
             group_id, user_id

@@ -316,8 +316,8 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "none",
         False,
         "arknights_reminders",
-        "提醒 订阅分类 <分类> [7天 3天 1天 12小时 3小时 1小时]",
-        "持续订阅同类事项",
+        "提醒 订阅 <分类> [7天 3天 1天 12小时 3小时 1小时]",
+        "持续订阅同类事项；档位支持一个或多个，省略时使用默认档位",
     ),
     CommandSpec(
         "提醒",
@@ -326,7 +326,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "none",
         False,
         "arknights_reminders",
-        "提醒 取消分类 <分类>",
+        "提醒 取消订阅 <分类>",
         "取消分类订阅",
     ),
     CommandSpec(

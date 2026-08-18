@@ -753,8 +753,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
     def test_recognizes_documented_compact_commands(self) -> None:
         self.assertEqual(_recognized_command("提醒列表"), "提醒列表")
         self.assertEqual(
-            _recognized_command("提醒订阅分类 活动"),
-            "提醒订阅分类 活动",
+            _recognized_command("提醒订阅 活动商店"),
+            "提醒订阅 活动商店",
+        )
+        self.assertEqual(
+            _recognized_command("提醒取消订阅 活动商店"),
+            "提醒取消订阅 活动商店",
         )
         self.assertEqual(_recognized_command("提醒管理状态"), "提醒管理状态")
         self.assertEqual(_recognized_command("提醒管理发布 12"), "提醒管理发布 12")
@@ -765,7 +769,11 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             "member", management_entry=False, topic="提醒"
         )
         self.assertIn("提醒 列表", help_text)
-        self.assertIn("提醒 订阅分类", help_text)
+        self.assertIn("提醒 订阅 <分类>", help_text)
+        self.assertIn("提醒 取消订阅 <分类>", help_text)
+        self.assertIn("一个或多个", help_text)
+        self.assertNotIn("提醒 订阅分类", help_text)
+        self.assertNotIn("提醒 取消分类", help_text)
         self.assertNotIn("提醒 订阅事项", help_text)
         self.assertNotIn("提醒 忽略", help_text)
         self.assertNotIn("提醒管理", help_text)
@@ -773,11 +781,58 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         owner_help = build_help_text(
             "owner", management_entry=True, topic="提醒"
         )
-        self.assertIn("提醒 订阅分类", owner_help)
+        self.assertIn("提醒 订阅 <分类>", owner_help)
+        self.assertIn("提醒 取消订阅 <分类>", owner_help)
         self.assertIn("提醒管理 候选", owner_help)
         self.assertIn("提醒管理 刷新", owner_help)
 
-    async def test_legacy_event_commands_explain_category_subscription(self) -> None:
+    async def test_category_subscription_accepts_one_multiple_or_default_leads(
+        self,
+    ) -> None:
+        event = SimpleNamespace(
+            data=SimpleNamespace(peer_id=2_101),
+            get_user_id=lambda: "10",
+        )
+        service = SimpleNamespace(
+            subscribe_category=AsyncMock(),
+            unsubscribe_category=AsyncMock(return_value=True),
+        )
+        with patch(
+            "plugins.arknights_reminders.commands.get_service",
+            return_value=service,
+        ):
+            one = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅 活动商店 1天"
+            )
+            multiple = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅 活动商店 3天 1天 12小时"
+            )
+            default = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅 活动商店"
+            )
+            cancelled = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 取消订阅 活动商店"
+            )
+
+        calls = service.subscribe_category.await_args_list
+        self.assertEqual(calls[0].args, (2_101, 10, "活动商店", (86_400,)))
+        self.assertEqual(
+            calls[1].args,
+            (2_101, 10, "活动商店", (259_200, 86_400, 43_200)),
+        )
+        self.assertEqual(
+            calls[2].args,
+            (2_101, 10, "活动商店", DEFAULT_LEAD_SECONDS),
+        )
+        service.unsubscribe_category.assert_awaited_once_with(
+            2_101, 10, "活动商店"
+        )
+        self.assertIn("1天", one)
+        self.assertIn("3天/1天/12小时", multiple)
+        self.assertIn("3天/1天/12小时", default)
+        self.assertEqual(cancelled, "已取消分类订阅。")
+
+    async def test_legacy_commands_explain_category_subscription(self) -> None:
         event = SimpleNamespace(
             data=SimpleNamespace(peer_id=2_101),
             get_user_id=lambda: "10",
@@ -798,11 +853,19 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             legacy_help = await _handle_member_command(
                 SimpleNamespace(), event, "提醒 帮助"
             )
+            renamed_subscribe = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅分类 活动商店"
+            )
+            renamed_cancel = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 取消分类 活动商店"
+            )
         self.assertIn("不支持单次事项订阅", subscribe)
-        self.assertIn("订阅分类", subscribe)
-        self.assertIn("取消分类", mute)
-        self.assertIn("订阅分类", restore)
+        self.assertIn("提醒 订阅 <分类>", subscribe)
+        self.assertIn("提醒 取消订阅 <分类>", mute)
+        self.assertIn("提醒 订阅 <分类>", restore)
         self.assertIn("帮助 提醒", legacy_help)
+        self.assertIn("提醒 订阅 <分类>", renamed_subscribe)
+        self.assertIn("提醒 取消订阅 <分类>", renamed_cancel)
 
 
 if __name__ == "__main__":

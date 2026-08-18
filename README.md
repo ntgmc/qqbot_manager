@@ -221,7 +221,7 @@ ARKNIGHTS_REMINDER_GROUP_IDS=[200000004]
 ARKNIGHTS_REMINDER_DATABASE_PATH=data/arknights_reminders.sqlite3
 ```
 
-成员可使用 `@Bot 提醒 列表` 查看事项，并按分类持续订阅，直到主动取消。固定提醒档位为 7 天、3 天、1 天、12 小时、3 小时和 1 小时，默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
+成员可使用 `@Bot 提醒 列表` 查看事项，通过 `@Bot 提醒 订阅 <分类> [档位...]` 持续订阅，并用 `@Bot 提醒 取消订阅 <分类>` 取消。档位可填写一个或多个，支持 7 天、3 天、1 天、12 小时、3 小时和 1 小时，省略时默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
 
 ## 命令概览
 
