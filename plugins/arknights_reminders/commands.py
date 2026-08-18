@@ -174,16 +174,6 @@ def _format_deadline(value: int) -> str:
     )
 
 
-def _member_help() -> str:
-    return (
-        "【明日方舟提醒】\n"
-        "提醒 列表 [分类] [页码]\n"
-        "提醒 分类\n"
-        "提醒 订阅分类 <分类> [7天 3天 1天 12小时 3小时 1小时]\n"
-        "提醒 取消分类 <分类>｜提醒 我的"
-    )
-
-
 async def _handle_member_command(
     bot: Bot, event: GroupMessageEvent, command: str
 ) -> str:
@@ -194,7 +184,7 @@ async def _handle_member_command(
     user_id = int(event.get_user_id())
     arguments = command[len("提醒") :].strip()
     if not arguments or arguments == "帮助":
-        return _member_help()
+        return "请发送“帮助 提醒”查看提醒命令。"
     if arguments == "分类":
         return "可订阅分类：\n" + "\n".join(
             f"{index}. {category}" for index, category in enumerate(CATEGORIES, 1)
@@ -260,7 +250,7 @@ async def _handle_member_command(
             leads = json.loads(str(row["lead_times_json"]))
             lines.append(f"分类｜{row['category']}｜{_format_leads(leads)}")
         return "\n".join(lines)
-    raise ValueError("提醒命令未识别；发送“提醒 帮助”查看用法")
+    raise ValueError("提醒命令未识别；发送“帮助 提醒”查看用法")
 
 
 def _scope_id(event: MessageEvent) -> int:
@@ -319,13 +309,7 @@ async def _handle_admin_command(
         return await _execute_pending(actor_id, pending)
     pending_actions.pop(key, None)
     if not arguments or arguments == "帮助":
-        return (
-            "【提醒管理】\n"
-            "候选 [页码|ID]｜发布/驳回 <候选ID>\n"
-            "新建 <模板> <时间> <全部|群> | <标题> | <内容>\n"
-            "修改 <ID> <截止|标题|内容|分类|范围> <值>\n"
-            "暂停/恢复/删除/同步源 <ID>｜刷新 [全部|PRTS|官网]｜状态"
-        )
+        return "请发送“帮助 提醒”查看提醒管理命令。"
     if arguments.startswith("候选"):
         value = arguments[len("候选") :].strip()
         if value.startswith("#") or value.isdecimal() and int(value or 0) > 20:
@@ -467,7 +451,7 @@ async def _handle_admin_command(
                 f"候选 {row['candidates']}｜错误 {len(row['errors'])}"
             )
         return "\n".join(lines)
-    raise ValueError("提醒管理命令未识别；发送“提醒管理 帮助”查看用法")
+    raise ValueError("提醒管理命令未识别；发送“帮助 提醒”查看用法")
 
 
 @reminder_commands.handle()

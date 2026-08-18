@@ -23,7 +23,7 @@ nonebot.init(
 )
 
 from plugins.arknights_reminders.config import Config
-from plugins.arknights_reminders.commands import _handle_member_command, _member_help
+from plugins.arknights_reminders.commands import _handle_member_command
 from plugins.arknights_reminders.database import ReminderDatabase
 from plugins.arknights_reminders.models import (
     DEFAULT_LEAD_SECONDS,
@@ -39,12 +39,28 @@ from plugins.arknights_reminders.parsing import (
     parse_official_news_list,
     parse_prts_announcement,
     parse_prts_ask,
+    parse_prts_standard_pools,
 )
 from plugins.arknights_reminders.service import ReminderService
+from plugins.manager_suite.interaction import build_help_text
 
 
 class DummySourceClient:
     pass
+
+
+STANDARD_POOL_WIKITEXT = """
+==常驻标准寻访==
+{|class="wikitable"
+|-
+|191
+|[[文件:干员轮换卡池191.png|link=寻访模拟/干员轮换卡池191]]
+|2026-08-13 04:00~<br/>2026-08-27 03:59
+|{{干员头像|逻各斯|shop=1}}{{干员头像|鸿雪}}
+|{{干员头像|晓歌|shop=1}}{{干员头像|铎铃}}{{干员头像|撷英调香师}}
+|}
+==常驻中坚寻访&中坚甄选==
+"""
 
 
 class ConfigTests(unittest.TestCase):
@@ -168,6 +184,25 @@ class ParsingTests(unittest.TestCase):
         )
         parsed = datetime.fromtimestamp(result or 0, ZoneInfo("Asia/Shanghai"))
         self.assertEqual((parsed.year, parsed.month, parsed.day), (2027, 1, 7))
+
+    def test_standard_pool_extracts_six_star_yellow_shop_operator(self) -> None:
+        observations = parse_prts_standard_pools(
+            wikitext=STANDARD_POOL_WIKITEXT,
+            revision="191",
+            timezone_name="Asia/Shanghai",
+            api_url="https://prts.wiki/api.php",
+        )
+        self.assertEqual(len(observations), 1)
+        observation = observations[0]
+        self.assertEqual(observation.category, "黄票商店")
+        self.assertIn("逻各斯", observation.title)
+        self.assertNotIn("鸿雪", observation.title)
+        self.assertEqual(
+            datetime.fromtimestamp(
+                observation.deadline_at, ZoneInfo("Asia/Shanghai")
+            ),
+            datetime(2026, 8, 27, 4, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
 
     def test_official_hydration_and_article_html(self) -> None:
         list_html = (
@@ -626,6 +661,29 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((rotations[1] - rotations[0]).days, 14)
         self.assertIn("180", yellow_shop[0].body)
 
+    async def test_standard_pool_updates_yellow_shop_event_with_operator(self) -> None:
+        now = int(
+            datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+        )
+        observation = parse_prts_standard_pools(
+            wikitext=STANDARD_POOL_WIKITEXT,
+            revision="191",
+            timezone_name="Asia/Shanghai",
+            api_url="https://prts.wiki/api.php",
+        )[0]
+        self.assertEqual(
+            await self.service._process_observation(observation, now=now),
+            (0, 0),
+        )
+        event = await self.database.get_event_by_canonical(
+            "recurring:yellow-shop:2026-08-27"
+        )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertIn("逻各斯", event.title)
+        self.assertIn("逻各斯", event.body)
+        self.assertNotIn("鸿雪", event.title)
+
     async def test_recurring_refresh_preserves_manual_override(self) -> None:
         now = int(
             datetime(2026, 8, 17, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
@@ -653,11 +711,22 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_member_help_only_offers_category_subscriptions(self) -> None:
-        help_text = _member_help()
+    async def test_shared_help_lists_reminder_commands_by_role(self) -> None:
+        help_text = build_help_text(
+            "member", management_entry=False, topic="提醒"
+        )
+        self.assertIn("提醒 列表", help_text)
         self.assertIn("提醒 订阅分类", help_text)
         self.assertNotIn("提醒 订阅事项", help_text)
         self.assertNotIn("提醒 忽略", help_text)
+        self.assertNotIn("提醒管理", help_text)
+
+        owner_help = build_help_text(
+            "owner", management_entry=True, topic="提醒"
+        )
+        self.assertIn("提醒 订阅分类", owner_help)
+        self.assertIn("提醒管理 候选", owner_help)
+        self.assertIn("提醒管理 刷新", owner_help)
 
     async def test_legacy_event_commands_explain_category_subscription(self) -> None:
         event = SimpleNamespace(
@@ -677,10 +746,14 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             restore = await _handle_member_command(
                 SimpleNamespace(), event, "提醒 恢复 12"
             )
+            legacy_help = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 帮助"
+            )
         self.assertIn("不支持单次事项订阅", subscribe)
         self.assertIn("订阅分类", subscribe)
         self.assertIn("取消分类", mute)
         self.assertIn("订阅分类", restore)
+        self.assertIn("帮助 提醒", legacy_help)
 
 
 if __name__ == "__main__":

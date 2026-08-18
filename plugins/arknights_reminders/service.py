@@ -36,6 +36,7 @@ from .parsing import (
     parse_official_news_list,
     parse_prts_announcement,
     parse_prts_ask,
+    parse_prts_standard_pools,
 )
 
 
@@ -220,6 +221,39 @@ class ReminderService:
             published += created
             candidates += candidate
 
+        standard_pool_observations: list[SourceObservation] = []
+        standard_pool_page = "卡池一览"
+        try:
+            standard_revision = (
+                await self.prts_client.fetch_revisions([standard_pool_page])
+            ).get(standard_pool_page, "")
+            revision_source = f"prts:standard-pools-{PARSER_REVISION}"
+            previous_revision = await self.database.get_source_revision(
+                revision_source, standard_pool_page
+            )
+            if not standard_revision or standard_revision != previous_revision:
+                wikitext, _ = await self.prts_client.fetch_page(standard_pool_page)
+                standard_pool_observations = parse_prts_standard_pools(
+                    wikitext=wikitext,
+                    revision=standard_revision,
+                    timezone_name=self.config.timezone,
+                    api_url=self.config.arknights_prts_api_url,
+                )
+                for observation in standard_pool_observations:
+                    if observation.deadline_at <= now:
+                        continue
+                    created, candidate = await self._process_observation(
+                        observation, now=now
+                    )
+                    published += created
+                    candidates += candidate
+                if standard_revision:
+                    await self.database.set_source_revision(
+                        revision_source, standard_pool_page, standard_revision
+                    )
+        except Exception as error:
+            errors.append(f"{standard_pool_page}: {type(error).__name__}")
+
         for activity in active_activities:
             revision = revisions.get(activity.title, "")
             cache_key = f"prts:announcement:{activity.title}"
@@ -299,7 +333,7 @@ class ReminderService:
                 errors.append(f"{page_title}: {type(error).__name__}")
         return SyncSummary(
             "PRTS",
-            len(observations),
+            len(observations) + len(standard_pool_observations),
             published,
             candidates,
             tuple(errors),
