@@ -1363,6 +1363,23 @@ class CommandAndRuntimeTests(unittest.TestCase):
             self.assertTrue(asyncio.run(prts_command_rule(bot, event, state)))
         self.assertEqual(state["prts_command"], "关卡难度 TO-EX-7")
 
+    def test_compact_command_rule_accepts_real_milky_mention(self) -> None:
+        bot = type("BotStub", (), {"self_id": "9999"})()
+        event = self._group_event(
+            MessageSegment.mention(9_999),
+            MessageSegment.text("关卡难度TO-S-1"),
+        )
+        state: dict[str, object] = {}
+        with patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
+            True,
+        ), patch(
+            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
+            {123},
+        ):
+            self.assertTrue(asyncio.run(prts_command_rule(bot, event, state)))
+        self.assertEqual(state["prts_command"], "关卡难度TO-S-1")
+
     def test_owner_private_message_triggers_without_mention(self) -> None:
         bot = type("BotStub", (), {"self_id": "9999"})()
         owner_state: dict[str, object] = {}
@@ -1398,10 +1415,13 @@ class CommandAndRuntimeTests(unittest.TestCase):
     def test_command_recognition_and_ranking_arguments(self) -> None:
         self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
         self.assertEqual(_recognized_command("关卡难度 1-7 综合"), "关卡难度 1-7 综合")
+        self.assertEqual(_recognized_command("关卡难度TO-S-1"), "关卡难度TO-S-1")
         self.assertEqual(
             _recognized_command("活动难度排行 2"),
             "活动难度排行 2",
         )
+        self.assertEqual(_recognized_command("活动难度排行2"), "活动难度排行2")
+        self.assertEqual(_recognized_command("难度排行突袭"), "难度排行突袭")
         self.assertIsNone(_recognized_command("作业数据状态 多余"))
         self.assertIsNone(_recognized_command("难度排行榜"))
         self.assertEqual(
@@ -1423,6 +1443,7 @@ class CommandAndRuntimeTests(unittest.TestCase):
         )
         self.assertEqual(_recognized_command("干员排行 关联 普通"), "干员排行 关联 普通")
         self.assertEqual(_recognized_command("干员统计 史尔特尔 综合"), "干员统计 史尔特尔 综合")
+        self.assertEqual(_recognized_command("干员统计史尔特尔"), "干员统计史尔特尔")
 
     def test_seconds_until_daily_refresh(self) -> None:
         config = Config(prts_refresh_time="04:30", timezone="Asia/Shanghai")

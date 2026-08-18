@@ -494,9 +494,9 @@ def _match_command(
     candidates = [
         candidate
         for word, candidate in specs.items()
-        if candidate.target_type in {"member", "qq"}
+        if candidate.usage != candidate.word
         and value.startswith(word)
-        and value[len(word) : len(word) + 1].isdecimal()
+        and value[len(word) :]
     ]
     if not candidates:
         return None, ""
@@ -593,7 +593,11 @@ def build_help_text(
     private_chat: bool = False,
     topic: str = "",
 ) -> str:
-    help_specs = COMMAND_SPECS + HELP_ONLY_SPECS
+    help_specs = tuple(
+        spec
+        for spec in COMMAND_SPECS + HELP_ONLY_SPECS
+        if spec.handler != "help"
+    )
     specs = [
         spec
         for spec in help_specs

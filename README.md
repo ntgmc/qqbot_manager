@@ -234,7 +234,6 @@ ARKNIGHTS_REMINDER_DATABASE_PATH=data/arknights_reminders.sqlite3
 @Bot 状态
 @Bot 禁言 123456789 10
 @Bot 禁言 @成员 10
-@Bot 禁言123456789 10
 @Bot 警告 @成员 广告
 @Bot 撤回 20
 @Bot 违禁词 + 广告

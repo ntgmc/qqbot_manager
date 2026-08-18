@@ -32,6 +32,10 @@ COMMANDS = (
     "作业数据状态",
     "刷新作业数据",
 )
+COMMANDS_WITH_ARGUMENTS = frozenset(COMMANDS) - {
+    "作业数据状态",
+    "刷新作业数据",
+}
 
 PHASE_LABELS = {
     "starting": "准备数据",
@@ -116,10 +120,13 @@ def _recognized_command(text: str) -> str | None:
     for command in COMMANDS:
         if normalized == command:
             return normalized
-        if command in {"作业数据状态", "刷新作业数据"}:
+        if command not in COMMANDS_WITH_ARGUMENTS:
             continue
         remainder = normalized[len(command) :] if normalized.startswith(command) else ""
-        if remainder[:1].isspace():
+        if remainder[:1].isspace() or (
+            remainder
+            and not (command.endswith("排行") and remainder.startswith("榜"))
+        ):
             return normalized
     return None
 

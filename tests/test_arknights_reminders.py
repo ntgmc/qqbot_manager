@@ -23,7 +23,7 @@ nonebot.init(
 )
 
 from plugins.arknights_reminders.config import Config
-from plugins.arknights_reminders.commands import _handle_member_command
+from plugins.arknights_reminders.commands import _handle_member_command, _recognized_command
 from plugins.arknights_reminders.database import ReminderDatabase
 from plugins.arknights_reminders.models import (
     DEFAULT_LEAD_SECONDS,
@@ -750,6 +750,16 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
+    def test_recognizes_documented_compact_commands(self) -> None:
+        self.assertEqual(_recognized_command("提醒列表"), "提醒列表")
+        self.assertEqual(
+            _recognized_command("提醒订阅分类 活动"),
+            "提醒订阅分类 活动",
+        )
+        self.assertEqual(_recognized_command("提醒管理状态"), "提醒管理状态")
+        self.assertEqual(_recognized_command("提醒管理发布 12"), "提醒管理发布 12")
+        self.assertIsNone(_recognized_command("提醒一下"))
+
     async def test_shared_help_lists_reminder_commands_by_role(self) -> None:
         help_text = build_help_text(
             "member", management_entry=False, topic="提醒"

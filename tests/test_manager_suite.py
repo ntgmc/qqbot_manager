@@ -247,7 +247,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed.target_group_id, 2101)
         self.assertFalse(parsed.is_management_entry)
 
-    def test_member_commands_accept_compact_numeric_target(self) -> None:
+    def test_commands_accept_unambiguous_compact_arguments(self) -> None:
         parsed = parse_flat_command(
             "禁言123 10",
             chat_group_id=2101,
@@ -277,6 +277,31 @@ class ParserTests(unittest.TestCase):
         )
         assert blacklist_remove not in {None, "confirm"}
         self.assertEqual(blacklist_remove.arguments, "123")
+
+        for text, action, arguments in (
+            ("锁群10", "锁群", "10"),
+            ("分析6时", "分析", "6时"),
+            ("问答列表", "问答", "列表"),
+            ("帮助PRTS作业", "帮助", "PRTS作业"),
+        ):
+            compact = parse_flat_command(
+                text,
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101, 2102},
+            )
+            assert compact not in {None, "confirm"}
+            self.assertEqual(compact.action, action)
+            self.assertEqual(compact.arguments, arguments)
+
+        compact_global = parse_flat_command(
+            "全局统计项目A",
+            chat_group_id=1000,
+            management_group_id=1000,
+            managed_group_ids={2101, 2102},
+        )
+        assert compact_global not in {None, "confirm"}
+        self.assertEqual(compact_global.arguments, "项目A")
 
         self.assertIsNone(
             parse_flat_command(
@@ -445,9 +470,16 @@ class ParserTests(unittest.TestCase):
         self.assertIn("可用分类：", group_help)
         self.assertIn("消息管理", group_help)
         self.assertIn("PRTS作业", group_help)
+        self.assertNotIn("系统", group_help)
         self.assertNotIn("@Bot 撤回 [", group_help)
+        self.assertNotIn("@Bot 帮助 [分类]", group_help)
         self.assertNotIn("全局锁群", group_help)
         self.assertNotIn("违禁词", group_help)
+
+        group_system = build_help_text(
+            "admin", management_entry=False, topic="系统"
+        )
+        self.assertNotIn("@Bot 帮助 [分类]", group_system)
 
         group_members = build_help_text(
             "admin", management_entry=False, topic="成员管理"
@@ -474,6 +506,7 @@ class ParserTests(unittest.TestCase):
         owner_help = build_help_text("owner", management_entry=True)
         self.assertIn("可用分类：", owner_help)
         self.assertIn("全局管理", owner_help)
+        self.assertNotIn("系统", owner_help)
         self.assertNotIn("@Bot 全局统计", owner_help)
 
         owner_query = build_help_text(

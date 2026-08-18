@@ -28,6 +28,34 @@ from .runtime import get_service, plugin_config
 
 
 COMMANDS = ("提醒管理", "提醒")
+COMPACT_ARGUMENT_PREFIXES = {
+    "提醒管理": (
+        "候选",
+        "发布",
+        "驳回",
+        "新建",
+        "修改",
+        "暂停",
+        "恢复",
+        "删除",
+        "同步源",
+        "刷新",
+        "状态",
+        "确认",
+        "帮助",
+    ),
+    "提醒": (
+        "列表",
+        "分类",
+        "订阅事项",
+        "订阅分类",
+        "取消分类",
+        "忽略",
+        "恢复",
+        "我的",
+        "帮助",
+    ),
+}
 PAGE_SIZE = 10
 CONFIRM_TTL_SECONDS = 120
 
@@ -81,6 +109,9 @@ def _recognized_command(text: str) -> str | None:
     normalized = re.sub(r"\s+", " ", text).strip()
     for command in COMMANDS:
         if normalized == command or normalized.startswith(f"{command} "):
+            return normalized
+        remainder = normalized[len(command) :] if normalized.startswith(command) else ""
+        if remainder.startswith(COMPACT_ARGUMENT_PREFIXES[command]):
             return normalized
     return None
 
