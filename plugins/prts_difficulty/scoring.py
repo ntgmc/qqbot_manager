@@ -68,6 +68,24 @@ def rarity_cost(rarity: int) -> float:
     return normalized * normalized
 
 
+def roster_power(rarity: int) -> float:
+    return {
+        4: 0.15,
+        5: 0.45,
+        6: 1.0,
+    }.get(rarity, 0.0)
+
+
+def roster_strength(values: Sequence[float]) -> float:
+    equivalent = sum(max(0.0, value) for value in values)
+    operator_count = len(values)
+    return min(
+        1.0,
+        0.85 * (1 - math.exp(-equivalent / 4))
+        + 0.15 * min(operator_count / 12, 1),
+    )
+
+
 def acquisition_cost(info: OperatorInfo, *, scored_on: date | None = None) -> float:
     if info.own_rate is None:
         scarcity = rarity_cost(info.rarity)
@@ -188,6 +206,7 @@ def execution_cost(actions: Any) -> float | None:
 @dataclass(frozen=True, slots=True)
 class _OperatorCost:
     name: str
+    roster_power: float
     acquisition: float
     training: float | None
     known: bool
@@ -216,6 +235,7 @@ def _operator_values(
         skill_index = 0
     return _OperatorCost(
         name=name,
+        roster_power=roster_power(info.rarity),
         acquisition=acquisition_cost(info, scored_on=scored_on),
         training=training_cost(
             info,
@@ -449,14 +469,15 @@ def score_homework(
             continue
         candidate = min(
             candidates,
-            key=lambda value: 0.70 * value.acquisition
-            + 0.30 * (value.training or 0),
+            key=lambda value: 0.50 * value.roster_power
+            + (3 / 14) * value.acquisition
+            + (2 / 7) * (value.training or 0),
         )
         if candidate.name not in selected_names:
             selected.append(candidate)
             selected_names.add(candidate.name)
 
-    roster = min(len(selected) / 12, 1)
+    roster = roster_strength([value.roster_power for value in selected])
     acquisition_values = [value.acquisition for value in selected]
     acquisition = (
         0.65 * max(acquisition_values) + 0.35 * mean(acquisition_values)
@@ -477,11 +498,11 @@ def score_homework(
     availability_coverage = availability_count / len(selected) if selected else 0
     sources = sorted({source for value in selected for source in value.sources})
     execution = execution_cost(content.get("actions"))
-    components = [(0.15, roster), (0.35, acquisition)]
+    components = [(0.35, roster), (0.15, acquisition)]
     if training is not None:
-        components.append((0.25, training))
+        components.append((0.20, training))
     if execution is not None:
-        components.append((0.25, execution))
+        components.append((0.30, execution))
     component_weight = sum(weight for weight, _ in components)
     difficulty = 100 * sum(
         weight * value for weight, value in components

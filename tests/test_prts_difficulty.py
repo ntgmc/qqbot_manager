@@ -541,6 +541,48 @@ class ScoringTests(unittest.TestCase):
         self.assertGreater(high_score.training_score, low_score.training_score)
         self.assertGreater(high_score.difficulty_score, low_score.difficulty_score)
 
+    def test_more_common_six_stars_raise_roster_strength(self) -> None:
+        catalog = OperatorCatalog(
+            OperatorInfo(
+                operator_id=f"six-{index}",
+                name=f"常见六星{index}",
+                rarity=6,
+                own_rate=0.9,
+            )
+            for index in range(6)
+        )
+
+        def score_with_count(count: int) -> HomeworkScore:
+            summary = make_summary(
+                count,
+                {
+                    "stage_name": "main_01-01",
+                    "doc": {},
+                    "opers": [
+                        {"name": f"常见六星{index}"} for index in range(count)
+                    ],
+                    "groups": [],
+                },
+            )
+            return score_homework(
+                summary,
+                stage=self.stage,
+                mode_mask=MODE_NORMAL,
+                catalog=catalog,
+                p95_views=1_000,
+                p95_votes=100,
+            )
+
+        one = score_with_count(1)
+        three = score_with_count(3)
+        six = score_with_count(6)
+        self.assertAlmostEqual(one.rarity_score, three.rarity_score)
+        self.assertAlmostEqual(three.rarity_score, six.rarity_score)
+        self.assertLess(one.roster_score, three.roster_score)
+        self.assertLess(three.roster_score, six.roster_score)
+        self.assertLess(one.difficulty_score, three.difficulty_score)
+        self.assertLess(three.difficulty_score, six.difficulty_score)
+
     def test_group_selects_lowest_cost_candidate(self) -> None:
         summary = make_summary(
             3,
@@ -562,7 +604,7 @@ class ScoringTests(unittest.TestCase):
             p95_votes=100,
         )
         self.assertEqual(score.rarity_score, 0)
-        self.assertEqual(score.roster_score, round(100 / 12, 4))
+        self.assertEqual(score.roster_score, round(100 * 0.15 / 12, 4))
 
     def test_operator_observations_deduplicate_and_split_groups(self) -> None:
         content = {
@@ -1495,6 +1537,7 @@ class CommandAndRuntimeTests(unittest.TestCase):
         score.training_coverage = 0
         score.availability_coverage = 0.75
         output = _format_stage(score)
+        self.assertIn("构成：阵容强度 20.0", output)
         self.assertIn("获取 30.0（覆盖 75%）", output)
         self.assertIn("培养 未标注", output)
         self.assertNotIn("星级", output)
@@ -1826,6 +1869,7 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【PRTS 干员统计】测试六星｜普通", query)
         self.assertIn("替代候选率：12.5%", query)
         self.assertIn("完整度 0.90", query)
+        self.assertIn("平均门槛：阵容强度 25.0", query)
 
 
 class BundledOperatorTests(unittest.TestCase):
