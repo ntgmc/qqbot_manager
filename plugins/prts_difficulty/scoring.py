@@ -944,12 +944,16 @@ def aggregate_operator_scores(
 
 
 def difficulty_label(score: float) -> str:
-    if score < 20:
+    if score < 15:
         return "很容易"
-    if score < 40:
+    if score < 30:
         return "容易"
-    if score < 60:
+    if score < 45:
         return "中等"
-    if score < 80:
+    if score < 55:
+        return "较难"
+    if score < 65:
         return "困难"
-    return "很困难"
+    if score < 75:
+        return "很困难"
+    return "极难"

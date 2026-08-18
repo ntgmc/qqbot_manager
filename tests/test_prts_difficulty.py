@@ -74,6 +74,7 @@ from plugins.prts_difficulty.scoring import (
     aggregate_operator_scores,
     confidence_score,
     acquisition_cost,
+    difficulty_label,
     execution_cost,
     extract_operator_observations,
     rarity_cost,
@@ -390,6 +391,27 @@ class ScoringTests(unittest.TestCase):
         )
         self.assertGreater(trusted, sparse)
         self.assertGreater(trusted, disputed)
+
+    def test_difficulty_labels_focus_resolution_on_observed_score_range(self) -> None:
+        cases = {
+            0: "很容易",
+            14.9: "很容易",
+            15: "容易",
+            29.9: "容易",
+            30: "中等",
+            44.9: "中等",
+            45: "较难",
+            54.9: "较难",
+            55: "困难",
+            64.9: "困难",
+            65: "很困难",
+            74.9: "很困难",
+            75: "极难",
+            100: "极难",
+        }
+        for score, expected in cases.items():
+            with self.subTest(score=score):
+                self.assertEqual(difficulty_label(score), expected)
 
     def test_rarity_cost_compresses_common_low_rarities(self) -> None:
         self.assertEqual([rarity_cost(rarity) for rarity in range(1, 4)], [0, 0, 0])
@@ -1807,7 +1829,7 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(service.request, 1)
         self.assertIn("【PRTS 活动难度排行】", output)
-        self.assertIn("孤星｜典型 72.5 困难｜低配 61.2", output)
+        self.assertIn("孤星｜典型 72.5 很困难｜低配 61.2", output)
         self.assertIn("置信 93｜关卡 18｜含突袭 8", output)
 
     async def test_event_ranking_rejects_mode_argument(self) -> None:
