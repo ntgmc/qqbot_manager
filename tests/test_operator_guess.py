@@ -98,6 +98,24 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "目标群"):
             Config(operator_guess_enabled=True)
 
+    def test_authenticated_http_proxy_is_masked_and_preserved(self) -> None:
+        proxy = "http://proxy-user:proxy-password@127.0.0.1:3128"
+
+        config = Config(operator_guess_http_proxy=proxy)
+
+        self.assertIsNotNone(config.operator_guess_http_proxy)
+        assert config.operator_guess_http_proxy is not None
+        self.assertEqual(str(config.operator_guess_http_proxy), "**********")
+        self.assertEqual(config.operator_guess_http_proxy.get_secret_value(), proxy)
+
+    def test_non_http_proxy_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"HTTP\(S\) 代理地址"):
+            Config(operator_guess_http_proxy="socks5://127.0.0.1:1080")
+
+    def test_proxy_with_invalid_port_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, r"HTTP\(S\) 代理地址"):
+            Config(operator_guess_http_proxy="http://127.0.0.1:not-a-port")
+
 
 class CommandParsingTests(unittest.TestCase):
     def test_parameterized_command_accepts_spaced_and_compact_forms(self) -> None:

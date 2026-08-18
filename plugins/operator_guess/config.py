@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, SecretStr, model_validator
 
 
 class Config(BaseModel):
@@ -47,6 +47,7 @@ class Config(BaseModel):
     operator_guess_resource_stale_hours: int = Field(default=24, ge=1, le=24 * 30)
     operator_guess_request_timeout_seconds: float = Field(default=20, gt=0, le=120)
     operator_guess_request_retries: int = Field(default=2, ge=0, le=6)
+    operator_guess_http_proxy: SecretStr | None = None
     operator_guess_max_image_bytes: int = Field(
         default=15 * 1024 * 1024,
         ge=1024,
@@ -82,6 +83,32 @@ class Config(BaseModel):
         for field in url_fields:
             value = self._validate_url(getattr(self, field), field.upper())
             setattr(self, field, value)
+        if self.operator_guess_http_proxy is not None:
+            proxy = self.operator_guess_http_proxy.get_secret_value().strip()
+            if proxy:
+                try:
+                    parsed_proxy = urlparse(proxy)
+                    proxy_hostname = parsed_proxy.hostname
+                    parsed_proxy.port
+                except ValueError as error:
+                    raise ValueError(
+                        "OPERATOR_GUESS_HTTP_PROXY 必须是有效的 HTTP(S) 代理地址"
+                    ) from error
+                if (
+                    parsed_proxy.scheme not in {"http", "https"}
+                    or not proxy_hostname
+                    or parsed_proxy.path not in {"", "/"}
+                    or parsed_proxy.params
+                    or parsed_proxy.query
+                    or parsed_proxy.fragment
+                    or any(character.isspace() for character in proxy)
+                ):
+                    raise ValueError(
+                        "OPERATOR_GUESS_HTTP_PROXY 必须是有效的 HTTP(S) 代理地址"
+                    )
+                self.operator_guess_http_proxy = SecretStr(proxy)
+            else:
+                self.operator_guess_http_proxy = None
         if self.operator_guess_finish_min > self.operator_guess_questions:
             raise ValueError("OPERATOR_GUESS_FINISH_MIN 不能大于题目数")
         if self.operator_guess_enabled:

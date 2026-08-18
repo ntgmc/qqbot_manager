@@ -70,3 +70,11 @@ OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
 ```
 
 可调整题目数、结算门槛、单题次数、超时、突发消息合并窗口、资源刷新周期、请求超时与图片大小限制。所有远端地址必须使用 HTTPS，本机联调地址除外。
+
+服务器直连 GitHub Raw 不稳定时，可为本插件单独配置 HTTP(S) 代理：
+
+```dotenv
+OPERATOR_GUESS_HTTP_PROXY=http://USERNAME:PASSWORD@PROXY_HOST:3128
+```
+
+代理地址可能包含凭据，不要写入仓库或直接写进 systemd 单元文件。建议将其放入权限为 `600` 或 `660` 的部署 `.env` / systemd `EnvironmentFile`，再重启 NoneBot。插件不会在启动日志中输出代理地址或认证信息。

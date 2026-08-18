@@ -47,8 +47,14 @@ async def start_operator_guess() -> None:
         logger.info("猜干员插件未启用")
         return
     await database.initialize()
+    proxy = (
+        plugin_config.operator_guess_http_proxy.get_secret_value()
+        if plugin_config.operator_guess_http_proxy is not None
+        else None
+    )
     http_client = httpx.AsyncClient(
         timeout=plugin_config.operator_guess_request_timeout_seconds,
+        proxy=proxy,
         follow_redirects=False,
         headers={
             "Accept": "application/json,image/*",
