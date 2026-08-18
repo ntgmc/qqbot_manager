@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+from nonebot import logger, on_message
+from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
+from nonebot.rule import Rule
+from nonebot.typing import T_State
+
+from plugins.manager_suite.interaction import PermissionDenied
+from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.response_blocks import response_blocks
+
+from .game import GameInput, MODE_CHOICES, UNAVAILABLE_CHOICES
+from .runtime import get_service, plugin_config
+
+
+QUERY_COMMANDS = {"猜干员排行", "猜干员积分", "猜干员状态"}
+
+
+def _segment_user_id(segment: object) -> int | None:
+    data = segment.get("data") if isinstance(segment, dict) else getattr(segment, "data", None)
+    if not isinstance(data, dict):
+        return None
+    for key in ("user_id", "qq", "id"):
+        try:
+            if data.get(key) is not None:
+                return int(data[key])
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
+    bot_id = int(bot.self_id)
+    for attribute in ("original_message", "message"):
+        for segment in getattr(event, attribute, ()) or ():
+            segment_type = (
+                segment.get("type")
+                if isinstance(segment, dict)
+                else getattr(segment, "type", None)
+            )
+            if segment_type == "mention" and _segment_user_id(segment) == bot_id:
+                return True
+    reply = getattr(event, "reply", None)
+    if reply is not None:
+        try:
+            sender_id = reply.get("sender_id") if isinstance(reply, dict) else reply.sender_id
+            if int(sender_id) == bot_id:
+                return True
+        except (AttributeError, TypeError, ValueError):
+            pass
+    return bool(getattr(event, "to_me", False))
+
+
+def _recognized_command(text: str) -> str | None:
+    normalized = text.strip()
+    if normalized in QUERY_COMMANDS:
+        return normalized
+    command = "猜干员"
+    if normalized == command:
+        return normalized
+    if not normalized.startswith(command):
+        return None
+    tail = normalized[len(command) :]
+    stripped = tail.strip()
+    if not stripped:
+        return None
+    if tail[:1].isspace() and stripped in {*MODE_CHOICES, *UNAVAILABLE_CHOICES}:
+        return normalized
+    if not tail[:1].isspace() and tail in {*MODE_CHOICES, *UNAVAILABLE_CHOICES}:
+        return normalized
+    return None
+
+
+async def guess_rule(bot: Bot, event: MessageEvent, state: T_State) -> bool:
+    if not isinstance(event, GroupMessageEvent):
+        return False
+    group_id = int(event.data.peer_id)
+    if (
+        not plugin_config.operator_guess_enabled
+        or group_id not in plugin_config.operator_guess_group_ids
+    ):
+        return False
+    service = get_service()
+    if service is not None and service.is_engaged(group_id):
+        return True
+    command = _recognized_command(event.get_plaintext())
+    if command is None or not _mentions_bot(bot, event):
+        return False
+    state["operator_guess_command"] = command
+    return True
+
+
+operator_guess = on_message(rule=Rule(guess_rule), priority=6, block=True)
+
+
+def _nickname(event: GroupMessageEvent) -> str:
+    member = getattr(event.data, "group_member", None)
+    card = str(getattr(member, "card", "") or "").strip()
+    nickname = str(getattr(member, "nickname", "") or "").strip()
+    return card or nickname or f"博士{event.get_user_id()}"
+
+
+@operator_guess.handle()
+async def handle_operator_guess(
+    bot: Bot,
+    event: GroupMessageEvent,
+    state: T_State,
+) -> None:
+    service = get_service()
+    if service is None:
+        await operator_guess.finish("猜干员服务正在启动，请稍后再试。")
+    group_id = int(event.data.peer_id)
+    if not await response_blocks.allows_response(bot, event):
+        return
+
+    if service.is_active(group_id):
+        await service.enqueue(
+            group_id,
+            GameInput(
+                message_seq=int(event.data.message_seq),
+                timestamp=int(event.time),
+                user_id=int(event.get_user_id()),
+                nickname=_nickname(event),
+                text=event.get_plaintext(),
+            ),
+        )
+        return
+
+    if service.is_engaged(group_id):
+        response = await service.choose_pending(bot, group_id, event.get_plaintext())
+        if response:
+            await operator_guess.finish(response)
+        return
+
+    command = str(state.get("operator_guess_command") or "")
+    if command == "猜干员排行":
+        await operator_guess.finish(await service.leaderboard_text(group_id))
+    if command == "猜干员积分":
+        await operator_guess.finish(
+            await service.player_text(group_id, int(event.get_user_id()))
+        )
+    if command == "猜干员状态":
+        await operator_guess.finish(service.status_text(group_id))
+
+    try:
+        await permissions.require_role(
+            bot,
+            user_id=int(event.get_user_id()),
+            minimum_role="admin",
+            group_id=group_id,
+        )
+    except PermissionDenied as error:
+        await operator_guess.finish(str(error))
+    except Exception:
+        logger.exception(
+            "猜干员发起权限检查失败：group_id={}, user_id={}",
+            group_id,
+            event.get_user_id(),
+        )
+        await operator_guess.finish("暂时无法确认你的群权限，请稍后再试。")
+
+    tail = command[len("猜干员") :].strip()
+    if not tail:
+        await operator_guess.finish(
+            await service.begin_selection(group_id, int(event.get_user_id()))
+        )
+    if tail in UNAVAILABLE_CHOICES:
+        await operator_guess.finish("语音和档案模式暂未开放。")
+    mode = MODE_CHOICES.get(tail)
+    if mode is None:
+        await operator_guess.finish("用法：@Bot 猜干员 [初级|中级|立绘|技能]")
+    error = await service.start_game(bot, group_id, mode)
+    if error:
+        await operator_guess.finish(error)
+

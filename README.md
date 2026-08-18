@@ -2,9 +2,10 @@
 
 QQ Bot Manager 是一个基于 [NoneBot2](https://nonebot.dev/) 与 Milky 适配器构建的 QQ 群管理机器人。项目面向同时运营多个 QQ 群的团队，通过专用管理群、受管群和好友私聊提供统一的短命令入口，并将群管理策略、消息归档、操作审计和自动任务集中到同一套服务中。
 
-项目还包含基于 PRTS Plus 公开作业数据的可选查询能力：
+项目还包含两个可选能力：
 
 - 基于 PRTS Plus 公开作业数据的关卡难度、低配方案和干员统计查询。
+- 立绘与技能猜干员多人游戏，以及按自然月累计的赛季积分榜。
 
 ## 核心能力
 
@@ -34,10 +35,11 @@ QQ Bot Manager 是一个基于 [NoneBot2](https://nonebot.dev/) 与 Milky 适配
 - 消息归档、时间范围分析、Markdown/PNG 报告和消息导出；
 - 成员统计、全群扫描、黑名单查询和可追踪的操作审计。
 
-### PRTS Plus
+### 明日方舟数据与游戏
 
 - 定时抓取 PRTS Plus 公开作业，计算关卡难度、可信低配和干员关联数据；
-- 本地持久化作业快照和刷新进度。
+- 本地持久化作业快照和刷新进度；
+- 按需缓存干员立绘与技能图标，以单群队列串行处理多人同时作答。
 
 ## 运行模型
 
@@ -83,6 +85,7 @@ qqbot_manager/
 │   ├── manager_suite/             # 多群管理、策略、归档与审计
 │   ├── call_admin/                # 管理召唤转发
 │   ├── prts_difficulty/            # PRTS Plus 难度与干员统计
+│   ├── operator_guess/             # 立绘/技能猜干员与赛季积分
 │   └── ping/                       # 基础连通性插件
 ├── tests/                          # unittest 测试套件
 └── DEPLOYMENT.md                   # 公开发布与 systemd 部署
@@ -223,6 +226,19 @@ ARKNIGHTS_REMINDER_DATABASE_PATH=data/arknights_reminders.sqlite3
 
 成员可使用 `@Bot 提醒 列表` 查看事项，通过 `@Bot 提醒 订阅 <分类> [档位...]` 持续订阅，并用 `@Bot 提醒 取消订阅 <分类>` 取消。档位可填写一个或多个，支持 7 天、3 天、1 天、12 小时、3 小时和 1 小时，省略时默认使用 3 天、1 天和 12 小时。完整命令、来源合并和故障处理见 [plugins/arknights_reminders/README.md](plugins/arknights_reminders/README.md)。
 
+### 猜干员
+
+该插件默认关闭。启用后，群管理员可发起 30 题多人竞猜，群成员直接发送干员名作答；当前只开放立绘和技能模式。短时间同时到达的答案会合并处理，一题只结算第一条有效正确答案。
+
+```dotenv
+OPERATOR_GUESS_ENABLED=true
+OPERATOR_GUESS_GROUP_IDS=[200000004]
+OPERATOR_GUESS_DATABASE_PATH=data/operator_guess.sqlite3
+OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
+```
+
+默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。完整规则、并发处理与资源缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
+
 ## 命令概览
 
 以下示例展示常用入口。完整语法、权限要求、参数范围和确认规则见 [plugins/manager_suite/README.md](plugins/manager_suite/README.md)。
@@ -278,6 +294,19 @@ Bot 会转发来源群、召唤者、时间、触发词、说明和消息序号�
 
 群成员可以查询；`刷新作业数据` 仅允许主人和有效超管执行。
 
+### 猜干员
+
+```text
+@Bot 猜干员
+@Bot 猜干员立绘
+@Bot 猜干员 技能
+@Bot 猜干员排行
+@Bot 猜干员积分
+@Bot 猜干员状态
+```
+
+发起游戏需要群管理员及以上权限；游戏开始后所有群成员均可直接作答。
+
 ## 数据、任务与审计
 
 主数据库默认位于 `data/qqbot_manager.sqlite3`，用于保存：
@@ -287,6 +316,8 @@ Bot 会转发来源群、召唤者、时间、触发词、说明和消息序号�
 - 锁群截止时间、入群验证状态和高风险操作审计。
 
 PRTS 插件使用独立的 `data/prts_difficulty.sqlite3` 保存作业快照、详情缓存和刷新进度。
+
+猜干员插件使用独立的 `data/operator_guess.sqlite3` 保存赛季、幂等对局记录和群内积分，并在 `data/operator_guess_cache/` 缓存游戏数据快照与按需下载的图片。
 
 后台任务包括消息保留清理、锁群到期处理、成员扫描、自动清理和 PRTS 数据刷新。持久化任务在进程重启后根据数据库状态继续处理。
 

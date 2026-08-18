@@ -1,0 +1,177 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import random
+from pathlib import Path
+
+import httpx
+from PIL import Image, UnidentifiedImageError
+
+from .config import Config
+
+
+class MediaError(RuntimeError):
+    pass
+
+
+class ImageCropper:
+    """Crop a useful opaque region without recursive random retries."""
+
+    def __init__(
+        self,
+        content: bytes,
+        *,
+        rng: random.Random | None = None,
+        max_transparent_ratio: float = 30.0,
+    ) -> None:
+        try:
+            with Image.open(io.BytesIO(content)) as source:
+                source.load()
+                self.image = source.convert("RGBA")
+        except (OSError, UnidentifiedImageError) as error:
+            raise MediaError("立绘图片无法解析") from error
+        if self.image.width < 10 or self.image.height < 10:
+            raise MediaError("立绘图片尺寸过小")
+        if self.image.getchannel("A").getbbox() is None:
+            raise MediaError("立绘没有可见内容")
+        self.rng = rng or random.Random()
+        self.max_transparent_ratio = max_transparent_ratio
+        self.size = [
+            max(1, int(self.image.width * 0.2)),
+            max(1, int(self.image.height * 0.2)),
+        ]
+        self.position = self._choose_position()
+
+    @staticmethod
+    def transparent_ratio(image: Image.Image) -> float:
+        alpha = image.getchannel("A")
+        histogram = alpha.histogram()
+        transparent = sum(histogram[:16])
+        return transparent / max(1, image.width * image.height) * 100
+
+    def _box(self, position: tuple[int, int] | None = None) -> tuple[int, int, int, int]:
+        x, y = self.position if position is None else position
+        return x, y, x + self.size[0], y + self.size[1]
+
+    def _choose_position(self) -> list[int]:
+        max_x = max(0, self.image.width - self.size[0])
+        max_y = max(0, self.image.height - self.size[1])
+        alpha_box = self.image.getchannel("A").getbbox()
+        if alpha_box is None:
+            raise MediaError("立绘没有可见内容")
+        opaque_left, opaque_top, opaque_right, opaque_bottom = alpha_box
+        min_x = max(0, opaque_left - self.size[0] + 1)
+        min_y = max(0, opaque_top - self.size[1] + 1)
+        candidate_max_x = min(max_x, max(min_x, opaque_right - 1))
+        candidate_max_y = min(max_y, max(min_y, opaque_bottom - 1))
+        best_position = (0, 0)
+        best_ratio = 101.0
+        for _ in range(32):
+            position = (
+                self.rng.randint(min_x, candidate_max_x)
+                if candidate_max_x > min_x
+                else min_x,
+                self.rng.randint(min_y, candidate_max_y)
+                if candidate_max_y > min_y
+                else min_y,
+            )
+            ratio = self.transparent_ratio(self.image.crop(self._box(position)))
+            if ratio < best_ratio:
+                best_position = position
+                best_ratio = ratio
+            if ratio < self.max_transparent_ratio:
+                break
+        return [best_position[0], best_position[1]]
+
+    def expand(self, pixels: int | None = None) -> bool:
+        if self.size[0] >= self.image.width and self.size[1] >= self.image.height:
+            return False
+        amount = pixels if pixels is not None else max(1, int(self.image.width * 0.2))
+        grow_x = min(amount, self.image.width - self.size[0])
+        grow_y = min(amount, self.image.height - self.size[1])
+        new_width = self.size[0] + grow_x
+        new_height = self.size[1] + grow_y
+        center_x = self.position[0] + self.size[0] / 2
+        center_y = self.position[1] + self.size[1] / 2
+        self.position[0] = min(
+            max(0, round(center_x - new_width / 2)),
+            self.image.width - new_width,
+        )
+        self.position[1] = min(
+            max(0, round(center_y - new_height / 2)),
+            self.image.height - new_height,
+        )
+        self.size = [new_width, new_height]
+        return True
+
+    def crop(self) -> bytes:
+        output = io.BytesIO()
+        self.image.crop(self._box()).save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+
+class AssetStore:
+    def __init__(self, config: Config, client: httpx.AsyncClient) -> None:
+        self.config = config
+        self.client = client
+        self.directory = config.operator_guess_cache_directory / "images"
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def _path_for(self, url: str) -> Path:
+        return self.directory / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()}.bin"
+
+    @staticmethod
+    def _validate_image(content: bytes) -> None:
+        try:
+            with Image.open(io.BytesIO(content)) as image:
+                image.verify()
+                width, height = image.size
+        except (OSError, UnidentifiedImageError) as error:
+            raise MediaError("下载内容不是有效图片") from error
+        if width < 10 or height < 10 or width * height > 40_000_000:
+            raise MediaError("图片尺寸不在允许范围内")
+
+    async def _download(self, url: str) -> bytes:
+        last_error: Exception | None = None
+        for attempt in range(self.config.operator_guess_request_retries + 1):
+            try:
+                async with self.client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    content_type = response.headers.get("content-type", "")
+                    if content_type and not content_type.lower().startswith("image/"):
+                        raise MediaError("资源服务器返回了非图片内容")
+                    chunks: list[bytes] = []
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > self.config.operator_guess_max_image_bytes:
+                            raise MediaError("图片超过大小限制")
+                        chunks.append(chunk)
+                content = b"".join(chunks)
+                await asyncio.to_thread(self._validate_image, content)
+                return content
+            except (httpx.HTTPError, MediaError) as error:
+                last_error = error
+                if attempt < self.config.operator_guess_request_retries:
+                    await asyncio.sleep(2**attempt)
+        raise MediaError(f"图片获取失败：{type(last_error).__name__}") from last_error
+
+    async def get(self, url: str) -> bytes:
+        path = self._path_for(url)
+        lock = self._locks.setdefault(url, asyncio.Lock())
+        async with lock:
+            if path.exists():
+                try:
+                    content = await asyncio.to_thread(path.read_bytes)
+                    await asyncio.to_thread(self._validate_image, content)
+                    return content
+                except (OSError, MediaError):
+                    path.unlink(missing_ok=True)
+            content = await self._download(url)
+            self.directory.mkdir(parents=True, exist_ok=True)
+            temporary = path.with_suffix(".tmp")
+            await asyncio.to_thread(temporary.write_bytes, content)
+            temporary.replace(path)
+            return content

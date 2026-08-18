@@ -1,0 +1,339 @@
+from __future__ import annotations
+
+import asyncio
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from zoneinfo import ZoneInfo
+
+import httpx
+import nonebot
+from PIL import Image
+
+
+nonebot.init(
+    driver="~none",
+    management_group_id=1_000,
+    owner_user_id=2_000,
+    super_admin_user_ids={2_001},
+    managed_group_ids={2_101, 2_102},
+    operator_guess_enabled=False,
+)
+
+from plugins.operator_guess.catalog import OperatorCatalog
+from plugins.operator_guess.commands import _recognized_command
+from plugins.operator_guess.config import Config
+from plugins.operator_guess.database import GuessDatabase
+from plugins.operator_guess.game import GameInput, GameSession, GuessGameService
+from plugins.operator_guess.media import ImageCropper, MediaError
+from plugins.operator_guess.models import (
+    OperatorInfo,
+    PlayerScore,
+    PreparedQuestion,
+    SeasonIdentity,
+    SkillInfo,
+)
+
+
+def png_bytes(*, transparent: bool = False) -> bytes:
+    import io
+
+    output = io.BytesIO()
+    color = (0, 0, 0, 0) if transparent else (220, 80, 40, 255)
+    Image.new("RGBA", (100, 120), color).save(output, format="PNG")
+    return output.getvalue()
+
+
+def operator(
+    operator_id: str,
+    name: str,
+    *,
+    portrait: bool = True,
+    skill: bool = True,
+) -> OperatorInfo:
+    return OperatorInfo(
+        operator_id=operator_id,
+        name=name,
+        rarity=6,
+        profession="狙击",
+        sub_profession="fastshot",
+        portrait_urls=("https://example.com/portrait.png",) if portrait else (),
+        skills=(
+            SkillInfo("skill-1", "测试技能", "https://example.com/skill.png"),
+        )
+        if skill
+        else (),
+    )
+
+
+class FakeCatalog:
+    def __init__(self, operators: list[OperatorInfo]) -> None:
+        self.operators = tuple(operators)
+        self.answer_map = {item.name: item for item in operators}
+        self.ready = True
+        self.last_error = ""
+        import random
+
+        self.rng = random.Random(1)
+
+    def resolve(self, text: str) -> OperatorInfo | None:
+        return self.answer_map.get(text.strip())
+
+
+class ConfigTests(unittest.TestCase):
+    def test_finish_min_cannot_exceed_question_count(self) -> None:
+        with self.assertRaisesRegex(ValueError, "不能大于"):
+            Config(operator_guess_questions=3, operator_guess_finish_min=4)
+
+    def test_enabled_plugin_requires_groups(self) -> None:
+        with self.assertRaisesRegex(ValueError, "目标群"):
+            Config(operator_guess_enabled=True)
+
+
+class CommandParsingTests(unittest.TestCase):
+    def test_parameterized_command_accepts_spaced_and_compact_forms(self) -> None:
+        self.assertEqual(_recognized_command("猜干员 立绘"), "猜干员 立绘")
+        self.assertEqual(_recognized_command("猜干员立绘"), "猜干员立绘")
+
+    def test_no_argument_commands_remain_exact(self) -> None:
+        self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
+        self.assertIsNone(_recognized_command("猜干员排行榜"))
+        self.assertIsNone(_recognized_command("猜干员立绘马上开始"))
+
+
+class CatalogTests(unittest.TestCase):
+    def test_snapshot_builds_portrait_and_skill_candidates(self) -> None:
+        config = Config()
+        client = httpx.AsyncClient()
+        assets = SimpleNamespace()
+        catalog = OperatorCatalog(config, client, assets)
+        snapshot = {
+            "character": {
+                "char_001_test": {
+                    "name": "测试干员",
+                    "profession": "SNIPER",
+                    "subProfessionId": "fastshot",
+                    "rarity": "TIER_6",
+                    "skills": [{"skillId": "skchr_test_1"}],
+                },
+                "token_001": {
+                    "name": "召唤物",
+                    "profession": "TOKEN",
+                    "skills": [],
+                },
+            },
+            "skill": {
+                "skchr_test_1": {
+                    "iconId": "skill_icon_skchr_test_1",
+                    "levels": [{"name": "测试技能"}],
+                }
+            },
+            "skin": {
+                "charSkins": {
+                    "char_001_test_1": {
+                        "charId": "char_001_test",
+                        "portraitId": "char_001_test_1",
+                    }
+                }
+            },
+        }
+
+        catalog._apply_snapshot(snapshot)
+
+        self.assertTrue(catalog.ready)
+        self.assertEqual(len(catalog.operators), 1)
+        item = catalog.resolve(" 测试干员 ")
+        self.assertIsNotNone(item)
+        assert item is not None
+        self.assertIn("char_001_test_1.png", item.portrait_urls[0])
+        self.assertIn(
+            "/skills/skill_icon_skchr_test_1.png",
+            item.skills[0].icon_url,
+        )
+        asyncio.run(client.aclose())
+
+
+class CropperTests(unittest.TestCase):
+    def test_fully_transparent_image_is_rejected_without_recursion(self) -> None:
+        with self.assertRaisesRegex(MediaError, "没有可见内容"):
+            ImageCropper(png_bytes(transparent=True))
+
+    def test_expand_stops_at_full_image(self) -> None:
+        cropper = ImageCropper(png_bytes())
+        expansions = 0
+        while cropper.expand():
+            expansions += 1
+            self.assertLess(expansions, 20)
+        self.assertEqual(cropper.size, [100, 120])
+
+
+class DatabaseTests(unittest.IsolatedAsyncioTestCase):
+    async def test_game_settlement_is_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = GuessDatabase(Path(directory) / "guess.sqlite3")
+            await database.initialize()
+            player = PlayerScore(
+                user_id=123,
+                nickname="博士",
+                correct_points=6,
+                podium_points=30,
+                max_combo=4,
+            )
+            values = dict(
+                game_id="same-game",
+                season=SeasonIdentity("2026-08", "测试赛季", 1),
+                group_id=456,
+                mode="portrait",
+                completed_questions=30,
+                fully_completed=True,
+                players=[player],
+                winner_ids={123},
+            )
+
+            self.assertTrue(await database.settle_game(**values))
+            self.assertFalse(await database.settle_game(**values))
+
+            rows = await database.leaderboard("2026-08", 456)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].points, 36)
+            self.assertEqual(rows[0].games, 1)
+            self.assertEqual(rows[0].wins, 1)
+
+
+class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.database = GuessDatabase(Path(self.temporary.name) / "guess.sqlite3")
+        await self.database.initialize()
+        self.answer = operator("char_answer", "能天使")
+        self.wrong = operator("char_wrong", "推进之王")
+        self.catalog = FakeCatalog([self.answer, self.wrong])
+        self.config = Config(
+            operator_guess_questions=1,
+            operator_guess_finish_min=1,
+            operator_guess_burst_window_ms=20,
+        )
+        self.service = GuessGameService(
+            self.config,
+            self.database,
+            self.catalog,  # type: ignore[arg-type]
+        )
+        self.bot = SimpleNamespace(send_group_message=AsyncMock())
+
+    async def asyncTearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def session(self) -> GameSession:
+        session = GameSession(
+            game_id="game-1",
+            group_id=100,
+            mode="portrait",
+            started_at=0,
+            question=PreparedQuestion(
+                operator=self.answer,
+                mode="portrait",
+                image=png_bytes(),
+            ),
+            accepting_answers=True,
+        )
+        self.service.active[100] = session
+        return session
+
+    async def test_simultaneous_correct_answers_only_reward_first_message(self) -> None:
+        session = self.session()
+        batch = [
+            GameInput(10, 1000, 1, "甲", "能天使"),
+            GameInput(11, 1000, 2, "乙", "能天使"),
+        ]
+
+        keep_running = await self.service._handle_batch(self.bot, session, batch)
+
+        self.assertFalse(keep_running)
+        self.assertEqual(set(session.players), {1})
+        rows = await self.database.leaderboard("2026-08", 100)
+        self.assertEqual([row.user_id for row in rows], [1])
+        self.bot.send_group_message.assert_awaited_once()
+
+    async def test_same_name_operator_form_is_accepted(self) -> None:
+        alternate = operator("char_answer_alt", "能天使")
+        self.catalog.answer_map["能天使"] = alternate
+        session = self.session()
+
+        keep_running = await self.service._handle_batch(
+            self.bot,
+            session,
+            [GameInput(10, 1000, 1, "甲", "能天使")],
+        )
+
+        self.assertFalse(keep_running)
+        self.assertEqual(set(session.players), {1})
+
+    async def test_wrong_answer_burst_sends_one_consolidated_reply(self) -> None:
+        self.config.operator_guess_questions = 2
+        session = self.session()
+        batch = [
+            GameInput(10, 1000, 1, "甲", "推进之王"),
+            GameInput(11, 1000, 2, "乙", "推进之王"),
+        ]
+
+        keep_running = await self.service._handle_batch(self.bot, session, batch)
+
+        self.assertTrue(keep_running)
+        self.assertEqual(session.attempts, 2)
+        self.bot.send_group_message.assert_awaited_once()
+        message = self.bot.send_group_message.await_args.kwargs["message"]
+        self.assertIn("本批有 2 次", str(message))
+
+    async def test_duplicate_message_sequence_is_not_enqueued_twice(self) -> None:
+        session = self.session()
+        item = GameInput(10, 1000, 1, "甲", "能天使")
+
+        self.assertTrue(await self.service.enqueue(100, item))
+        self.assertFalse(await self.service.enqueue(100, item))
+        self.assertEqual(session.queue.qsize(), 1)
+
+    async def test_queued_answer_is_bound_to_the_current_round(self) -> None:
+        session = self.session()
+        item = GameInput(10, 1000, 1, "甲", "能天使")
+
+        self.assertTrue(await self.service.enqueue(100, item))
+        queued = await session.queue.get()
+        session.completed_questions += 1
+
+        self.assertNotEqual(queued.round_token, session.completed_questions)
+
+    async def test_answers_are_rejected_while_next_question_is_preparing(self) -> None:
+        session = self.session()
+        session.accepting_answers = False
+
+        accepted = await self.service.enqueue(
+            100,
+            GameInput(10, 1000, 1, "甲", "能天使"),
+        )
+
+        self.assertFalse(accepted)
+        self.assertTrue(session.queue.empty())
+
+    async def test_start_send_failure_does_not_leave_ghost_session(self) -> None:
+        failing_bot = SimpleNamespace(
+            send_group_message=AsyncMock(side_effect=RuntimeError("offline"))
+        )
+
+        error = await self.service.start_game(failing_bot, 100, "portrait")
+
+        self.assertEqual(error, "开局消息发送失败，请稍后再试。")
+        self.assertNotIn(100, self.service.active)
+
+    def test_default_season_rolls_by_calendar_month(self) -> None:
+        identity = self.service.season_identity(
+            datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
+        )
+        self.assertEqual(identity.key, "2026-08")
+        self.assertEqual(identity.name, "2026年8月赛季")
+
+
+if __name__ == "__main__":
+    unittest.main()
