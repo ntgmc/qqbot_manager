@@ -37,6 +37,11 @@ class Config(BaseModel):
     operator_guess_finish_min: int = Field(default=15, ge=1, le=100)
     operator_guess_answer_limit: int = Field(default=10, ge=1, le=50)
     operator_guess_question_timeout_seconds: int = Field(default=60, ge=20, le=600)
+    operator_guess_question_prepare_timeout_seconds: int = Field(
+        default=30,
+        ge=5,
+        le=180,
+    )
     operator_guess_selection_timeout_seconds: int = Field(default=60, ge=10, le=300)
     operator_guess_burst_window_ms: int = Field(default=120, ge=20, le=1000)
     operator_guess_resource_stale_hours: int = Field(default=24, ge=1, le=24 * 30)

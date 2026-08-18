@@ -6,11 +6,13 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import httpx
 import nonebot
+from nonebot.adapters.milky import MessageSegment
+from nonebot.adapters.milky.event import GroupMessageEvent
 from PIL import Image
 
 
@@ -24,7 +26,11 @@ nonebot.init(
 )
 
 from plugins.operator_guess.catalog import OperatorCatalog
-from plugins.operator_guess.commands import _recognized_command
+from plugins.operator_guess.commands import (
+    _recognized_command,
+    guess_rule,
+    handle_operator_guess,
+)
 from plugins.operator_guess.config import Config
 from plugins.operator_guess.database import GuessDatabase
 from plugins.operator_guess.game import GameInput, GameSession, GuessGameService
@@ -102,6 +108,63 @@ class CommandParsingTests(unittest.TestCase):
         self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
         self.assertIsNone(_recognized_command("猜干员排行榜"))
         self.assertIsNone(_recognized_command("猜干员立绘马上开始"))
+
+
+class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def event(text: str = "夏栎") -> GroupMessageEvent:
+        return GroupMessageEvent.model_validate(
+            {
+                "type": "message_receive",
+                "self_id": 9_999,
+                "time": 100,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 123,
+                    "message_seq": 456,
+                    "sender_id": 789,
+                    "time": 100,
+                    "segments": [MessageSegment.text(text).dump()],
+                },
+            }
+        )
+
+    async def test_active_game_rule_accepts_plain_answer_without_mention(self) -> None:
+        service = SimpleNamespace(is_engaged=lambda group_id: group_id == 123)
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
+            True,
+        ), patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_group_ids",
+            {123},
+        ), patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ):
+            matched = await guess_rule(bot, self.event(), {})
+
+        self.assertTrue(matched)
+
+    async def test_active_game_handler_enqueues_plain_operator_name(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: group_id == 123,
+            enqueue=AsyncMock(return_value=True),
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.response_blocks.allows_response",
+            AsyncMock(return_value=True),
+        ):
+            await handle_operator_guess(bot, self.event("黍"), {})
+
+        service.enqueue.assert_awaited_once()
+        queued = service.enqueue.await_args.args[1]
+        self.assertEqual(queued.text, "黍")
+        self.assertEqual(queued.user_id, 789)
 
 
 class CatalogTests(unittest.TestCase):
@@ -286,6 +349,39 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_group_message.assert_awaited_once()
         message = self.bot.send_group_message.await_args.kwargs["message"]
         self.assertIn("本批有 2 次", str(message))
+
+    async def test_correct_result_is_sent_before_slow_next_question(self) -> None:
+        self.config.operator_guess_questions = 2
+        session = self.session()
+        next_question_started = asyncio.Event()
+        release_next_question = asyncio.Event()
+
+        async def slow_next_question(*args: object, **kwargs: object) -> bool:
+            next_question_started.set()
+            await release_next_question.wait()
+            return True
+
+        with patch.object(
+            self.service,
+            "_next_question",
+            side_effect=slow_next_question,
+        ):
+            task = asyncio.create_task(
+                self.service._handle_batch(
+                    self.bot,
+                    session,
+                    [GameInput(10, 1000, 1, "甲", "能天使")],
+                )
+            )
+            await asyncio.wait_for(next_question_started.wait(), timeout=1)
+
+            self.bot.send_group_message.assert_awaited_once()
+            message = self.bot.send_group_message.await_args.kwargs["message"]
+            self.assertIn("回答正确", str(message))
+            self.assertIn("下一题准备中", str(message))
+
+            release_next_question.set()
+            self.assertTrue(await asyncio.wait_for(task, timeout=1))
 
     async def test_duplicate_message_sequence_is_not_enqueued_twice(self) -> None:
         session = self.session()

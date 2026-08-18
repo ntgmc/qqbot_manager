@@ -81,6 +81,8 @@ class GameSession:
     enqueue_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     settled: bool = False
     accepting_answers: bool = False
+    prefetch_task: asyncio.Task[PreparedQuestion] | None = None
+    prefetch_started_at: float = 0.0
 
 
 def _message(text: str, image: bytes | None = None) -> Message:
@@ -235,10 +237,32 @@ class GuessGameService:
         session.warned_10 = False
 
     async def _prepare_question(self, session: GameSession) -> PreparedQuestion:
-        question = await self.catalog.prepare_question(
-            session.mode,
-            session.used_operator_ids,
+        task = session.prefetch_task
+        started_at = session.prefetch_started_at
+        if task is None:
+            started_at = time.monotonic()
+            task = asyncio.create_task(
+                self.catalog.prepare_question(
+                    session.mode,
+                    set(session.used_operator_ids),
+                ),
+                name=f"operator-guess-prepare-{session.group_id}",
+            )
+        remaining = max(
+            0.01,
+            self.config.operator_guess_question_prepare_timeout_seconds
+            - (time.monotonic() - started_at),
         )
+        try:
+            question = await asyncio.wait_for(task, timeout=remaining)
+        except TimeoutError as error:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise CatalogError("题目资源准备超时") from error
+        finally:
+            session.prefetch_task = None
+            session.prefetch_started_at = 0.0
         if question.operator.operator_id in session.used_operator_ids:
             session.used_operator_ids.clear()
         session.used_operator_ids.add(question.operator.operator_id)
@@ -249,6 +273,44 @@ class GuessGameService:
         session.guessed_answers.clear()
         self._reset_deadline(session)
         return question
+
+    def _schedule_prefetch(self, session: GameSession) -> None:
+        if (
+            session.prefetch_task is not None
+            or session.completed_questions + 1
+            >= self.config.operator_guess_questions
+        ):
+            return
+        session.prefetch_started_at = time.monotonic()
+        session.prefetch_task = asyncio.create_task(
+            self.catalog.prepare_question(
+                session.mode,
+                set(session.used_operator_ids),
+            ),
+            name=f"operator-guess-prefetch-{session.group_id}",
+        )
+
+    @staticmethod
+    def _prefetch_ready(session: GameSession) -> bool:
+        task = session.prefetch_task
+        return (
+            task is not None
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+        )
+
+    @staticmethod
+    async def _cancel_prefetch(session: GameSession) -> None:
+        task = session.prefetch_task
+        session.prefetch_task = None
+        session.prefetch_started_at = 0.0
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
     def _round_header(self, session: GameSession) -> str:
         title = MODE_LABELS[session.mode]
@@ -278,6 +340,7 @@ class GuessGameService:
             text = f"{prefix}\n\n{text}"
         await self._send(bot, session.group_id, text, question.image)
         session.accepting_answers = True
+        self._schedule_prefetch(session)
         return True
 
     async def _run_session(self, bot: Bot, session: GameSession) -> None:
@@ -526,7 +589,10 @@ class GuessGameService:
         if session.completed_questions >= self.config.operator_guess_questions:
             await self._finish_session(bot, session, prefix)
             return False
-        return await self._next_question(bot, session, prefix)
+        if self._prefetch_ready(session):
+            return await self._next_question(bot, session, prefix)
+        await self._send(bot, session.group_id, f"{prefix}\n\n下一题准备中……")
+        return await self._next_question(bot, session)
 
     def _round_ranking_text(self, session: GameSession) -> str:
         bands = _rank_bands(list(session.players.values()))
@@ -571,6 +637,7 @@ class GuessGameService:
             return
         session.settled = True
         session.accepting_answers = False
+        await self._cancel_prefetch(session)
         winner_ids = self._apply_podium(session)
         season = self.season_identity()
         players = list(session.players.values())
@@ -666,7 +733,10 @@ class GuessGameService:
         for session in sessions:
             if session.task is not None:
                 session.task.cancel()
+            if session.prefetch_task is not None:
+                session.prefetch_task.cancel()
         for session in sessions:
             if session.task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await session.task
+            await self._cancel_prefetch(session)
