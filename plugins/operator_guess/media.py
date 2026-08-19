@@ -276,7 +276,8 @@ class ImageCropper:
 class PixelatedPortrait:
     """Render a full portrait at progressively finer pixel resolutions."""
 
-    LEVEL_DIVISORS = (64, 32, 16, 8, 4, 2, 1)
+    LEVEL_DIVISORS = (256, 128, 64, 32, 16, 8, 4, 2, 1)
+    MIN_SHORT_EDGE = 2
     MAX_OUTPUT_EDGE = 1024
 
     def __init__(self, content: bytes) -> None:
@@ -289,7 +290,10 @@ class PixelatedPortrait:
         short_edge = min(self.image.size)
         self.levels = tuple(
             dict.fromkeys(
-                min(short_edge, max(8, short_edge // divisor))
+                min(
+                    short_edge,
+                    max(self.MIN_SHORT_EDGE, short_edge // divisor),
+                )
                 for divisor in self.LEVEL_DIVISORS
             )
         )

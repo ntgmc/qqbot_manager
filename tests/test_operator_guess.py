@@ -1087,7 +1087,7 @@ class CropperTests(unittest.TestCase):
             rendered = refined
             sizes.append(pixelated.pixel_size)
 
-        self.assertEqual(initial_size, 8)
+        self.assertEqual(initial_size, 2)
         self.assertEqual(sizes, sorted(set(sizes)))
         self.assertLess(initial_colors, original_colors)
         self.assertEqual(pixelated.pixel_size, min(pixelated.image.size))
@@ -1105,6 +1105,7 @@ class CropperTests(unittest.TestCase):
         pixelated = PixelatedPortrait(gradient_png_bytes(1600, 1200))
 
         self.assertEqual(pixelated.image.size, (1024, 768))
+        self.assertEqual(pixelated.pixel_size, 3)
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
