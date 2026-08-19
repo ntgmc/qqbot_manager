@@ -33,7 +33,7 @@ MODE_LABELS: dict[GuessMode, str] = {
 }
 MODE_RATES: dict[GuessMode, int] = {
     "portrait": 1,
-    "portrait_hard": 2,
+    "portrait_hard": 3,
     "skill": 2,
 }
 MODE_CHOICES: dict[str, GuessMode] = {

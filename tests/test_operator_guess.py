@@ -923,8 +923,8 @@ class CropperTests(unittest.TestCase):
         self.assertEqual(hard.size[0] - hard_before[0], 12)
         self.assertEqual(hard.size[1] - hard_before[1], 12)
 
-    def test_hard_portrait_uses_double_score_rate(self) -> None:
-        self.assertEqual(MODE_RATES["portrait_hard"], 2)
+    def test_hard_portrait_uses_triple_score_rate(self) -> None:
+        self.assertEqual(MODE_RATES["portrait_hard"], 3)
         self.assertEqual(MODE_RATES["portrait"], 1)
 
 

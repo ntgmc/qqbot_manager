@@ -526,7 +526,10 @@ class ParserTests(unittest.TestCase):
         self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
         self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)
         self.assertIn("管理 < 群主 < 超管 < 主人", group_guess)
-        self.assertIn("困难立绘和技能积分倍率均为普通立绘的 2 倍", group_guess)
+        self.assertIn(
+            "困难立绘积分倍率为普通立绘的 3 倍，技能为 2 倍",
+            group_guess,
+        )
 
         member_guess = build_help_text(
             "member", management_entry=False, topic="猜干员"
