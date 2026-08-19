@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import unittest
 from collections import Counter
@@ -355,7 +356,10 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
                 rarity=6,
                 profession="狙击",
                 sub_profession="fastshot",
-                portrait_urls=("https://example.com/one.png",),
+                portrait_urls=(
+                    "https://example.com/one.png",
+                    "https://example.com/one-skin.png",
+                ),
                 skills=(
                     SkillInfo("skill-one", "技能一", "https://example.com/skill-one.png"),
                 ),
@@ -390,14 +394,15 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
                 await catalog.preload_assets()
 
             self.assertTrue(catalog.ready)
-            self.assertEqual(catalog.cache_total, 4)
-            self.assertEqual(catalog.cache_completed, 3)
+            self.assertEqual(catalog.cache_total, 5)
+            self.assertEqual(catalog.cache_completed, 4)
             self.assertEqual(catalog.cache_skipped, 1)
             self.assertEqual(
                 Counter(assets.download_calls),
                 Counter(
                     {
                         "https://example.com/one.png": 1,
+                        "https://example.com/one-skin.png": 1,
                         "https://example.com/missing.png": 1,
                         "https://example.com/skill-one.png": 1,
                         "https://example.com/skill-two.png": 2,
@@ -408,11 +413,12 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
                 assets.pruned_with,
                 {
                     "https://example.com/one.png",
+                    "https://example.com/one-skin.png",
                     "https://example.com/skill-one.png",
                     "https://example.com/skill-two.png",
                 },
             )
-            self.assertIn("1 张立绘、2 个技能图标", catalog.status_text())
+            self.assertIn("2 张立绘、2 个技能图标", catalog.status_text())
 
             assets.get_calls.clear()
             assets.download_calls.clear()
@@ -430,12 +436,64 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("https://example.com/missing.png", assets.get_calls)
             self.assertEqual(assets.download_calls, [])
 
+    async def test_v1_inventory_reuses_cached_portrait_and_upgrades(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(operator_guess_cache_directory=Path(directory))
+            operators = self.operators()
+            first_portrait, second_portrait = operators[0].portrait_urls
+            missing_portrait = operators[1].portrait_urls[0]
+            assets = self.FakeAssets()
+            assets.cached = {
+                first_portrait,
+                operators[0].skills[0].icon_url,
+                operators[1].skills[0].icon_url,
+            }
+            config.operator_guess_cache_directory.mkdir(parents=True, exist_ok=True)
+            (config.operator_guess_cache_directory / "asset_inventory.json").write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "portraits": {"char_one": first_portrait},
+                        "skills": [
+                            operators[0].skills[0].icon_url,
+                            operators[1].skills[0].icon_url,
+                        ],
+                        "skipped_portraits": {
+                            "char_two": [missing_portrait],
+                        },
+                        "skipped_skills": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            catalog = OperatorCatalog(
+                config,
+                SimpleNamespace(),  # type: ignore[arg-type]
+                assets,  # type: ignore[arg-type]
+            )
+            catalog.source_operators = operators
+
+            await catalog.preload_assets()
+
+            self.assertTrue(catalog.ready)
+            self.assertIn(first_portrait, assets.get_calls)
+            self.assertNotIn(first_portrait, assets.download_calls)
+            self.assertEqual(assets.download_calls, [second_portrait])
+            self.assertNotIn(missing_portrait, assets.get_calls)
+            inventory = json.loads(catalog.asset_inventory_path.read_text("utf-8"))
+            self.assertEqual(inventory["version"], 2)
+            self.assertEqual(
+                inventory["portraits"]["char_one"],
+                [first_portrait, second_portrait],
+            )
+            self.assertEqual(inventory["skipped_portraits"], [missing_portrait])
+
     async def test_complete_cache_does_not_download_and_questions_read_local(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             assets = self.FakeAssets()
             operators = self.operators()
             assets.cached = {
-                operators[0].portrait_urls[0],
+                *operators[0].portrait_urls,
                 operators[0].skills[0].icon_url,
                 operators[1].portrait_urls[0],
                 operators[1].skills[0].icon_url,

@@ -17,7 +17,6 @@ from .media import (
     AssetStore,
     ImageCropper,
     MediaError,
-    MediaNotFoundError,
     MediaStorageError,
     PermanentMediaError,
 )
@@ -38,7 +37,8 @@ PROFESSION_LABELS = {
 GENERIC_SKILL_NAMES = {"α型", "β型", "γ型", "急救"}
 QUESTION_CANDIDATE_LIMIT = 20
 QUESTION_PREPARE_CONCURRENCY = 4
-ASSET_INVENTORY_VERSION = 1
+ASSET_INVENTORY_VERSION = 2
+SUPPORTED_ASSET_INVENTORY_VERSIONS = {1, ASSET_INVENTORY_VERSION}
 
 
 class CatalogError(RuntimeError):
@@ -124,36 +124,77 @@ class OperatorCatalog:
     @staticmethod
     def _read_asset_inventory(
         path: Path,
-    ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
+    ) -> tuple[
+        dict[str, tuple[str, ...]],
+        set[str],
+        set[str],
+        set[str],
+    ]:
         payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise CatalogError("本地资源清单格式错误")
+        version = payload.get("version")
+        if version not in SUPPORTED_ASSET_INVENTORY_VERSIONS:
+            raise CatalogError("本地资源清单版本不受支持")
+        raw_cached_portraits = payload.get("portraits", {})
+        raw_cached_skills = payload.get("skills", [])
+        raw_skipped_portraits = payload.get("skipped_portraits", {})
+        raw_skipped_skills = payload.get("skipped_skills", [])
         if (
-            not isinstance(payload, dict)
-            or payload.get("version") != ASSET_INVENTORY_VERSION
+            not isinstance(raw_cached_portraits, dict)
+            or not isinstance(raw_cached_skills, list)
+            or not isinstance(raw_skipped_skills, list)
         ):
             raise CatalogError("本地资源清单格式错误")
-        raw_portraits = payload.get("skipped_portraits", {})
-        raw_skills = payload.get("skipped_skills", [])
-        if not isinstance(raw_portraits, dict) or not isinstance(raw_skills, list):
+
+        portraits: dict[str, tuple[str, ...]] = {}
+        for operator_id, urls in raw_cached_portraits.items():
+            if isinstance(urls, str) and version == 1:
+                normalized_urls = (urls,)
+            elif isinstance(urls, list) and all(
+                isinstance(url, str) for url in urls
+            ):
+                normalized_urls = tuple(urls)
+            else:
+                raise CatalogError("本地资源清单格式错误")
+            if not isinstance(operator_id, str):
+                raise CatalogError("本地资源清单格式错误")
+            portraits[operator_id] = normalized_urls
+        if not all(isinstance(url, str) for url in raw_cached_skills):
             raise CatalogError("本地资源清单格式错误")
-        skipped_portraits: dict[str, tuple[str, ...]] = {}
-        for operator_id, urls in raw_portraits.items():
+
+        skipped_portraits: set[str] = set()
+        if version == 1:
+            if not isinstance(raw_skipped_portraits, dict):
+                raise CatalogError("本地资源清单格式错误")
+            skipped_rows = raw_skipped_portraits.items()
+        else:
+            if not isinstance(raw_skipped_portraits, list):
+                raise CatalogError("本地资源清单格式错误")
+            skipped_rows = (("", raw_skipped_portraits),)
+        for operator_id, urls in skipped_rows:
             if (
                 not isinstance(operator_id, str)
                 or not isinstance(urls, list)
                 or not all(isinstance(url, str) for url in urls)
             ):
                 raise CatalogError("本地资源清单格式错误")
-            skipped_portraits[operator_id] = tuple(urls)
-        if not all(isinstance(url, str) for url in raw_skills):
+            skipped_portraits.update(urls)
+        if not all(isinstance(url, str) for url in raw_skipped_skills):
             raise CatalogError("本地资源清单格式错误")
-        return skipped_portraits, set(raw_skills)
+        return (
+            portraits,
+            set(raw_cached_skills),
+            skipped_portraits,
+            set(raw_skipped_skills),
+        )
 
     @staticmethod
     def _write_asset_inventory(
         path: Path,
-        portraits: dict[str, str],
+        portraits: dict[str, tuple[str, ...]],
         skills: set[str],
-        skipped_portraits: dict[str, tuple[str, ...]],
+        skipped_portraits: set[str],
         skipped_skills: set[str],
     ) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,12 +203,12 @@ class OperatorCatalog:
             json.dumps(
                 {
                     "version": ASSET_INVENTORY_VERSION,
-                    "portraits": dict(sorted(portraits.items())),
-                    "skills": sorted(skills),
-                    "skipped_portraits": {
+                    "portraits": {
                         operator_id: list(urls)
-                        for operator_id, urls in sorted(skipped_portraits.items())
+                        for operator_id, urls in sorted(portraits.items())
                     },
+                    "skills": sorted(skills),
+                    "skipped_portraits": sorted(skipped_portraits),
                     "skipped_skills": sorted(skipped_skills),
                 },
                 ensure_ascii=False,
@@ -303,27 +344,17 @@ class OperatorCatalog:
 
     async def _cache_portrait(
         self,
-        operator: OperatorInfo,
-    ) -> tuple[str | None, bool]:
-        retryable = False
-        urls = sorted(
-            operator.portrait_urls,
-            key=lambda url: not self.assets.is_cached(url),
-        )
-        for url in urls:
-            try:
-                await self.assets.get(url)
-            except MediaStorageError:
-                raise
-            except MediaNotFoundError:
-                continue
-            except PermanentMediaError:
-                continue
-            except MediaError:
-                retryable = True
-                continue
-            return url, False
-        return None, retryable
+        url: str,
+    ) -> tuple[bool, bool]:
+        try:
+            await self.assets.get(url)
+        except MediaStorageError:
+            raise
+        except PermanentMediaError:
+            return False, False
+        except MediaError:
+            return False, True
+        return True, False
 
     async def _cache_skill(self, url: str) -> tuple[bool, bool]:
         try:
@@ -338,54 +369,50 @@ class OperatorCatalog:
 
     async def _cache_round(
         self,
-        portrait_pending: dict[str, OperatorInfo],
+        portrait_pending: set[str],
         skill_pending: set[str],
     ) -> tuple[
-        dict[str, str],
         set[str],
-        dict[str, OperatorInfo],
+        set[str],
+        set[str],
         set[str],
     ]:
         semaphore = asyncio.Semaphore(self.config.operator_guess_asset_cache_concurrency)
 
-        async def run_portrait(
-            operator: OperatorInfo,
-        ) -> tuple[str, str, str | None, bool]:
+        async def run_portrait(url: str) -> tuple[str, str, bool, bool]:
             async with semaphore:
-                url, retryable = await self._cache_portrait(operator)
-                return "portrait", operator.operator_id, url, retryable
+                cached, retryable = await self._cache_portrait(url)
+                return "portrait", url, cached, retryable
 
-        async def run_skill(url: str) -> tuple[str, str, str | None, bool]:
+        async def run_skill(url: str) -> tuple[str, str, bool, bool]:
             async with semaphore:
                 cached, retryable = await self._cache_skill(url)
-                return "skill", url, url if cached else None, retryable
+                return "skill", url, cached, retryable
 
         tasks = [
-            asyncio.create_task(run_portrait(operator))
-            for operator in portrait_pending.values()
+            asyncio.create_task(run_portrait(url)) for url in portrait_pending
         ]
         tasks.extend(asyncio.create_task(run_skill(url)) for url in skill_pending)
-        cached_portraits: dict[str, str] = {}
+        cached_portraits: set[str] = set()
         cached_skills: set[str] = set()
-        next_portraits: dict[str, OperatorInfo] = {}
+        next_portraits: set[str] = set()
         next_skills: set[str] = set()
         try:
             for future in asyncio.as_completed(tasks):
-                kind, key, cached_url, retryable = await future
-                if cached_url is not None:
+                kind, url, cached, retryable = await future
+                if cached:
                     self.cache_completed += 1
                 elif not retryable:
                     self.cache_skipped += 1
                 if kind == "portrait":
-                    if cached_url is not None:
-                        cached_portraits[key] = cached_url
+                    if cached:
+                        cached_portraits.add(url)
                     elif retryable:
-                        operator = portrait_pending[key]
-                        next_portraits[key] = operator
-                elif cached_url is not None:
-                    cached_skills.add(cached_url)
+                        next_portraits.add(url)
+                elif cached:
+                    cached_skills.add(url)
                 elif retryable:
-                    next_skills.add(key)
+                    next_skills.add(url)
         finally:
             for task in tasks:
                 if not task.done():
@@ -400,21 +427,26 @@ class OperatorCatalog:
 
     def _publish_cached_operators(
         self,
-        portraits: dict[str, str],
+        portraits: set[str],
         skills: set[str],
-    ) -> None:
+    ) -> dict[str, tuple[str, ...]]:
         operators: list[OperatorInfo] = []
+        portrait_inventory: dict[str, tuple[str, ...]] = {}
         for operator in self.source_operators:
-            portrait_url = portraits.get(operator.operator_id)
+            cached_portraits = tuple(
+                url for url in operator.portrait_urls if url in portraits
+            )
             cached_skills = tuple(
                 skill for skill in operator.skills if skill.icon_url in skills
             )
-            if portrait_url is None and not cached_skills:
+            if cached_portraits:
+                portrait_inventory[operator.operator_id] = cached_portraits
+            if not cached_portraits and not cached_skills:
                 continue
             operators.append(
                 replace(
                     operator,
-                    portrait_urls=(portrait_url,) if portrait_url else (),
+                    portrait_urls=cached_portraits,
                     skills=cached_skills,
                 )
             )
@@ -422,35 +454,35 @@ class OperatorCatalog:
         self.answer_map = {
             normalize_answer(item.name): item for item in self.source_operators
         }
+        return portrait_inventory
 
     async def preload_assets(self) -> None:
         self.ready = False
         self.cache_warming = True
-        recorded_skipped_portraits: dict[str, tuple[str, ...]] = {}
+        recorded_skipped_portraits: set[str] = set()
         recorded_skipped_skills: set[str] = set()
         if self.asset_inventory_path.exists():
             try:
                 (
+                    _recorded_portraits,
+                    _recorded_skills,
                     recorded_skipped_portraits,
                     recorded_skipped_skills,
                 ) = await asyncio.to_thread(
                     self._read_asset_inventory,
                     self.asset_inventory_path,
                 )
-            except (OSError, json.JSONDecodeError, CatalogError):
-                recorded_skipped_portraits = {}
+            except (OSError, json.JSONDecodeError, CatalogError, TypeError):
+                recorded_skipped_portraits = set()
                 recorded_skipped_skills = set()
-        portraits: dict[str, str] = {}
-        portrait_pending: dict[str, OperatorInfo] = {}
-        skipped_portraits: dict[str, tuple[str, ...]] = {}
-        for operator in self.source_operators:
-            recorded_urls = recorded_skipped_portraits.get(operator.operator_id)
-            if recorded_urls is not None and set(recorded_urls) == set(
-                operator.portrait_urls
-            ):
-                skipped_portraits[operator.operator_id] = operator.portrait_urls
-            else:
-                portrait_pending[operator.operator_id] = operator
+        all_portraits = {
+            url
+            for operator in self.source_operators
+            for url in operator.portrait_urls
+        }
+        portraits: set[str] = set()
+        skipped_portraits = all_portraits & recorded_skipped_portraits
+        portrait_pending = all_portraits - skipped_portraits
 
         unique_skills = {
             skill.icon_url
@@ -459,7 +491,7 @@ class OperatorCatalog:
         }
         skipped_skills = unique_skills & recorded_skipped_skills
         skill_pending = unique_skills - skipped_skills
-        self.cache_total = len(self.source_operators) + len(unique_skills)
+        self.cache_total = len(all_portraits) + len(unique_skills)
         self.cache_completed = 0
         self.cache_skipped = len(skipped_portraits) + len(skipped_skills)
         self.cache_retrying = len(portrait_pending) + len(skill_pending)
@@ -476,12 +508,9 @@ class OperatorCatalog:
                 ) = await self._cache_round(current_portraits, current_skills)
                 portraits.update(new_portraits)
                 cached_skills.update(new_skills)
-                for operator_id in (
-                    set(current_portraits) - set(new_portraits) - set(next_portraits)
-                ):
-                    skipped_portraits[operator_id] = current_portraits[
-                        operator_id
-                    ].portrait_urls
+                skipped_portraits.update(
+                    current_portraits - new_portraits - next_portraits
+                )
                 skipped_skills.update(
                     current_skills - new_skills - next_skills
                 )
@@ -490,14 +519,17 @@ class OperatorCatalog:
                 self.cache_retrying = len(portrait_pending) + len(skill_pending)
                 if portrait_pending or skill_pending:
                     await asyncio.sleep(self.config.operator_guess_asset_retry_seconds)
-            self._publish_cached_operators(portraits, cached_skills)
+            portrait_inventory = self._publish_cached_operators(
+                portraits,
+                cached_skills,
+            )
             self.cache_warming = False
             self.cache_retrying = 0
-            await self.assets.prune(set(portraits.values()) | cached_skills)
+            await self.assets.prune(portraits | cached_skills)
             await asyncio.to_thread(
                 self._write_asset_inventory,
                 self.asset_inventory_path,
-                portraits,
+                portrait_inventory,
                 cached_skills,
                 skipped_portraits,
                 skipped_skills,
@@ -534,7 +566,9 @@ class OperatorCatalog:
                 "缓存完成前暂不开局。"
             )
         if self.ready:
-            portraits = sum(bool(operator.portrait_urls) for operator in self.operators)
+            portraits = sum(
+                len(operator.portrait_urls) for operator in self.operators
+            )
             skills = len(
                 {
                     skill.icon_url

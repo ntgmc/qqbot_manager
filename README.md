@@ -237,7 +237,7 @@ OPERATOR_GUESS_DATABASE_PATH=data/operator_guess.sqlite3
 OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
 ```
 
-默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。首次启动会在后台缓存每位干员的一张立绘和全部技能图标，并记录已确认缺失的上游资源；完整缓存可直接随部署上传，后续出题和重启校验只读取本地资源。完整规则、并发处理与缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
+默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。首次启动会在后台缓存全部干员立绘（包括皮肤）和技能图标，并记录已确认缺失的上游资源；已有的单立绘缓存会继续复用，只补齐缺少的皮肤。缓存完成后，出题和重启校验只读取本地资源。完整规则、并发处理与缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
 
 ## 命令概览
 
