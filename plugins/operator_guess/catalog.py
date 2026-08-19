@@ -270,9 +270,10 @@ class OperatorCatalog:
                 portrait_id = str(row.get("portraitId", ""))
                 if not char_id or not portrait_id:
                     continue
+                portrait_filename = portrait_id.replace("#", "_")
                 url = (
                     f"{self.config.operator_guess_portrait_base_url}/"
-                    f"{quote(portrait_id, safe='')}.png"
+                    f"{quote(portrait_filename, safe='')}.png"
                 )
                 portraits.setdefault(char_id, []).append(url)
 

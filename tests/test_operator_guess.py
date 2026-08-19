@@ -290,7 +290,7 @@ class CatalogTests(unittest.TestCase):
                 "charSkins": {
                     "char_001_test_1": {
                         "charId": "char_001_test",
-                        "portraitId": "char_001_test_1",
+                        "portraitId": "char_001_test#1",
                     }
                 }
             },
@@ -304,6 +304,7 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNotNone(item)
         assert item is not None
         self.assertIn("char_001_test_1.png", item.portrait_urls[0])
+        self.assertNotIn("%23", item.portrait_urls[0])
         self.assertIn(
             "/skills/skill_icon_skchr_test_1.png",
             item.skills[0].icon_url,
