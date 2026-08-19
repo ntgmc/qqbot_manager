@@ -46,6 +46,8 @@ from plugins.operator_guess.commands import (
 from plugins.operator_guess.config import Config
 from plugins.operator_guess.database import GuessDatabase
 from plugins.operator_guess.game import (
+    DISABLED_CHOICES,
+    MODE_CHOICES,
     MODE_RATES,
     GameInput,
     GameSession,
@@ -215,6 +217,14 @@ class CommandParsingTests(unittest.TestCase):
             _recognized_command("猜干员像素化立绘"),
             "猜干员像素化立绘",
         )
+
+    def test_pixel_mode_entry_is_disabled_but_command_remains_recognized(
+        self,
+    ) -> None:
+        self.assertNotIn("像素", MODE_CHOICES)
+        self.assertNotIn("像素立绘", MODE_CHOICES)
+        self.assertIn("像素", DISABLED_CHOICES)
+        self.assertIn("像素立绘", DISABLED_CHOICES)
 
     def test_no_argument_commands_remain_exact(self) -> None:
         self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
@@ -405,12 +415,12 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
         ):
             starter_matched = await guess_rule(
                 bot,
-                self.event("像素", sender_id=789),
+                self.event("困难", sender_id=789),
                 {},
             )
             member_difficulty_matched = await guess_rule(
                 bot,
-                self.event("像素", sender_id=790),
+                self.event("困难", sender_id=790),
                 {},
             )
             member_chat_matched = await guess_rule(
@@ -549,14 +559,14 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
         ):
             await handle_operator_guess(
                 bot,
-                self.event("像素", sender_id=789),
+                self.event("困难", sender_id=789),
                 {},
             )
 
         service.choose_pending.assert_awaited_once_with(
             bot,
             123,
-            "像素",
+            "困难",
             user_id=789,
             can_end=False,
         )
@@ -1423,7 +1433,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         difficulty_response = await self.service.choose_pending(
             self.bot,
             100,
-            "像素",
+            "困难",
             user_id=2,
         )
         chat_response = await self.service.choose_pending(
@@ -1448,12 +1458,28 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             response = await self.service.choose_pending(
                 self.bot,
                 100,
-                "像素",
+                "困难",
                 user_id=1,
             )
 
         self.assertIsNone(response)
-        start_game.assert_awaited_once_with(self.bot, 100, "portrait_pixel")
+        start_game.assert_awaited_once_with(self.bot, 100, "portrait_hard")
+
+    async def test_pending_selection_reports_disabled_pixel_mode(self) -> None:
+        await self.service.begin_selection(100, 1)
+
+        response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "像素",
+            user_id=1,
+        )
+
+        self.assertEqual(
+            response,
+            "像素立绘模式已禁用，请选择【初级】、【困难】或【中级】。",
+        )
+        self.assertIn(100, self.service.pending)
 
     async def test_pending_selection_starter_invalid_text_cancels(self) -> None:
         await self.service.begin_selection(100, 1)

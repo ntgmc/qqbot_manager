@@ -44,13 +44,15 @@ MODE_CHOICES: dict[str, GuessMode] = {
     "困难": "portrait_hard",
     "困难立绘": "portrait_hard",
     "立绘困难": "portrait_hard",
-    "像素": "portrait_pixel",
-    "像素化": "portrait_pixel",
-    "像素立绘": "portrait_pixel",
-    "像素化立绘": "portrait_pixel",
-    "立绘像素": "portrait_pixel",
     "中级": "skill",
     "技能": "skill",
+}
+DISABLED_CHOICES = {
+    "像素",
+    "像素化",
+    "像素立绘",
+    "像素化立绘",
+    "立绘像素",
 }
 UNAVAILABLE_CHOICES = {"高级", "语音", "资深", "档案"}
 SKIP_WORDS = {"下一题", "放弃", "跳过"}
@@ -58,6 +60,7 @@ HINT_WORDS = {"不知道", "提示"}
 END_WORDS = {"不玩了", "结束"}
 ALIAS_RESERVED_WORDS = {
     *MODE_CHOICES,
+    *DISABLED_CHOICES,
     *UNAVAILABLE_CHOICES,
     *SKIP_WORDS,
     *HINT_WORDS,
@@ -349,7 +352,6 @@ class GuessGameService:
             "博士，请选择难度：\n\n"
             "【初级】立绘猜干员\n"
             "【困难】困难立绘猜干员\n"
-            "【像素】像素化立绘猜干员\n"
             "【中级】技能猜干员\n\n"
             "请回复【难度等级】开始游戏。语音和档案暂未开放。"
         )
@@ -381,10 +383,15 @@ class GuessGameService:
             return "管理已结束猜干员游戏。"
         if user_id != pending.starter_id:
             return None
+        if normalized in DISABLED_CHOICES:
+            return (
+                "像素立绘模式已禁用，请选择"
+                "【初级】、【困难】或【中级】。"
+            )
         if normalized in UNAVAILABLE_CHOICES:
             return (
                 "语音和档案模式暂未开放，请选择"
-                "【初级】、【困难】、【像素】或【中级】。"
+                "【初级】、【困难】或【中级】。"
             )
         mode = MODE_CHOICES.get(normalized)
         if mode is None:

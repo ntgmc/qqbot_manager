@@ -10,7 +10,13 @@ from plugins.manager_suite.interaction import PermissionDenied
 from plugins.manager_suite.permissions import permissions
 from plugins.manager_suite.response_blocks import response_blocks
 
-from .game import END_WORDS, GameInput, MODE_CHOICES, UNAVAILABLE_CHOICES
+from .game import (
+    DISABLED_CHOICES,
+    END_WORDS,
+    GameInput,
+    MODE_CHOICES,
+    UNAVAILABLE_CHOICES,
+)
 from .runtime import get_service, plugin_config
 
 
@@ -91,9 +97,10 @@ def _recognized_command(text: str) -> str | None:
     stripped = tail.strip()
     if not stripped:
         return None
-    if tail[:1].isspace() and stripped in {*MODE_CHOICES, *UNAVAILABLE_CHOICES}:
+    choices = {*MODE_CHOICES, *DISABLED_CHOICES, *UNAVAILABLE_CHOICES}
+    if tail[:1].isspace() and stripped in choices:
         return normalized
-    if not tail[:1].isspace() and tail in {*MODE_CHOICES, *UNAVAILABLE_CHOICES}:
+    if not tail[:1].isspace() and tail in choices:
         return normalized
     return None
 
@@ -305,13 +312,15 @@ async def handle_operator_guess(
         await operator_guess.finish(
             await service.begin_selection(group_id, int(event.get_user_id()))
         )
+    if tail in DISABLED_CHOICES:
+        await operator_guess.finish("像素立绘模式已禁用。")
     if tail in UNAVAILABLE_CHOICES:
         await operator_guess.finish("语音和档案模式暂未开放。")
     mode = MODE_CHOICES.get(tail)
     if mode is None:
         await operator_guess.finish(
             "用法：@Bot 猜干员 "
-            "[初级|困难|像素|中级|立绘|困难立绘|像素立绘|技能]"
+            "[初级|困难|中级|立绘|困难立绘|技能]"
         )
     error = await service.start_game(bot, group_id, mode)
     if error:
