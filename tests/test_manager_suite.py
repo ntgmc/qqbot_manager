@@ -470,6 +470,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn("可用分类：", group_help)
         self.assertIn("消息管理", group_help)
         self.assertIn("PRTS作业", group_help)
+        self.assertIn("猜干员", group_help)
         self.assertNotIn("系统", group_help)
         self.assertNotIn("@Bot 撤回 [", group_help)
         self.assertNotIn("@Bot 帮助 [分类]", group_help)
@@ -503,6 +504,24 @@ class ParserTests(unittest.TestCase):
         self.assertIn("@Bot 作业数据状态", group_prts)
         self.assertNotIn("刷新作业数据", group_prts)
 
+        group_guess = build_help_text(
+            "admin", management_entry=False, topic="猜干员"
+        )
+        self.assertIn("@Bot 猜干员 [初级|中级|立绘|技能]", group_guess)
+        self.assertIn("@Bot 猜干员排行", group_guess)
+        self.assertIn("@Bot 猜干员积分", group_guess)
+        self.assertIn("@Bot 猜干员状态", group_guess)
+        self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
+        self.assertIn("只有群管理员、群主、超管或 Bot 主人", group_guess)
+        self.assertIn("技能模式积分倍率为立绘模式的 2 倍", group_guess)
+
+        member_guess = build_help_text(
+            "member", management_entry=False, topic="猜干员"
+        )
+        self.assertNotIn("@Bot 猜干员 [初级|中级|立绘|技能]", member_guess)
+        self.assertIn("@Bot 猜干员排行", member_guess)
+        self.assertIn("游戏规则：", member_guess)
+
         owner_help = build_help_text("owner", management_entry=True)
         self.assertIn("可用分类：", owner_help)
         self.assertIn("全局管理", owner_help)
@@ -535,6 +554,14 @@ class ParserTests(unittest.TestCase):
         self.assertIsNone(
             parse_flat_command(
                 "关卡难度 JT8-3",
+                chat_group_id=2101,
+                management_group_id=1000,
+                managed_group_ids={2101},
+            )
+        )
+        self.assertIsNone(
+            parse_flat_command(
+                "猜干员 立绘",
                 chat_group_id=2101,
                 management_group_id=1000,
                 managed_group_ids={2101},

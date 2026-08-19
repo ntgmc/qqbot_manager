@@ -290,6 +290,46 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "刷新 PRTS 作业数据",
     ),
     CommandSpec(
+        "猜干员",
+        "group",
+        "admin",
+        "none",
+        False,
+        "operator_guess_start",
+        "猜干员 [初级|中级|立绘|技能]",
+        "发起立绘或技能猜干员；省略模式时由群内选择",
+    ),
+    CommandSpec(
+        "猜干员排行",
+        "group",
+        "member",
+        "none",
+        False,
+        "operator_guess_ranking",
+        "猜干员排行",
+        "查看本群当前赛季积分榜",
+    ),
+    CommandSpec(
+        "猜干员积分",
+        "group",
+        "member",
+        "none",
+        False,
+        "operator_guess_score",
+        "猜干员积分",
+        "查看自己的当前赛季积分",
+    ),
+    CommandSpec(
+        "猜干员状态",
+        "group",
+        "member",
+        "none",
+        False,
+        "operator_guess_status",
+        "猜干员状态",
+        "查看对局或本地资源缓存状态",
+    ),
+    CommandSpec(
         "提醒",
         "group",
         "member",
@@ -404,6 +444,7 @@ HELP_CATEGORIES: tuple[str, ...] = (
     "查询分析",
     "问答",
     "PRTS作业",
+    "猜干员",
     "截止提醒",
     "全局管理",
     "系统",
@@ -458,6 +499,10 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "干员统计": "PRTS作业",
     "作业数据状态": "PRTS作业",
     "刷新作业数据": "PRTS作业",
+    "猜干员": "猜干员",
+    "猜干员排行": "猜干员",
+    "猜干员积分": "猜干员",
+    "猜干员状态": "猜干员",
     "提醒": "截止提醒",
     "问答": "问答",
     "全局问答": "问答",
@@ -466,6 +511,21 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "超管": "全局管理",
     "屏蔽对象": "全局管理",
     "帮助": "系统",
+}
+
+HELP_DETAILS_BY_TOPIC: dict[str, tuple[str, ...]] = {
+    "猜干员": (
+        "",
+        "游戏规则：",
+        "- 当前开放立绘和技能模式；语音和档案暂未开放。",
+        "- 开局后所有成员直接发送干员名答题，无需 @Bot。",
+        "- 发送 提示 或 不知道 获取提示；普通提示使本题和整局结算倍率 -2%，终极提示 -10%。",
+        "- 发送 下一题、放弃 或 跳过会揭晓答案，整局结算倍率 -5%。",
+        "- 只有群管理员、群主、超管或 Bot 主人可发送 结束 或 不玩了结束游戏。",
+        "- 默认每局 30 题；完成至少 15 题才发放名次积分，已获得的答题积分始终计入赛季。",
+        "- 技能模式积分倍率为立绘模式的 2 倍；连续答对可获得连击加成。",
+        "- 同批答案只结算第一条有效正确答案；未知、重复答案和重复消息不消耗机会。",
+    ),
 }
 
 
@@ -655,6 +715,7 @@ def build_help_text(
         return f"没有找到分类或命令：{topic}；发送 {hint} 查看可用分类。"
     lines = [f"{topic}："]
     lines.extend(command_line(spec) for spec in selected)
+    lines.extend(HELP_DETAILS_BY_TOPIC.get(topic, ()))
     return "\n".join(lines)
 
 
