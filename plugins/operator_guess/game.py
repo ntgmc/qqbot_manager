@@ -533,7 +533,11 @@ class GuessGameService:
             await task
 
     def _round_header(self, session: GameSession) -> str:
-        title = MODE_LABELS[session.mode]
+        title = (
+            "立绘"
+            if session.mode in {"portrait", "portrait_hard"}
+            else MODE_LABELS[session.mode]
+        )
         return (
             f"第 {session.completed_questions + 1}/{self.config.operator_guess_questions} 题\n"
             f"博士，这是哪位干员的{title}？请直接发送干员名。"

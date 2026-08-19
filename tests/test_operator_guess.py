@@ -1332,6 +1332,15 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(error, "开局消息发送失败，请稍后再试。")
         self.assertNotIn(100, self.service.active)
 
+    def test_hard_portrait_round_header_still_calls_it_portrait(self) -> None:
+        session = self.session()
+        session.mode = "portrait_hard"
+
+        header = self.service._round_header(session)
+
+        self.assertIn("这是哪位干员的立绘？", header)
+        self.assertNotIn("困难立绘？", header)
+
     def test_default_season_rolls_by_calendar_month(self) -> None:
         identity = self.service.season_identity(
             datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
