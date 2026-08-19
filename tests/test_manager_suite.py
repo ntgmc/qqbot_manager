@@ -459,10 +459,13 @@ class ParserTests(unittest.TestCase):
             )
 
     def test_role_order_is_strict(self) -> None:
+        self.assertTrue(role_is_above("admin", "member"))
+        self.assertTrue(role_is_above("group_owner", "admin"))
+        self.assertTrue(role_is_above("super_admin", "group_owner"))
+        self.assertTrue(role_is_above("owner", "super_admin"))
         self.assertTrue(role_allows("owner", "super_admin"))
         self.assertTrue(role_allows("group_owner", "admin"))
         self.assertFalse(role_allows("admin", "group_owner"))
-        self.assertTrue(role_is_above("super_admin", "group_owner"))
         self.assertFalse(role_is_above("admin", "admin"))
 
     def test_help_is_categorized_second_level_menu(self) -> None:
@@ -512,7 +515,8 @@ class ParserTests(unittest.TestCase):
         self.assertIn("@Bot 猜干员积分", group_guess)
         self.assertIn("@Bot 猜干员状态", group_guess)
         self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
-        self.assertIn("只有群管理员、群主、超管或 Bot 主人", group_guess)
+        self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)
+        self.assertIn("管理 < 群主 < 超管 < 主人", group_guess)
         self.assertIn("技能模式积分倍率为立绘模式的 2 倍", group_guess)
 
         member_guess = build_help_text(

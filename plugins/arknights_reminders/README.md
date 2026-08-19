@@ -46,7 +46,7 @@ ARKNIGHTS_REMINDER_CATCHUP_GRACE_MINUTES=360
 
 ## 管理命令
 
-主人和有效超管可在专用管理群或好友私聊中执行：
+超管及以上权限可在专用管理群或好友私聊中执行：
 
 ```text
 提醒管理 候选 [页码|ID]

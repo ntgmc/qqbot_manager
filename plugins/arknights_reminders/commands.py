@@ -334,7 +334,7 @@ async def _handle_admin_command(
 ) -> str:
     actor_id = int(event.get_user_id())
     if not await _is_super_admin(actor_id):
-        return "此命令需要主人或超管权限。"
+        return "此命令需要超管及以上权限。"
     service = get_service()
     if service is None:
         return "提醒服务正在启动，请稍后再试。"

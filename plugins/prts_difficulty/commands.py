@@ -609,7 +609,7 @@ async def handle_prts_command(
             await permissions.effective_super_admin_ids()
         )
         if not allowed:
-            await prts_commands.finish("此命令需要主人或超管权限。")
+            await prts_commands.finish("此命令需要超管及以上权限。")
         if service is None:
             await prts_commands.finish("PRTS 难度服务正在启动，请稍后再试。")
         if not service.schedule_refresh(force=True):
