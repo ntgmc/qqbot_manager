@@ -80,18 +80,70 @@ class GuessDatabase:
                 );
                 CREATE INDEX IF NOT EXISTS idx_guess_scores_rank
                 ON guess_season_scores(season_key, group_id, points DESC, updated_at);
-                CREATE TABLE IF NOT EXISTS operator_aliases (
-                    group_id INTEGER NOT NULL,
-                    alias_key TEXT NOT NULL,
-                    alias TEXT NOT NULL,
-                    operator_id TEXT NOT NULL,
-                    operator_name TEXT NOT NULL,
-                    updated_by INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL,
-                    PRIMARY KEY(group_id, alias_key)
-                );
+                """
+            )
+            alias_columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(operator_aliases)"
+                ).fetchall()
+            }
+            if "group_id" in alias_columns:
+                connection.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    DROP TABLE IF EXISTS operator_aliases_global;
+                    CREATE TABLE operator_aliases_global (
+                        alias_key TEXT PRIMARY KEY,
+                        alias TEXT NOT NULL,
+                        operator_id TEXT NOT NULL,
+                        operator_name TEXT NOT NULL,
+                        updated_by INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    );
+                    INSERT INTO operator_aliases_global(
+                        alias_key, alias, operator_id, operator_name,
+                        updated_by, updated_at
+                    )
+                    SELECT current.alias_key, current.alias,
+                           current.operator_id, current.operator_name,
+                           current.updated_by, current.updated_at
+                    FROM operator_aliases AS current
+                    WHERE NOT EXISTS (
+                        SELECT 1
+                        FROM operator_aliases AS newer
+                        WHERE newer.alias_key = current.alias_key
+                          AND (
+                              newer.updated_at > current.updated_at
+                              OR (
+                                  newer.updated_at = current.updated_at
+                                  AND newer.rowid > current.rowid
+                              )
+                          )
+                    );
+                    DROP TABLE operator_aliases;
+                    ALTER TABLE operator_aliases_global
+                    RENAME TO operator_aliases;
+                    COMMIT;
+                    """
+                )
+            elif not alias_columns:
+                connection.execute(
+                    """
+                    CREATE TABLE operator_aliases (
+                        alias_key TEXT PRIMARY KEY,
+                        alias TEXT NOT NULL,
+                        operator_id TEXT NOT NULL,
+                        operator_name TEXT NOT NULL,
+                        updated_by INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL
+                    )
+                    """
+                )
+            connection.execute(
+                """
                 CREATE INDEX IF NOT EXISTS idx_operator_aliases_operator
-                ON operator_aliases(group_id, operator_id, alias_key);
+                ON operator_aliases(operator_id, alias_key)
                 """
             )
 
@@ -101,15 +153,14 @@ class GuessDatabase:
         def read(connection: sqlite3.Connection) -> list[OperatorAlias]:
             rows = connection.execute(
                 """
-                SELECT group_id, alias, alias_key, operator_id,
+                SELECT alias, alias_key, operator_id,
                        operator_name, updated_by
                 FROM operator_aliases
-                ORDER BY group_id, operator_name, alias_key
+                ORDER BY operator_name, alias_key
                 """
             ).fetchall()
             return [
                 OperatorAlias(
-                    group_id=int(row["group_id"]),
                     alias=str(row["alias"]),
                     alias_key=str(row["alias_key"]),
                     operator_id=str(row["operator_id"]),
@@ -124,7 +175,6 @@ class GuessDatabase:
     async def set_operator_alias(
         self,
         *,
-        group_id: int,
         alias: str,
         alias_key: str,
         operator_id: str,
@@ -134,7 +184,6 @@ class GuessDatabase:
         await self.set_operator_aliases(
             (
                 OperatorAlias(
-                    group_id=group_id,
                     alias=alias,
                     alias_key=alias_key,
                     operator_id=operator_id,
@@ -156,10 +205,10 @@ class GuessDatabase:
             connection.executemany(
                 """
                 INSERT INTO operator_aliases(
-                    group_id, alias_key, alias, operator_id, operator_name,
+                    alias_key, alias, operator_id, operator_name,
                     updated_by, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(group_id, alias_key) DO UPDATE SET
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(alias_key) DO UPDATE SET
                     alias = excluded.alias,
                     operator_id = excluded.operator_id,
                     operator_name = excluded.operator_name,
@@ -168,7 +217,6 @@ class GuessDatabase:
                 """,
                 [
                     (
-                        item.group_id,
                         item.alias_key,
                         item.alias,
                         item.operator_id,
@@ -182,14 +230,14 @@ class GuessDatabase:
 
         await self._write(write)
 
-    async def delete_operator_alias(self, group_id: int, alias_key: str) -> bool:
+    async def delete_operator_alias(self, alias_key: str) -> bool:
         def delete(connection: sqlite3.Connection) -> bool:
             result = connection.execute(
                 """
                 DELETE FROM operator_aliases
-                WHERE group_id = ? AND alias_key = ?
+                WHERE alias_key = ?
                 """,
-                (group_id, alias_key),
+                (alias_key,),
             )
             return result.rowcount > 0
 

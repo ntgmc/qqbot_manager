@@ -67,7 +67,6 @@ class LeaderboardEntry:
 
 @dataclass(frozen=True, slots=True)
 class OperatorAlias:
-    group_id: int
     alias: str
     alias_key: str
     operator_id: str

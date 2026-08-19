@@ -172,7 +172,7 @@ async def _handle_alias_command(
         return ALIAS_USAGE
     action, arguments = parsed
     if action == "查看" and len(arguments) == 1:
-        return service.operator_alias_text(group_id, arguments[0])
+        return service.operator_alias_text(arguments[0])
     if action not in {"添加", "删除"}:
         return ALIAS_USAGE
     if (action == "添加" and len(arguments) < 2) or (
@@ -198,12 +198,11 @@ async def _handle_alias_command(
     try:
         if action == "添加":
             return await service.add_operator_aliases(
-                group_id,
                 arguments[0],
                 arguments[1:],
                 int(event.get_user_id()),
             )
-        return await service.delete_operator_alias(group_id, arguments[0])
+        return await service.delete_operator_alias(arguments[0])
     except Exception:
         logger.exception(
             "猜干员别名更新失败：group_id={}, user_id={}, action={}",

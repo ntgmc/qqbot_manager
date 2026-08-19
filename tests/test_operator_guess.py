@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from collections import Counter
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -99,18 +101,18 @@ class FakeCatalog:
         }
         self.operator_id_map = {item.operator_id: item for item in operators}
         self.answer_map = dict(self.canonical_map)
-        self.custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
+        self.custom_aliases: dict[str, OperatorAlias] = {}
         self.ready = True
         self.last_error = ""
         import random
 
         self.rng = random.Random(1)
 
-    def resolve(self, text: str, group_id: int | None = None) -> OperatorInfo | None:
+    def resolve(self, text: str) -> OperatorInfo | None:
         answer = self.answer_map.get(normalize_answer(text))
-        if answer is not None or group_id is None:
+        if answer is not None:
             return answer
-        alias = self.custom_alias(group_id, text)
+        alias = self.custom_alias(text)
         return self.operator_id_map.get(alias.operator_id) if alias else None
 
     def operator_by_name(self, text: str) -> OperatorInfo | None:
@@ -119,8 +121,8 @@ class FakeCatalog:
     def builtin_alias_owner(self, text: str) -> OperatorInfo | None:
         return None
 
-    def custom_alias(self, group_id: int, text: str) -> OperatorAlias | None:
-        return self.custom_aliases.get(group_id, {}).get(normalize_answer(text))
+    def custom_alias(self, text: str) -> OperatorAlias | None:
+        return self.custom_aliases.get(normalize_answer(text))
 
     @staticmethod
     def builtin_aliases_for(operator: OperatorInfo) -> tuple[str, ...]:
@@ -128,20 +130,16 @@ class FakeCatalog:
 
     def custom_aliases_for(
         self,
-        group_id: int,
         operator: OperatorInfo,
     ) -> tuple[str, ...]:
         return tuple(
             alias.alias
-            for alias in self.custom_aliases.get(group_id, {}).values()
+            for alias in self.custom_aliases.values()
             if alias.operator_id == operator.operator_id
         )
 
     def apply_custom_aliases(self, aliases: list[OperatorAlias]) -> None:
-        custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
-        for alias in aliases:
-            custom_aliases.setdefault(alias.group_id, {})[alias.alias_key] = alias
-        self.custom_aliases = custom_aliases
+        self.custom_aliases = {alias.alias_key: alias for alias in aliases}
 
     def status_text(self) -> str:
         return "测试资源状态"
@@ -205,7 +203,7 @@ class CommandParsingTests(unittest.TestCase):
 class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_alias_view_does_not_require_admin(self) -> None:
         service = SimpleNamespace(
-            operator_alias_text=lambda group_id, name: f"查看 {group_id} {name}",
+            operator_alias_text=lambda name: f"查看 {name}",
         )
         event = ActiveMessageRoutingTests.event("猜干员别名 查看 能天使")
         with patch(
@@ -222,7 +220,7 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
                 "猜干员别名 查看 能天使",
             )
 
-        self.assertEqual(response, "查看 123 能天使")
+        self.assertEqual(response, "查看 能天使")
         require_role.assert_not_awaited()
 
     async def test_alias_add_requires_admin(self) -> None:
@@ -272,7 +270,6 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
             group_id=123,
         )
         service.add_operator_aliases.assert_awaited_once_with(
-            123,
             "能天使",
             ("苹果派",),
             789,
@@ -495,7 +492,6 @@ class CatalogTests(unittest.TestCase):
         catalog.apply_custom_aliases(
             [
                 OperatorAlias(
-                    group_id=100,
                     alias="苹果派",
                     alias_key=normalize_answer("苹果派"),
                     operator_id=exusiai.operator_id,
@@ -505,9 +501,8 @@ class CatalogTests(unittest.TestCase):
             ]
         )
 
-        self.assertIs(catalog.resolve(" 苹 果 派 ", 100), exusiai)
-        self.assertIsNone(catalog.resolve("苹果派", 200))
-        self.assertEqual(catalog.aliases_for(100, exusiai), ("阿能", "苹果派"))
+        self.assertIs(catalog.resolve(" 苹 果 派 "), exusiai)
+        self.assertEqual(catalog.aliases_for(exusiai), ("阿能", "苹果派"))
         asyncio.run(client.aclose())
 
 
@@ -902,7 +897,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             database = GuessDatabase(Path(directory) / "guess.sqlite3")
             await database.initialize()
             await database.set_operator_alias(
-                group_id=100,
                 alias="苹果派",
                 alias_key=normalize_answer("苹果派"),
                 operator_id="char_exusiai",
@@ -913,14 +907,54 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             aliases = await database.list_operator_aliases()
 
             self.assertEqual(len(aliases), 1)
-            self.assertEqual(aliases[0].group_id, 100)
             self.assertEqual(aliases[0].alias, "苹果派")
             self.assertEqual(aliases[0].operator_name, "能天使")
             self.assertEqual(aliases[0].updated_by, 123)
             self.assertTrue(
-                await database.delete_operator_alias(100, normalize_answer("苹果派"))
+                await database.delete_operator_alias(normalize_answer("苹果派"))
             )
             self.assertEqual(await database.list_operator_aliases(), [])
+
+    async def test_group_aliases_migrate_to_latest_global_value(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "guess.sqlite3"
+            with closing(sqlite3.connect(path)) as connection:
+                connection.executescript(
+                    """
+                    CREATE TABLE operator_aliases (
+                        group_id INTEGER NOT NULL,
+                        alias_key TEXT NOT NULL,
+                        alias TEXT NOT NULL,
+                        operator_id TEXT NOT NULL,
+                        operator_name TEXT NOT NULL,
+                        updated_by INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        PRIMARY KEY(group_id, alias_key)
+                    );
+                    INSERT INTO operator_aliases VALUES
+                        (100, '苹果派', '苹果派', 'char_exusiai', '能天使', 1, 10),
+                        (200, '苹果派', '苹果派', 'char_mountain', '山', 2, 20),
+                        (100, '红发天使', '红发天使', 'char_exusiai', '能天使', 1, 30);
+                    """
+                )
+                connection.commit()
+
+            database = GuessDatabase(path)
+            await database.initialize()
+
+            aliases = {
+                item.alias: item.operator_name
+                for item in await database.list_operator_aliases()
+            }
+            self.assertEqual(aliases, {"苹果派": "山", "红发天使": "能天使"})
+            with closing(sqlite3.connect(path)) as connection:
+                columns = {
+                    str(row[1])
+                    for row in connection.execute(
+                        "PRAGMA table_info(operator_aliases)"
+                    )
+                }
+            self.assertNotIn("group_id", columns)
 
 
 class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
@@ -979,7 +1013,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_custom_alias_is_immediately_used_for_answer_matching(self) -> None:
         response = await self.service.add_operator_alias(
-            100, "能天使", "苹果派", 999
+            "能天使", "苹果派", 999
         )
         session = self.session()
 
@@ -997,41 +1031,55 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_multiple_custom_aliases_can_be_added_and_matched(self) -> None:
         response = await self.service.add_operator_aliases(
-            100,
             "能天使",
             ("苹果派", "红发天使", "苹果派"),
             999,
         )
 
         self.assertIn("苹果派、红发天使", response)
-        self.assertEqual(self.catalog.resolve("苹果派", 100), self.answer)
-        self.assertEqual(self.catalog.resolve("红发天使", 100), self.answer)
+        self.assertEqual(self.catalog.resolve("苹果派"), self.answer)
+        self.assertEqual(self.catalog.resolve("红发天使"), self.answer)
         self.assertEqual(
-            self.catalog.custom_aliases_for(100, self.answer),
+            self.catalog.custom_aliases_for(self.answer),
             ("苹果派", "红发天使"),
         )
         aliases = await self.database.list_operator_aliases()
         self.assertEqual([item.alias for item in aliases], ["红发天使", "苹果派"])
 
-    async def test_delete_custom_alias_removes_answer_match(self) -> None:
-        await self.service.add_operator_alias(100, "能天使", "苹果派", 999)
+    async def test_custom_alias_is_global_across_group_sessions(self) -> None:
+        await self.service.add_operator_alias("能天使", "苹果派", 999)
+        session = self.session()
+        session.group_id = 200
+        self.service.active = {200: session}
 
-        response = await self.service.delete_operator_alias(100, "苹果派")
+        keep_running = await self.service._handle_batch(
+            self.bot,
+            session,
+            [GameInput(10, 1000, 1, "甲", "苹果派")],
+        )
+
+        self.assertFalse(keep_running)
+        self.assertEqual(set(session.players), {1})
+
+    async def test_delete_custom_alias_removes_answer_match(self) -> None:
+        await self.service.add_operator_alias("能天使", "苹果派", 999)
+
+        response = await self.service.delete_operator_alias("苹果派")
 
         self.assertIn("已删除 能天使", response)
-        self.assertIsNone(self.catalog.resolve("苹果派", 100))
+        self.assertIsNone(self.catalog.resolve("苹果派"))
         self.assertEqual(await self.database.list_operator_aliases(), [])
 
     async def test_alias_rejects_formal_name_reserved_word_and_conflict(self) -> None:
         formal = await self.service.add_operator_alias(
-            100, "能天使", "推进之王", 999
+            "能天使", "推进之王", 999
         )
         reserved = await self.service.add_operator_alias(
-            100, "能天使", "提示", 999
+            "能天使", "提示", 999
         )
-        await self.service.add_operator_alias(100, "能天使", "苹果派", 999)
+        await self.service.add_operator_alias("能天使", "苹果派", 999)
         conflict = await self.service.add_operator_alias(
-            100, "推进之王", "苹果派", 999
+            "推进之王", "苹果派", 999
         )
 
         self.assertIn("正式干员名", formal)

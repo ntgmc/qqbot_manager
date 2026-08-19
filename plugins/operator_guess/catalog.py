@@ -114,7 +114,7 @@ class OperatorCatalog:
         self.answer_map: dict[str, OperatorInfo] = {}
         self.canonical_map: dict[str, OperatorInfo] = {}
         self.operator_id_map: dict[str, OperatorInfo] = {}
-        self.custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
+        self.custom_aliases: dict[str, OperatorAlias] = {}
         self.ready = False
         self.last_error = ""
         self.cache_warming = False
@@ -399,24 +399,20 @@ class OperatorCatalog:
         self,
         aliases: tuple[OperatorAlias, ...] | list[OperatorAlias],
     ) -> None:
-        custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
-        for alias in aliases:
-            custom_aliases.setdefault(alias.group_id, {})[alias.alias_key] = alias
-        self.custom_aliases = custom_aliases
+        self.custom_aliases = {alias.alias_key: alias for alias in aliases}
 
     def operator_by_name(self, text: str) -> OperatorInfo | None:
         return self.canonical_map.get(normalize_answer(text))
 
     def aliases_for(
         self,
-        group_id: int,
         operator: OperatorInfo,
     ) -> tuple[str, ...]:
         return tuple(
             dict.fromkeys(
                 (
                     *self.builtin_aliases_for(operator),
-                    *self.custom_aliases_for(group_id, operator),
+                    *self.custom_aliases_for(operator),
                 )
             )
         )
@@ -427,17 +423,16 @@ class OperatorCatalog:
 
     def custom_aliases_for(
         self,
-        group_id: int,
         operator: OperatorInfo,
     ) -> tuple[str, ...]:
         return tuple(
             alias.alias
-            for alias in self.custom_aliases.get(group_id, {}).values()
+            for alias in self.custom_aliases.values()
             if alias.operator_id == operator.operator_id
         )
 
-    def custom_alias(self, group_id: int, text: str) -> OperatorAlias | None:
-        return self.custom_aliases.get(group_id, {}).get(normalize_answer(text))
+    def custom_alias(self, text: str) -> OperatorAlias | None:
+        return self.custom_aliases.get(normalize_answer(text))
 
     def builtin_alias_owner(self, text: str) -> OperatorInfo | None:
         alias_key = normalize_answer(text)
@@ -677,12 +672,12 @@ class OperatorCatalog:
             self.last_error = str(error)
             raise
 
-    def resolve(self, text: str, group_id: int | None = None) -> OperatorInfo | None:
+    def resolve(self, text: str) -> OperatorInfo | None:
         answer_key = normalize_answer(text)
         operator = self.answer_map.get(answer_key)
-        if operator is not None or group_id is None:
+        if operator is not None:
             return operator
-        alias = self.custom_alias(group_id, text)
+        alias = self.custom_alias(text)
         if alias is None:
             return None
         return self.operator_id_map.get(alias.operator_id)
