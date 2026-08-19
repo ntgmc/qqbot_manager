@@ -210,6 +210,22 @@ class GuessGameService:
         alias_text: str,
         actor_id: int,
     ) -> str:
+        return await self.add_operator_aliases(
+            group_id,
+            operator_text,
+            (alias_text,),
+            actor_id,
+        )
+
+    async def add_operator_aliases(
+        self,
+        group_id: int,
+        operator_text: str,
+        alias_texts: tuple[str, ...] | list[str],
+        actor_id: int,
+    ) -> str:
+        if not alias_texts:
+            return "请至少提供一个别名。"
         async with self._alias_lock:
             operator = self.catalog.resolve(operator_text, group_id)
             if operator is None:
@@ -217,50 +233,56 @@ class GuessGameService:
                     f"未找到干员：{operator_text}。"
                     "请使用正式干员名或已有别名。"
                 )
-            try:
-                alias, alias_key = self._validated_alias(alias_text)
-            except ValueError as error:
-                return str(error)
+            candidates: list[OperatorAlias] = []
+            requested_keys: set[str] = set()
+            for alias_text in alias_texts:
+                try:
+                    alias, alias_key = self._validated_alias(alias_text)
+                except ValueError as error:
+                    return str(error)
+                if alias_key in requested_keys:
+                    continue
+                requested_keys.add(alias_key)
 
-            canonical_owner = self.catalog.operator_by_name(alias)
-            if canonical_owner is not None:
-                return f"{alias} 是正式干员名，不能设为别名。"
-            builtin_owner = self.catalog.builtin_alias_owner(alias)
-            if builtin_owner is not None:
-                return f"{alias} 是 {builtin_owner.name} 的内置别名，不能覆盖。"
-            existing = self.catalog.custom_alias(group_id, alias)
-            if existing is not None and existing.operator_id != operator.operator_id:
-                return (
-                    f"{alias} 已是 {existing.operator_name} 的自定义别名，"
-                    "请先删除。"
+                canonical_owner = self.catalog.operator_by_name(alias)
+                if canonical_owner is not None:
+                    return f"{alias} 是正式干员名，不能设为别名。"
+                builtin_owner = self.catalog.builtin_alias_owner(alias)
+                if builtin_owner is not None:
+                    return f"{alias} 是 {builtin_owner.name} 的内置别名，不能覆盖。"
+                existing = self.catalog.custom_alias(group_id, alias)
+                if (
+                    existing is not None
+                    and existing.operator_id != operator.operator_id
+                ):
+                    return (
+                        f"{alias} 已是 {existing.operator_name} 的自定义别名，"
+                        "请先删除。"
+                    )
+                candidates.append(
+                    OperatorAlias(
+                        group_id=group_id,
+                        alias=alias,
+                        alias_key=alias_key,
+                        operator_id=operator.operator_id,
+                        operator_name=operator.name,
+                        updated_by=actor_id,
+                    )
                 )
 
-            await self.database.set_operator_alias(
-                group_id=group_id,
-                alias=alias,
-                alias_key=alias_key,
-                operator_id=operator.operator_id,
-                operator_name=operator.name,
-                updated_by=actor_id,
-            )
+            await self.database.set_operator_aliases(candidates)
             custom_aliases = [
                 item
                 for aliases in self.catalog.custom_aliases.values()
                 for item in aliases.values()
-                if item.group_id != group_id or item.alias_key != alias_key
+                if item.group_id != group_id or item.alias_key not in requested_keys
             ]
-            custom_aliases.append(
-                OperatorAlias(
-                    group_id=group_id,
-                    alias=alias,
-                    alias_key=alias_key,
-                    operator_id=operator.operator_id,
-                    operator_name=operator.name,
-                    updated_by=actor_id,
-                )
-            )
+            custom_aliases.extend(candidates)
             self.catalog.apply_custom_aliases(custom_aliases)
-            return f"已将 {alias} 设为 {operator.name} 的猜干员别名。"
+            alias_names = "、".join(item.alias for item in candidates)
+            if len(candidates) == 1:
+                return f"已将 {alias_names} 添加为 {operator.name} 的猜干员别名。"
+            return f"已为 {operator.name} 添加猜干员别名：{alias_names}。"
 
     async def delete_operator_alias(self, group_id: int, alias_text: str) -> str:
         async with self._alias_lock:

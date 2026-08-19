@@ -515,7 +515,10 @@ class ParserTests(unittest.TestCase):
         self.assertIn("@Bot 猜干员积分", group_guess)
         self.assertIn("@Bot 猜干员状态", group_guess)
         self.assertIn("@Bot 猜干员别名 查看 <干员名>", group_guess)
-        self.assertIn("@Bot 猜干员别名 添加 <干员名> <别名>", group_guess)
+        self.assertIn(
+            "@Bot 猜干员别名 添加 <干员名> <别名1> [别名2 ...]",
+            group_guess,
+        )
         self.assertIn("@Bot 猜干员别名 删除 <别名>", group_guess)
         self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
         self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)

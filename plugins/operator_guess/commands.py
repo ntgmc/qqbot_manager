@@ -16,10 +16,10 @@ from .runtime import get_service, plugin_config
 
 QUERY_COMMANDS = {"猜干员排行", "猜干员积分", "猜干员状态"}
 ALIAS_COMMAND = "猜干员别名"
-ALIAS_ACTIONS = ("查看", "添加", "设置", "删除")
+ALIAS_ACTIONS = ("查看", "添加", "删除")
 ALIAS_USAGE = (
     "用法：@Bot 猜干员别名 查看 <干员名>｜"
-    "添加/设置 <干员名> <别名>｜删除 <别名>"
+    "添加 <干员名> <别名1> [别名2 ...]｜删除 <别名>"
 )
 
 
@@ -173,10 +173,11 @@ async def _handle_alias_command(
     action, arguments = parsed
     if action == "查看" and len(arguments) == 1:
         return service.operator_alias_text(group_id, arguments[0])
-    if action not in {"添加", "设置", "删除"}:
+    if action not in {"添加", "删除"}:
         return ALIAS_USAGE
-    expected = 2 if action in {"添加", "设置"} else 1
-    if len(arguments) != expected:
+    if (action == "添加" and len(arguments) < 2) or (
+        action == "删除" and len(arguments) != 1
+    ):
         return ALIAS_USAGE
     try:
         await permissions.require_role(
@@ -195,11 +196,11 @@ async def _handle_alias_command(
         )
         return "暂时无法确认你的群权限，请稍后再试。"
     try:
-        if action in {"添加", "设置"}:
-            return await service.add_operator_alias(
+        if action == "添加":
+            return await service.add_operator_aliases(
                 group_id,
                 arguments[0],
-                arguments[1],
+                arguments[1:],
                 int(event.get_user_id()),
             )
         return await service.delete_operator_alias(group_id, arguments[0])

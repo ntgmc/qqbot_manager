@@ -131,10 +131,29 @@ class GuessDatabase:
         operator_name: str,
         updated_by: int,
     ) -> None:
+        await self.set_operator_aliases(
+            (
+                OperatorAlias(
+                    group_id=group_id,
+                    alias=alias,
+                    alias_key=alias_key,
+                    operator_id=operator_id,
+                    operator_name=operator_name,
+                    updated_by=updated_by,
+                ),
+            )
+        )
+
+    async def set_operator_aliases(
+        self,
+        aliases: Sequence[OperatorAlias],
+    ) -> None:
+        if not aliases:
+            return
         now = int(time.time())
 
         def write(connection: sqlite3.Connection) -> None:
-            connection.execute(
+            connection.executemany(
                 """
                 INSERT INTO operator_aliases(
                     group_id, alias_key, alias, operator_id, operator_name,
@@ -147,15 +166,18 @@ class GuessDatabase:
                     updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    group_id,
-                    alias_key,
-                    alias,
-                    operator_id,
-                    operator_name,
-                    updated_by,
-                    now,
-                ),
+                [
+                    (
+                        item.group_id,
+                        item.alias_key,
+                        item.alias,
+                        item.operator_id,
+                        item.operator_name,
+                        item.updated_by,
+                        now,
+                    )
+                    for item in aliases
+                ],
             )
 
         await self._write(write)

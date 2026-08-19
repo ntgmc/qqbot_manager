@@ -186,19 +186,16 @@ class CommandParsingTests(unittest.TestCase):
         self.assertIsNone(_recognized_command("猜干员立绘马上开始"))
 
     def test_alias_command_accepts_spaced_and_compact_forms(self) -> None:
-        expected = ("添加", ("能天使", "苹果派"))
+        expected = ("添加", ("能天使", "苹果派", "红发天使"))
         self.assertEqual(
-            _parse_alias_command("猜干员别名 添加 能天使 苹果派"),
+            _parse_alias_command("猜干员别名 添加 能天使 苹果派 红发天使"),
             expected,
         )
         self.assertEqual(
-            _parse_alias_command("猜干员别名添加 能天使 苹果派"),
+            _parse_alias_command("猜干员别名添加 能天使 苹果派 红发天使"),
             expected,
         )
-        self.assertEqual(
-            _parse_alias_command("猜干员别名设置 能天使 苹果派"),
-            ("设置", ("能天使", "苹果派")),
-        )
+        self.assertIsNone(_parse_alias_command("猜干员别名设置 能天使 苹果派"))
 
     def test_alias_command_rejects_ambiguous_longer_text(self) -> None:
         self.assertIsNone(_recognized_command("猜干员别名排行榜"))
@@ -229,7 +226,7 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
         require_role.assert_not_awaited()
 
     async def test_alias_add_requires_admin(self) -> None:
-        service = SimpleNamespace(add_operator_alias=AsyncMock())
+        service = SimpleNamespace(add_operator_aliases=AsyncMock())
         event = ActiveMessageRoutingTests.event("猜干员别名 添加 能天使 苹果派")
         with patch(
             "plugins.operator_guess.commands.get_service",
@@ -246,11 +243,11 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(response, "此命令需要管理权限。")
-        service.add_operator_alias.assert_not_awaited()
+        service.add_operator_aliases.assert_not_awaited()
 
     async def test_alias_add_uses_actor_and_group_permission(self) -> None:
         service = SimpleNamespace(
-            add_operator_alias=AsyncMock(return_value="已添加"),
+            add_operator_aliases=AsyncMock(return_value="已添加"),
         )
         event = ActiveMessageRoutingTests.event("猜干员别名添加 能天使 苹果派")
         with patch(
@@ -274,10 +271,10 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
             minimum_role="admin",
             group_id=123,
         )
-        service.add_operator_alias.assert_awaited_once_with(
+        service.add_operator_aliases.assert_awaited_once_with(
             123,
             "能天使",
-            "苹果派",
+            ("苹果派",),
             789,
         )
 
@@ -992,11 +989,29 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             [GameInput(10, 1000, 1, "甲", "苹果派")],
         )
 
-        self.assertIn("已将 苹果派 设为 能天使", response)
+        self.assertIn("已将 苹果派 添加为 能天使", response)
         self.assertFalse(keep_running)
         self.assertEqual(set(session.players), {1})
         aliases = await self.database.list_operator_aliases()
         self.assertEqual([item.alias for item in aliases], ["苹果派"])
+
+    async def test_multiple_custom_aliases_can_be_added_and_matched(self) -> None:
+        response = await self.service.add_operator_aliases(
+            100,
+            "能天使",
+            ("苹果派", "红发天使", "苹果派"),
+            999,
+        )
+
+        self.assertIn("苹果派、红发天使", response)
+        self.assertEqual(self.catalog.resolve("苹果派", 100), self.answer)
+        self.assertEqual(self.catalog.resolve("红发天使", 100), self.answer)
+        self.assertEqual(
+            self.catalog.custom_aliases_for(100, self.answer),
+            ("苹果派", "红发天使"),
+        )
+        aliases = await self.database.list_operator_aliases()
+        self.assertEqual([item.alias for item in aliases], ["红发天使", "苹果派"])
 
     async def test_delete_custom_alias_removes_answer_match(self) -> None:
         await self.service.add_operator_alias(100, "能天使", "苹果派", 999)
