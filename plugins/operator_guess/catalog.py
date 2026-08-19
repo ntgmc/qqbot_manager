@@ -405,6 +405,8 @@ class OperatorCatalog:
                     self.cache_completed += 1
                 elif not retryable:
                     self.cache_skipped += 1
+                if cached or not retryable:
+                    self.cache_retrying = max(0, self.cache_retrying - 1)
                 if kind == "portrait":
                     if cached:
                         cached_portraits.add(url)
@@ -460,13 +462,15 @@ class OperatorCatalog:
     async def preload_assets(self) -> None:
         self.ready = False
         self.cache_warming = True
+        recorded_portraits: dict[str, tuple[str, ...]] = {}
+        recorded_skills: set[str] = set()
         recorded_skipped_portraits: set[str] = set()
         recorded_skipped_skills: set[str] = set()
         if self.asset_inventory_path.exists():
             try:
                 (
-                    _recorded_portraits,
-                    _recorded_skills,
+                    recorded_portraits,
+                    recorded_skills,
                     recorded_skipped_portraits,
                     recorded_skipped_skills,
                 ) = await asyncio.to_thread(
@@ -474,6 +478,8 @@ class OperatorCatalog:
                     self.asset_inventory_path,
                 )
             except (OSError, json.JSONDecodeError, CatalogError, TypeError):
+                recorded_portraits = {}
+                recorded_skills = set()
                 recorded_skipped_portraits = set()
                 recorded_skipped_skills = set()
         all_portraits = {
@@ -481,22 +487,39 @@ class OperatorCatalog:
             for operator in self.source_operators
             for url in operator.portrait_urls
         }
-        portraits: set[str] = set()
-        skipped_portraits = all_portraits & recorded_skipped_portraits
-        portrait_pending = all_portraits - skipped_portraits
+        recorded_portrait_urls = {
+            url
+            for urls in recorded_portraits.values()
+            for url in urls
+        }
+        portraits = {
+            url
+            for url in all_portraits & recorded_portrait_urls
+            if self.assets.is_cached(url)
+        }
+        skipped_portraits = (
+            all_portraits & recorded_skipped_portraits
+        ) - portraits
+        portrait_pending = all_portraits - portraits - skipped_portraits
 
         unique_skills = {
             skill.icon_url
             for operator in self.source_operators
             for skill in operator.skills
         }
-        skipped_skills = unique_skills & recorded_skipped_skills
-        skill_pending = unique_skills - skipped_skills
+        cached_skills = {
+            url
+            for url in unique_skills & recorded_skills
+            if self.assets.is_cached(url)
+        }
+        skipped_skills = (
+            unique_skills & recorded_skipped_skills
+        ) - cached_skills
+        skill_pending = unique_skills - cached_skills - skipped_skills
         self.cache_total = len(all_portraits) + len(unique_skills)
-        self.cache_completed = 0
+        self.cache_completed = len(portraits) + len(cached_skills)
         self.cache_skipped = len(skipped_portraits) + len(skipped_skills)
         self.cache_retrying = len(portrait_pending) + len(skill_pending)
-        cached_skills: set[str] = set()
         try:
             while portrait_pending or skill_pending:
                 current_portraits = portrait_pending

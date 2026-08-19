@@ -499,7 +499,7 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(restarted.ready)
             self.assertEqual(restarted.cache_skipped, 1)
-            self.assertNotIn("https://example.com/missing.png", assets.get_calls)
+            self.assertEqual(assets.get_calls, [])
             self.assertEqual(assets.download_calls, [])
 
     async def test_v1_inventory_reuses_cached_portrait_and_upgrades(self) -> None:
@@ -542,8 +542,9 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
             await catalog.preload_assets()
 
             self.assertTrue(catalog.ready)
-            self.assertIn(first_portrait, assets.get_calls)
-            self.assertNotIn(first_portrait, assets.download_calls)
+            self.assertNotIn(first_portrait, assets.get_calls)
+            self.assertNotIn(operators[0].skills[0].icon_url, assets.get_calls)
+            self.assertNotIn(operators[1].skills[0].icon_url, assets.get_calls)
             self.assertEqual(assets.download_calls, [second_portrait])
             self.assertNotIn(missing_portrait, assets.get_calls)
             inventory = json.loads(catalog.asset_inventory_path.read_text("utf-8"))
@@ -553,6 +554,43 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
                 [first_portrait, second_portrait],
             )
             self.assertEqual(inventory["skipped_portraits"], [missing_portrait])
+
+    async def test_cache_progress_decrements_as_each_item_finishes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            catalog = OperatorCatalog(
+                Config(operator_guess_cache_directory=Path(directory)),
+                SimpleNamespace(),  # type: ignore[arg-type]
+                self.FakeAssets(),  # type: ignore[arg-type]
+            )
+            slow_started = asyncio.Event()
+            release_slow = asyncio.Event()
+
+            async def cache_portrait(url: str) -> tuple[bool, bool]:
+                if url == "slow":
+                    slow_started.set()
+                    await release_slow.wait()
+                return True, False
+
+            catalog._cache_portrait = AsyncMock(  # type: ignore[method-assign]
+                side_effect=cache_portrait
+            )
+            catalog.cache_retrying = 2
+            task = asyncio.create_task(
+                catalog._cache_round({"fast", "slow"}, set())
+            )
+
+            await asyncio.wait_for(slow_started.wait(), timeout=1)
+
+            async def wait_for_fast_item() -> None:
+                while catalog.cache_completed < 1:
+                    await asyncio.sleep(0)
+
+            await asyncio.wait_for(wait_for_fast_item(), timeout=1)
+            self.assertEqual(catalog.cache_retrying, 1)
+
+            release_slow.set()
+            await task
+            self.assertEqual(catalog.cache_retrying, 0)
 
     async def test_complete_cache_does_not_download_and_questions_read_local(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
