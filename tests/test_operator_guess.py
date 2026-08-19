@@ -27,6 +27,7 @@ nonebot.init(
     operator_guess_enabled=False,
 )
 
+from plugins.manager_suite.interaction import PermissionDenied
 from plugins.operator_guess.catalog import CatalogError, OperatorCatalog
 from plugins.operator_guess.commands import (
     _recognized_command,
@@ -193,6 +194,70 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
         queued = service.enqueue.await_args.args[1]
         self.assertEqual(queued.text, "黍")
         self.assertEqual(queued.user_id, 789)
+        self.assertFalse(queued.can_end)
+
+    async def test_active_game_ignores_member_end_word(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: group_id == 123,
+            enqueue=AsyncMock(return_value=True),
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.response_blocks.allows_response",
+            AsyncMock(return_value=True),
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(side_effect=PermissionDenied("需要管理权限")),
+        ):
+            await handle_operator_guess(bot, self.event("不玩了"), {})
+
+        service.enqueue.assert_not_awaited()
+
+    async def test_active_game_marks_admin_end_word(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: group_id == 123,
+            enqueue=AsyncMock(return_value=True),
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.response_blocks.allows_response",
+            AsyncMock(return_value=True),
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(return_value="admin"),
+        ):
+            await handle_operator_guess(bot, self.event("结束"), {})
+
+        service.enqueue.assert_awaited_once()
+        queued = service.enqueue.await_args.args[1]
+        self.assertTrue(queued.can_end)
+
+    async def test_pending_game_ignores_member_end_word(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: False,
+            is_engaged=lambda group_id: group_id == 123,
+            choose_pending=AsyncMock(),
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.response_blocks.allows_response",
+            AsyncMock(return_value=True),
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(side_effect=PermissionDenied("需要管理权限")),
+        ):
+            await handle_operator_guess(bot, self.event("不玩了"), {})
+
+        service.choose_pending.assert_not_awaited()
 
 
 class CatalogTests(unittest.TestCase):
@@ -678,6 +743,57 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_group_message.assert_awaited_once()
         message = self.bot.send_group_message.await_args.kwargs["message"]
         self.assertIn("本批有 2 次", str(message))
+
+    async def test_member_end_word_does_not_end_or_consume_attempt(self) -> None:
+        self.config.operator_guess_questions = 2
+        session = self.session()
+
+        keep_running = await self.service._handle_batch(
+            self.bot,
+            session,
+            [GameInput(10, 1000, 1, "普通成员", "不玩了")],
+        )
+
+        self.assertTrue(keep_running)
+        self.assertTrue(session.accepting_answers)
+        self.assertEqual(session.attempts, 0)
+        self.bot.send_group_message.assert_not_awaited()
+
+    async def test_admin_end_word_finishes_game(self) -> None:
+        session = self.session()
+
+        keep_running = await self.service._handle_batch(
+            self.bot,
+            session,
+            [GameInput(10, 1000, 1, "管理员", "结束", can_end=True)],
+        )
+
+        self.assertFalse(keep_running)
+        self.assertNotIn(100, self.service.active)
+        message = self.bot.send_group_message.await_args.kwargs["message"]
+        self.assertIn("管理员 结束了游戏", str(message))
+
+    async def test_pending_selection_end_requires_admin(self) -> None:
+        await self.service.begin_selection(100, 1)
+
+        member_response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "不玩了",
+        )
+
+        self.assertIsNone(member_response)
+        self.assertIn(100, self.service.pending)
+
+        admin_response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "结束",
+            can_end=True,
+        )
+
+        self.assertEqual(admin_response, "管理已结束猜干员游戏。")
+        self.assertNotIn(100, self.service.pending)
 
     async def test_correct_result_is_sent_before_slow_next_question(self) -> None:
         self.config.operator_guess_questions = 2

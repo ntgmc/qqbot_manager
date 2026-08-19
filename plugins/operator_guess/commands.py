@@ -10,7 +10,7 @@ from plugins.manager_suite.interaction import PermissionDenied
 from plugins.manager_suite.permissions import permissions
 from plugins.manager_suite.response_blocks import response_blocks
 
-from .game import GameInput, MODE_CHOICES, UNAVAILABLE_CHOICES
+from .game import END_WORDS, GameInput, MODE_CHOICES, UNAVAILABLE_CHOICES
 from .runtime import get_service, plugin_config
 
 
@@ -101,6 +101,30 @@ def _nickname(event: GroupMessageEvent) -> str:
     return card or nickname or f"博士{event.get_user_id()}"
 
 
+async def _can_end_game(
+    bot: Bot,
+    event: GroupMessageEvent,
+    group_id: int,
+) -> bool:
+    try:
+        await permissions.require_role(
+            bot,
+            user_id=int(event.get_user_id()),
+            minimum_role="admin",
+            group_id=group_id,
+        )
+    except PermissionDenied:
+        return False
+    except Exception:
+        logger.exception(
+            "猜干员结束权限检查失败：group_id={}, user_id={}",
+            group_id,
+            event.get_user_id(),
+        )
+        return False
+    return True
+
+
 @operator_guess.handle()
 async def handle_operator_guess(
     bot: Bot,
@@ -115,6 +139,11 @@ async def handle_operator_guess(
         return
 
     if service.is_active(group_id):
+        text = event.get_plaintext()
+        end_requested = text.strip() in END_WORDS
+        can_end = end_requested and await _can_end_game(bot, event, group_id)
+        if end_requested and not can_end:
+            return
         await service.enqueue(
             group_id,
             GameInput(
@@ -122,13 +151,24 @@ async def handle_operator_guess(
                 timestamp=int(event.time),
                 user_id=int(event.get_user_id()),
                 nickname=_nickname(event),
-                text=event.get_plaintext(),
+                text=text,
+                can_end=can_end,
             ),
         )
         return
 
     if service.is_engaged(group_id):
-        response = await service.choose_pending(bot, group_id, event.get_plaintext())
+        text = event.get_plaintext()
+        end_requested = text.strip() in END_WORDS
+        can_end = end_requested and await _can_end_game(bot, event, group_id)
+        if end_requested and not can_end:
+            return
+        response = await service.choose_pending(
+            bot,
+            group_id,
+            text,
+            can_end=can_end,
+        )
         if response:
             await operator_guess.finish(response)
         return
@@ -173,4 +213,3 @@ async def handle_operator_guess(
     error = await service.start_game(bot, group_id, mode)
     if error:
         await operator_guess.finish(error)
-

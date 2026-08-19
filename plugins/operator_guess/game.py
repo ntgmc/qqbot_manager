@@ -41,6 +41,7 @@ class GameInput:
     user_id: int
     nickname: str
     text: str
+    can_end: bool = False
     round_token: int = -1
 
     @property
@@ -155,7 +156,14 @@ class GuessGameService:
         async with self._state_lock:
             self.pending.pop(group_id, None)
 
-    async def choose_pending(self, bot: Bot, group_id: int, text: str) -> str | None:
+    async def choose_pending(
+        self,
+        bot: Bot,
+        group_id: int,
+        text: str,
+        *,
+        can_end: bool = False,
+    ) -> str | None:
         normalized = text.strip()
         pending = self.pending.get(group_id)
         if pending is None:
@@ -163,6 +171,11 @@ class GuessGameService:
         if pending.expires_at <= time.monotonic():
             await self.cancel_pending(group_id)
             return "难度选择已超时，游戏取消。"
+        if normalized in END_WORDS:
+            if not can_end:
+                return None
+            await self.cancel_pending(group_id)
+            return "管理已结束猜干员游戏。"
         if normalized in UNAVAILABLE_CHOICES:
             return "语音和档案模式暂未开放，请选择【初级】或【中级】。"
         mode = MODE_CHOICES.get(normalized)
@@ -524,6 +537,8 @@ class GuessGameService:
         for item in batch:
             text = item.text.strip()
             if text in END_WORDS:
+                if not item.can_end:
+                    continue
                 session.accepting_answers = False
                 await self._finish_session(
                     bot,
