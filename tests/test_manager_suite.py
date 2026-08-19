@@ -510,7 +510,10 @@ class ParserTests(unittest.TestCase):
         group_guess = build_help_text(
             "admin", management_entry=False, topic="猜干员"
         )
-        self.assertIn("@Bot 猜干员 [初级|中级|立绘|技能]", group_guess)
+        self.assertIn(
+            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            group_guess,
+        )
         self.assertIn("@Bot 猜干员排行", group_guess)
         self.assertIn("@Bot 猜干员积分", group_guess)
         self.assertIn("@Bot 猜干员状态", group_guess)
@@ -523,12 +526,15 @@ class ParserTests(unittest.TestCase):
         self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
         self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)
         self.assertIn("管理 < 群主 < 超管 < 主人", group_guess)
-        self.assertIn("技能模式积分倍率为立绘模式的 2 倍", group_guess)
+        self.assertIn("困难立绘和技能积分倍率均为普通立绘的 2 倍", group_guess)
 
         member_guess = build_help_text(
             "member", management_entry=False, topic="猜干员"
         )
-        self.assertNotIn("@Bot 猜干员 [初级|中级|立绘|技能]", member_guess)
+        self.assertNotIn(
+            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            member_guess,
+        )
         self.assertIn("@Bot 猜干员排行", member_guess)
         self.assertIn("@Bot 猜干员别名 查看 <干员名>", member_guess)
         self.assertNotIn("@Bot 猜干员别名 添加", member_guess)

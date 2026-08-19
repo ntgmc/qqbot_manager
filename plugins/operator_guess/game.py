@@ -26,11 +26,22 @@ from .models import (
 )
 
 
-MODE_LABELS: dict[GuessMode, str] = {"portrait": "立绘", "skill": "技能"}
-MODE_RATES: dict[GuessMode, int] = {"portrait": 1, "skill": 2}
+MODE_LABELS: dict[GuessMode, str] = {
+    "portrait": "立绘",
+    "portrait_hard": "困难立绘",
+    "skill": "技能",
+}
+MODE_RATES: dict[GuessMode, int] = {
+    "portrait": 1,
+    "portrait_hard": 2,
+    "skill": 2,
+}
 MODE_CHOICES: dict[str, GuessMode] = {
     "初级": "portrait",
     "立绘": "portrait",
+    "困难": "portrait_hard",
+    "困难立绘": "portrait_hard",
+    "立绘困难": "portrait_hard",
     "中级": "skill",
     "技能": "skill",
 }
@@ -327,6 +338,7 @@ class GuessGameService:
         return (
             "博士，请选择难度：\n\n"
             "【初级】立绘猜干员\n"
+            "【困难】困难立绘猜干员\n"
             "【中级】技能猜干员\n\n"
             "请回复【难度等级】开始游戏。语音和档案暂未开放。"
         )
@@ -356,7 +368,7 @@ class GuessGameService:
             await self.cancel_pending(group_id)
             return "管理已结束猜干员游戏。"
         if normalized in UNAVAILABLE_CHOICES:
-            return "语音和档案模式暂未开放，请选择【初级】或【中级】。"
+            return "语音和档案模式暂未开放，请选择【初级】、【困难】或【中级】。"
         mode = MODE_CHOICES.get(normalized)
         if mode is None:
             await self.cancel_pending(group_id)
@@ -667,7 +679,7 @@ class GuessGameService:
         question = session.question
         if question is None:
             return "", None, False
-        if session.mode == "portrait":
+        if session.mode in {"portrait", "portrait_hard"}:
             cropper = question.media_state
             if not isinstance(cropper, ImageCropper) or not cropper.expand():
                 return "立绘已经不能继续放大了。", None, False

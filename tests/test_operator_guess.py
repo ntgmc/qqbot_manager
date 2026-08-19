@@ -44,7 +44,12 @@ from plugins.operator_guess.commands import (
 )
 from plugins.operator_guess.config import Config
 from plugins.operator_guess.database import GuessDatabase
-from plugins.operator_guess.game import GameInput, GameSession, GuessGameService
+from plugins.operator_guess.game import (
+    MODE_RATES,
+    GameInput,
+    GameSession,
+    GuessGameService,
+)
 from plugins.operator_guess.media import (
     AssetStore,
     ImageCropper,
@@ -177,6 +182,11 @@ class CommandParsingTests(unittest.TestCase):
     def test_parameterized_command_accepts_spaced_and_compact_forms(self) -> None:
         self.assertEqual(_recognized_command("猜干员 立绘"), "猜干员 立绘")
         self.assertEqual(_recognized_command("猜干员立绘"), "猜干员立绘")
+        self.assertEqual(_recognized_command("猜干员 困难"), "猜干员 困难")
+        self.assertEqual(
+            _recognized_command("猜干员困难立绘"),
+            "猜干员困难立绘",
+        )
 
     def test_no_argument_commands_remain_exact(self) -> None:
         self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
@@ -507,6 +517,23 @@ class CatalogTests(unittest.TestCase):
 
 
 class CatalogPreparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hard_portrait_uses_portrait_asset_and_hard_cropper(self) -> None:
+        item = operator("char_hard", "困难干员", skill=False)
+        catalog = OperatorCatalog(
+            Config(),
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(get_cached=AsyncMock(return_value=png_bytes())),
+        )
+        catalog.operators = (item,)
+
+        question = await catalog.prepare_question("portrait_hard", set())
+
+        self.assertEqual(question.operator, item)
+        self.assertEqual(question.mode, "portrait_hard")
+        self.assertIsInstance(question.media_state, ImageCropper)
+        assert isinstance(question.media_state, ImageCropper)
+        self.assertEqual(question.media_state.difficulty, "hard")
+
     async def test_slow_asset_does_not_block_available_candidate(self) -> None:
         class PredictableRng:
             @staticmethod
@@ -858,6 +885,47 @@ class CropperTests(unittest.TestCase):
             expansions += 1
             self.assertLess(expansions, 20)
         self.assertEqual(cropper.size, [100, 120])
+
+    def test_hard_crop_is_smaller_and_avoids_upper_body_core(self) -> None:
+        import random
+
+        normal = ImageCropper(png_bytes(), rng=random.Random(0))
+        hard = ImageCropper(
+            png_bytes(),
+            rng=random.Random(0),
+            difficulty="hard",
+        )
+
+        self.assertLess(
+            hard.size[0] * hard.size[1],
+            normal.size[0] * normal.size[1] / 2,
+        )
+        core_box = (20, 10, 80, 74)
+        self.assertEqual(hard._intersection_ratio(hard._box(), core_box), 0)
+
+    def test_hard_crop_hints_expand_more_slowly(self) -> None:
+        import random
+
+        normal = ImageCropper(png_bytes(), rng=random.Random(0))
+        hard = ImageCropper(
+            png_bytes(),
+            rng=random.Random(0),
+            difficulty="hard",
+        )
+        normal_before = tuple(normal.size)
+        hard_before = tuple(hard.size)
+
+        self.assertTrue(normal.expand())
+        self.assertTrue(hard.expand())
+
+        self.assertEqual(normal.size[0] - normal_before[0], 20)
+        self.assertEqual(normal.size[1] - normal_before[1], 20)
+        self.assertEqual(hard.size[0] - hard_before[0], 12)
+        self.assertEqual(hard.size[1] - hard_before[1], 12)
+
+    def test_hard_portrait_uses_double_score_rate(self) -> None:
+        self.assertEqual(MODE_RATES["portrait_hard"], 2)
+        self.assertEqual(MODE_RATES["portrait"], 1)
 
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):

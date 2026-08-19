@@ -718,7 +718,11 @@ class OperatorCatalog:
             operator
             for operator in self.operators
             if operator.operator_id not in excluded_ids
-            and (operator.portrait_urls if mode == "portrait" else operator.skills)
+            and (
+                operator.portrait_urls
+                if mode in {"portrait", "portrait_hard"}
+                else operator.skills
+            )
         ]
         if not result and excluded_ids:
             return self.candidates(mode, set())
@@ -736,10 +740,14 @@ class OperatorCatalog:
         mode: GuessMode,
         operator: OperatorInfo,
     ) -> PreparedQuestion:
-        if mode == "portrait":
+        if mode in {"portrait", "portrait_hard"}:
             url = self.rng.choice(operator.portrait_urls)
             content = await self.assets.get_cached(url)
-            cropper = ImageCropper(content, rng=self.rng)
+            cropper = ImageCropper(
+                content,
+                rng=self.rng,
+                difficulty="hard" if mode == "portrait_hard" else "normal",
+            )
             return PreparedQuestion(
                 operator=operator,
                 mode=mode,

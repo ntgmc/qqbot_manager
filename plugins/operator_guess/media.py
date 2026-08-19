@@ -6,6 +6,7 @@ import io
 import random
 import shutil
 from pathlib import Path
+from typing import Literal
 
 import httpx
 from PIL import Image, UnidentifiedImageError
@@ -32,12 +33,28 @@ class MediaStorageError(MediaError):
 class ImageCropper:
     """Crop a useful opaque region without recursive random retries."""
 
+    HARD_SIZE_RATIOS = (
+        (0.10, 0.18),
+        (0.14, 0.14),
+        (0.18, 0.10),
+    )
+    HARD_ANCHORS = (
+        (0.08, 0.18),
+        (0.08, 0.50),
+        (0.08, 0.82),
+        (0.50, 0.88),
+        (0.92, 0.82),
+        (0.92, 0.50),
+        (0.92, 0.18),
+    )
+
     def __init__(
         self,
         content: bytes,
         *,
         rng: random.Random | None = None,
-        max_transparent_ratio: float = 30.0,
+        difficulty: Literal["normal", "hard"] = "normal",
+        max_transparent_ratio: float | None = None,
     ) -> None:
         try:
             with Image.open(io.BytesIO(content)) as source:
@@ -50,10 +67,23 @@ class ImageCropper:
         if self.image.getchannel("A").getbbox() is None:
             raise MediaError("立绘没有可见内容")
         self.rng = rng or random.Random()
-        self.max_transparent_ratio = max_transparent_ratio
+        if difficulty not in {"normal", "hard"}:
+            raise ValueError(f"未知立绘裁剪难度：{difficulty}")
+        self.difficulty = difficulty
+        self.max_transparent_ratio = (
+            max_transparent_ratio
+            if max_transparent_ratio is not None
+            else (45.0 if difficulty == "hard" else 30.0)
+        )
+        if difficulty == "hard":
+            width_ratio, height_ratio = self.rng.choice(self.HARD_SIZE_RATIOS)
+            self.expand_ratio = 0.12
+        else:
+            width_ratio = height_ratio = 0.20
+            self.expand_ratio = 0.20
         self.size = [
-            max(1, int(self.image.width * 0.2)),
-            max(1, int(self.image.height * 0.2)),
+            max(1, int(self.image.width * width_ratio)),
+            max(1, int(self.image.height * height_ratio)),
         ]
         self.position = self._choose_position()
 
@@ -68,6 +98,102 @@ class ImageCropper:
         x, y = self.position if position is None else position
         return x, y, x + self.size[0], y + self.size[1]
 
+    @staticmethod
+    def _intersection_ratio(
+        first: tuple[int, int, int, int],
+        second: tuple[int, int, int, int],
+    ) -> float:
+        left = max(first[0], second[0])
+        top = max(first[1], second[1])
+        right = min(first[2], second[2])
+        bottom = min(first[3], second[3])
+        if right <= left or bottom <= top:
+            return 0.0
+        intersection = (right - left) * (bottom - top)
+        area = max(1, (first[2] - first[0]) * (first[3] - first[1]))
+        return intersection / area
+
+    @staticmethod
+    def _clamp(value: int, minimum: int, maximum: int) -> int:
+        return min(maximum, max(minimum, value))
+
+    def _hard_score(
+        self,
+        position: tuple[int, int],
+        alpha_box: tuple[int, int, int, int],
+    ) -> float:
+        crop_box = self._box(position)
+        transparent = self.transparent_ratio(self.image.crop(crop_box))
+        opaque_left, opaque_top, opaque_right, opaque_bottom = alpha_box
+        opaque_width = max(1, opaque_right - opaque_left)
+        opaque_height = max(1, opaque_bottom - opaque_top)
+        core_box = (
+            round(opaque_left + opaque_width * 0.20),
+            round(opaque_top + opaque_height * 0.08),
+            round(opaque_left + opaque_width * 0.80),
+            round(opaque_top + opaque_height * 0.62),
+        )
+        core_overlap = self._intersection_ratio(crop_box, core_box)
+        center_x = position[0] + self.size[0] / 2
+        center_y = position[1] + self.size[1] / 2
+        normalized_x = (center_x - opaque_left) / opaque_width
+        normalized_y = (center_y - opaque_top) / opaque_height
+        distance_from_core = (
+            (normalized_x - 0.5) ** 2 + (normalized_y - 0.35) ** 2
+        ) ** 0.5
+        invalid_penalty = max(0.0, transparent - self.max_transparent_ratio) * 12
+        return (
+            invalid_penalty
+            + transparent * 0.35
+            + core_overlap * 140
+            - distance_from_core * 24
+        )
+
+    def _hard_positions(
+        self,
+        *,
+        min_x: int,
+        min_y: int,
+        max_x: int,
+        max_y: int,
+        alpha_box: tuple[int, int, int, int],
+    ) -> list[tuple[int, int]]:
+        opaque_left, opaque_top, opaque_right, opaque_bottom = alpha_box
+        opaque_width = max(1, opaque_right - opaque_left)
+        opaque_height = max(1, opaque_bottom - opaque_top)
+        positions: list[tuple[int, int]] = []
+        for anchor_x, anchor_y in self.HARD_ANCHORS:
+            positions.append(
+                (
+                    self._clamp(
+                        round(
+                            opaque_left
+                            + opaque_width * anchor_x
+                            - self.size[0] / 2
+                        ),
+                        min_x,
+                        max_x,
+                    ),
+                    self._clamp(
+                        round(
+                            opaque_top
+                            + opaque_height * anchor_y
+                            - self.size[1] / 2
+                        ),
+                        min_y,
+                        max_y,
+                    ),
+                )
+            )
+        for _ in range(64):
+            positions.append(
+                (
+                    self.rng.randint(min_x, max_x) if max_x > min_x else min_x,
+                    self.rng.randint(min_y, max_y) if max_y > min_y else min_y,
+                )
+            )
+        return positions
+
     def _choose_position(self) -> list[int]:
         max_x = max(0, self.image.width - self.size[0])
         max_y = max(0, self.image.height - self.size[1])
@@ -79,6 +205,19 @@ class ImageCropper:
         min_y = max(0, opaque_top - self.size[1] + 1)
         candidate_max_x = min(max_x, max(min_x, opaque_right - 1))
         candidate_max_y = min(max_y, max(min_y, opaque_bottom - 1))
+        if self.difficulty == "hard":
+            positions = self._hard_positions(
+                min_x=min_x,
+                min_y=min_y,
+                max_x=candidate_max_x,
+                max_y=candidate_max_y,
+                alpha_box=alpha_box,
+            )
+            best_position = min(
+                positions,
+                key=lambda position: self._hard_score(position, alpha_box),
+            )
+            return [best_position[0], best_position[1]]
         best_position = (0, 0)
         best_ratio = 101.0
         for _ in range(32):
@@ -101,7 +240,11 @@ class ImageCropper:
     def expand(self, pixels: int | None = None) -> bool:
         if self.size[0] >= self.image.width and self.size[1] >= self.image.height:
             return False
-        amount = pixels if pixels is not None else max(1, int(self.image.width * 0.2))
+        amount = (
+            pixels
+            if pixels is not None
+            else max(1, int(self.image.width * self.expand_ratio))
+        )
         grow_x = min(amount, self.image.width - self.size[0])
         grow_y = min(amount, self.image.height - self.size[1])
         new_width = self.size[0] + grow_x
