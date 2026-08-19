@@ -696,6 +696,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         now = int(
             datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
         )
+        await self.service.ensure_recurring_events(now)
         observations = parse_prts_yellow_shop_rotations(
             wikitext=YELLOW_SHOP_POOL_WIKITEXT,
             revision="191",

@@ -585,7 +585,24 @@ class CatalogTests(unittest.TestCase):
                     "profession": "SNIPER",
                     "subProfessionId": "fastshot",
                     "rarity": "TIER_6",
-                    "skills": [{"skillId": "skchr_test_1"}],
+                    "skills": [
+                        {"skillId": "skchr_test_1"},
+                        {"skillId": "skchr_generic_alpha"},
+                        {"skillId": "skchr_generic_beta"},
+                        {"skillId": "skchr_generic_gamma"},
+                        {"skillId": "skchr_generic_heal"},
+                        {"skillId": "skchr_heal_mode"},
+                    ],
+                },
+                "char_002_reserve": {
+                    "name": "预备干员-近战",
+                    "profession": "WARRIOR",
+                    "skills": [],
+                },
+                "char_003_pact": {
+                    "name": "盟约测试干员",
+                    "profession": "SUPPORT",
+                    "skills": [],
                 },
                 "token_001": {
                     "name": "召唤物",
@@ -596,7 +613,22 @@ class CatalogTests(unittest.TestCase):
             "skill": {
                 "skchr_test_1": {
                     "levels": [{"name": "测试技能"}],
-                }
+                },
+                "skchr_generic_alpha": {
+                    "levels": [{"name": "攻击力强化·α型"}],
+                },
+                "skchr_generic_beta": {
+                    "levels": [{"name": "强力击·β型"}],
+                },
+                "skchr_generic_gamma": {
+                    "levels": [{"name": "战术咏唱·γ型"}],
+                },
+                "skchr_generic_heal": {
+                    "levels": [{"name": "急救"}],
+                },
+                "skchr_heal_mode": {
+                    "levels": [{"name": "急救模式"}],
+                },
             },
             "skin": {
                 "charSkins": {
@@ -612,6 +644,8 @@ class CatalogTests(unittest.TestCase):
 
         self.assertFalse(catalog.ready)
         self.assertEqual(len(catalog.source_operators), 1)
+        self.assertIsNone(catalog.resolve("预备干员-近战"))
+        self.assertIsNone(catalog.resolve("盟约测试干员"))
         item = catalog.resolve(" 测试干员 ")
         self.assertIsNotNone(item)
         assert item is not None
@@ -620,6 +654,10 @@ class CatalogTests(unittest.TestCase):
         self.assertIn(
             "/skills/skill_icon_skchr_test_1.png",
             item.skills[0].icon_url,
+        )
+        self.assertEqual(
+            [skill.name for skill in item.skills],
+            ["测试技能", "急救模式"],
         )
         asyncio.run(client.aclose())
 

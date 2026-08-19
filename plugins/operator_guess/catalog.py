@@ -42,10 +42,18 @@ PROFESSION_LABELS = {
 }
 
 GENERIC_SKILL_NAMES = {"α型", "β型", "γ型", "急救"}
+EXCLUDED_OPERATOR_NAME_PARTS = ("预备干员", "盟约")
 QUESTION_CANDIDATE_LIMIT = 20
 QUESTION_PREPARE_CONCURRENCY = 4
 ASSET_INVENTORY_VERSION = 2
 SUPPORTED_ASSET_INVENTORY_VERSIONS = {1, ASSET_INVENTORY_VERSION}
+
+
+def _is_generic_skill_name(name: str) -> bool:
+    return any(
+        name == generic_name or name.endswith(f"·{generic_name}")
+        for generic_name in GENERIC_SKILL_NAMES
+    )
 
 BUILTIN_OPERATOR_ALIASES: dict[str, tuple[str, ...]] = {
     "阿米娅": ("阿米驴", "兔兔"),
@@ -327,7 +335,9 @@ class OperatorCatalog:
             if profession_code not in PROFESSION_LABELS:
                 continue
             name = str(row.get("name", "")).strip()
-            if not name or "预备干员" in name:
+            if not name or any(
+                part in name for part in EXCLUDED_OPERATOR_NAME_PARTS
+            ):
                 continue
             fallback_id = f"{operator_id}_1"
             fallback_url = (
@@ -348,7 +358,7 @@ class OperatorCatalog:
                 levels = skill_row.get("levels") or ()
                 first_level = levels[0] if levels and isinstance(levels[0], dict) else {}
                 skill_name = str(first_level.get("name") or skill_row.get("name") or "").strip()
-                if not skill_name or skill_name in GENERIC_SKILL_NAMES:
+                if not skill_name or _is_generic_skill_name(skill_name):
                     continue
                 icon_id = str(
                     skill_row.get("iconId") or f"skill_icon_{skill_id}"
