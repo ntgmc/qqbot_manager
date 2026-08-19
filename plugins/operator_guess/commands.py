@@ -15,6 +15,30 @@ from .runtime import get_service, plugin_config
 
 
 QUERY_COMMANDS = {"猜干员排行", "猜干员积分", "猜干员状态"}
+ALIAS_COMMAND = "猜干员别名"
+ALIAS_ACTIONS = ("查看", "添加", "设置", "删除")
+ALIAS_USAGE = (
+    "用法：@Bot 猜干员别名 查看 <干员名>｜"
+    "添加/设置 <干员名> <别名>｜删除 <别名>"
+)
+
+
+def _parse_alias_command(text: str) -> tuple[str, tuple[str, ...]] | None:
+    normalized = text.strip()
+    if normalized == ALIAS_COMMAND:
+        return "", ()
+    if not normalized.startswith(ALIAS_COMMAND):
+        return None
+    tail = normalized[len(ALIAS_COMMAND) :]
+    stripped = tail.strip()
+    for action in ALIAS_ACTIONS:
+        if stripped == action:
+            return action, ()
+        if stripped.startswith(action):
+            remainder = stripped[len(action) :]
+            if remainder[:1].isspace():
+                return action, tuple(remainder.split())
+    return None
 
 
 def _segment_user_id(segment: object) -> int | None:
@@ -56,6 +80,8 @@ def _recognized_command(text: str) -> str | None:
     normalized = text.strip()
     if normalized in QUERY_COMMANDS:
         return normalized
+    if _parse_alias_command(normalized) is not None:
+        return normalized
     command = "猜干员"
     if normalized == command:
         return normalized
@@ -82,9 +108,16 @@ async def guess_rule(bot: Bot, event: MessageEvent, state: T_State) -> bool:
     ):
         return False
     service = get_service()
+    command = _recognized_command(event.get_plaintext())
+    if (
+        command is not None
+        and _parse_alias_command(command) is not None
+        and _mentions_bot(bot, event)
+    ):
+        state["operator_guess_command"] = command
+        return True
     if service is not None and service.is_engaged(group_id):
         return True
-    command = _recognized_command(event.get_plaintext())
     if command is None or not _mentions_bot(bot, event):
         return False
     state["operator_guess_command"] = command
@@ -125,6 +158,61 @@ async def _can_end_game(
     return True
 
 
+async def _handle_alias_command(
+    bot: Bot,
+    event: GroupMessageEvent,
+    group_id: int,
+    command: str,
+) -> str:
+    service = get_service()
+    if service is None:
+        return "猜干员服务正在启动，请稍后再试。"
+    parsed = _parse_alias_command(command)
+    if parsed is None:
+        return ALIAS_USAGE
+    action, arguments = parsed
+    if action == "查看" and len(arguments) == 1:
+        return service.operator_alias_text(group_id, arguments[0])
+    if action not in {"添加", "设置", "删除"}:
+        return ALIAS_USAGE
+    expected = 2 if action in {"添加", "设置"} else 1
+    if len(arguments) != expected:
+        return ALIAS_USAGE
+    try:
+        await permissions.require_role(
+            bot,
+            user_id=int(event.get_user_id()),
+            minimum_role="admin",
+            group_id=group_id,
+        )
+    except PermissionDenied as error:
+        return str(error)
+    except Exception:
+        logger.exception(
+            "猜干员别名权限检查失败：group_id={}, user_id={}",
+            group_id,
+            event.get_user_id(),
+        )
+        return "暂时无法确认你的群权限，请稍后再试。"
+    try:
+        if action in {"添加", "设置"}:
+            return await service.add_operator_alias(
+                group_id,
+                arguments[0],
+                arguments[1],
+                int(event.get_user_id()),
+            )
+        return await service.delete_operator_alias(group_id, arguments[0])
+    except Exception:
+        logger.exception(
+            "猜干员别名更新失败：group_id={}, user_id={}, action={}",
+            group_id,
+            event.get_user_id(),
+            action,
+        )
+        return "猜干员别名更新失败，请稍后再试。"
+
+
 @operator_guess.handle()
 async def handle_operator_guess(
     bot: Bot,
@@ -137,6 +225,12 @@ async def handle_operator_guess(
     group_id = int(event.data.peer_id)
     if not await response_blocks.allows_response(bot, event):
         return
+
+    command = str(state.get("operator_guess_command") or "")
+    if _parse_alias_command(command) is not None:
+        await operator_guess.finish(
+            await _handle_alias_command(bot, event, group_id, command)
+        )
 
     if service.is_active(group_id):
         text = event.get_plaintext()
@@ -173,7 +267,6 @@ async def handle_operator_guess(
             await operator_guess.finish(response)
         return
 
-    command = str(state.get("operator_guess_command") or "")
     if command == "猜干员排行":
         await operator_guess.finish(await service.leaderboard_text(group_id))
     if command == "猜干员积分":

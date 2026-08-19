@@ -237,7 +237,7 @@ OPERATOR_GUESS_DATABASE_PATH=data/operator_guess.sqlite3
 OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
 ```
 
-默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。首次启动会在后台缓存全部干员立绘（包括皮肤）和技能图标，并记录已确认缺失的上游资源；已有的单立绘缓存会继续复用，只补齐缺少的皮肤。缓存完成后，出题和重启校验只读取本地资源。完整规则、并发处理与缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
+默认按自然月切换赛季，以独立 SQLite 数据库保存对局、积分和按群自定义干员别名。答题支持部分内置社区别名，管理及以上权限可维护本群自定义别名；别名目前只影响猜干员答案匹配。首次启动会在后台缓存全部干员立绘（包括皮肤）和技能图标，并记录已确认缺失的上游资源；已有的单立绘缓存会继续复用，只补齐缺少的皮肤。缓存完成后，出题和重启校验只读取本地资源。完整规则、并发处理与缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
 
 ## 命令概览
 
@@ -303,9 +303,12 @@ Bot 会转发来源群、召唤者、时间、触发词、说明和消息序号�
 @Bot 猜干员排行
 @Bot 猜干员积分
 @Bot 猜干员状态
+@Bot 猜干员别名 查看 能天使
+@Bot 猜干员别名 添加 能天使 苹果派
+@Bot 猜干员别名 删除 苹果派
 ```
 
-发起游戏需要管理及以上权限；游戏开始后所有群成员均可直接作答。
+发起游戏和增删自定义别名需要管理及以上权限；游戏开始后所有群成员均可直接使用正式名或别名作答。
 
 ## 数据、任务与审计
 
@@ -317,7 +320,7 @@ Bot 会转发来源群、召唤者、时间、触发词、说明和消息序号�
 
 PRTS 插件使用独立的 `data/prts_difficulty.sqlite3` 保存作业快照、详情缓存和刷新进度。
 
-猜干员插件使用独立的 `data/operator_guess.sqlite3` 保存赛季、幂等对局记录和群内积分，并在 `data/operator_guess_cache/` 保存游戏数据快照与完整的本地出题资源池。
+猜干员插件使用独立的 `data/operator_guess.sqlite3` 保存赛季、幂等对局记录、群内积分和按群自定义干员别名，并在 `data/operator_guess_cache/` 保存游戏数据快照与完整的本地出题资源池。
 
 后台任务包括消息保留清理、锁群到期处理、成员扫描、自动清理和 PRTS 数据刷新。持久化任务在进程重启后根据数据库状态继续处理。
 

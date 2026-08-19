@@ -28,8 +28,14 @@ nonebot.init(
 )
 
 from plugins.manager_suite.interaction import PermissionDenied
-from plugins.operator_guess.catalog import CatalogError, OperatorCatalog
+from plugins.operator_guess.catalog import (
+    CatalogError,
+    OperatorCatalog,
+    normalize_answer,
+)
 from plugins.operator_guess.commands import (
+    _handle_alias_command,
+    _parse_alias_command,
     _recognized_command,
     guess_rule,
     handle_operator_guess,
@@ -45,6 +51,7 @@ from plugins.operator_guess.media import (
 )
 from plugins.operator_guess.models import (
     OperatorInfo,
+    OperatorAlias,
     PlayerScore,
     PreparedQuestion,
     SeasonIdentity,
@@ -86,15 +93,55 @@ def operator(
 class FakeCatalog:
     def __init__(self, operators: list[OperatorInfo]) -> None:
         self.operators = tuple(operators)
-        self.answer_map = {item.name: item for item in operators}
+        self.source_operators = self.operators
+        self.canonical_map = {
+            normalize_answer(item.name): item for item in operators
+        }
+        self.operator_id_map = {item.operator_id: item for item in operators}
+        self.answer_map = dict(self.canonical_map)
+        self.custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
         self.ready = True
         self.last_error = ""
         import random
 
         self.rng = random.Random(1)
 
-    def resolve(self, text: str) -> OperatorInfo | None:
-        return self.answer_map.get(text.strip())
+    def resolve(self, text: str, group_id: int | None = None) -> OperatorInfo | None:
+        answer = self.answer_map.get(normalize_answer(text))
+        if answer is not None or group_id is None:
+            return answer
+        alias = self.custom_alias(group_id, text)
+        return self.operator_id_map.get(alias.operator_id) if alias else None
+
+    def operator_by_name(self, text: str) -> OperatorInfo | None:
+        return self.canonical_map.get(normalize_answer(text))
+
+    def builtin_alias_owner(self, text: str) -> OperatorInfo | None:
+        return None
+
+    def custom_alias(self, group_id: int, text: str) -> OperatorAlias | None:
+        return self.custom_aliases.get(group_id, {}).get(normalize_answer(text))
+
+    @staticmethod
+    def builtin_aliases_for(operator: OperatorInfo) -> tuple[str, ...]:
+        return ()
+
+    def custom_aliases_for(
+        self,
+        group_id: int,
+        operator: OperatorInfo,
+    ) -> tuple[str, ...]:
+        return tuple(
+            alias.alias
+            for alias in self.custom_aliases.get(group_id, {}).values()
+            if alias.operator_id == operator.operator_id
+        )
+
+    def apply_custom_aliases(self, aliases: list[OperatorAlias]) -> None:
+        custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
+        for alias in aliases:
+            custom_aliases.setdefault(alias.group_id, {})[alias.alias_key] = alias
+        self.custom_aliases = custom_aliases
 
     def status_text(self) -> str:
         return "测试资源状态"
@@ -138,10 +185,113 @@ class CommandParsingTests(unittest.TestCase):
         self.assertIsNone(_recognized_command("猜干员排行榜"))
         self.assertIsNone(_recognized_command("猜干员立绘马上开始"))
 
+    def test_alias_command_accepts_spaced_and_compact_forms(self) -> None:
+        expected = ("添加", ("能天使", "苹果派"))
+        self.assertEqual(
+            _parse_alias_command("猜干员别名 添加 能天使 苹果派"),
+            expected,
+        )
+        self.assertEqual(
+            _parse_alias_command("猜干员别名添加 能天使 苹果派"),
+            expected,
+        )
+        self.assertEqual(
+            _parse_alias_command("猜干员别名设置 能天使 苹果派"),
+            ("设置", ("能天使", "苹果派")),
+        )
+
+    def test_alias_command_rejects_ambiguous_longer_text(self) -> None:
+        self.assertIsNone(_recognized_command("猜干员别名排行榜"))
+        self.assertIsNone(_recognized_command("猜干员别名添加能天使 苹果派"))
+
+
+class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_alias_view_does_not_require_admin(self) -> None:
+        service = SimpleNamespace(
+            operator_alias_text=lambda group_id, name: f"查看 {group_id} {name}",
+        )
+        event = ActiveMessageRoutingTests.event("猜干员别名 查看 能天使")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(),
+        ) as require_role:
+            response = await _handle_alias_command(
+                SimpleNamespace(),
+                event,
+                123,
+                "猜干员别名 查看 能天使",
+            )
+
+        self.assertEqual(response, "查看 123 能天使")
+        require_role.assert_not_awaited()
+
+    async def test_alias_add_requires_admin(self) -> None:
+        service = SimpleNamespace(add_operator_alias=AsyncMock())
+        event = ActiveMessageRoutingTests.event("猜干员别名 添加 能天使 苹果派")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(side_effect=PermissionDenied("此命令需要管理权限。")),
+        ):
+            response = await _handle_alias_command(
+                SimpleNamespace(),
+                event,
+                123,
+                "猜干员别名 添加 能天使 苹果派",
+            )
+
+        self.assertEqual(response, "此命令需要管理权限。")
+        service.add_operator_alias.assert_not_awaited()
+
+    async def test_alias_add_uses_actor_and_group_permission(self) -> None:
+        service = SimpleNamespace(
+            add_operator_alias=AsyncMock(return_value="已添加"),
+        )
+        event = ActiveMessageRoutingTests.event("猜干员别名添加 能天使 苹果派")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.permissions.require_role",
+            AsyncMock(return_value="admin"),
+        ) as require_role:
+            response = await _handle_alias_command(
+                SimpleNamespace(),
+                event,
+                123,
+                "猜干员别名添加 能天使 苹果派",
+            )
+
+        self.assertEqual(response, "已添加")
+        require_role.assert_awaited_once_with(
+            unittest.mock.ANY,
+            user_id=789,
+            minimum_role="admin",
+            group_id=123,
+        )
+        service.add_operator_alias.assert_awaited_once_with(
+            123,
+            "能天使",
+            "苹果派",
+            789,
+        )
+
 
 class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
-    def event(text: str = "夏栎") -> GroupMessageEvent:
+    def event(
+        text: str = "夏栎",
+        *,
+        mention_bot: bool = False,
+    ) -> GroupMessageEvent:
+        segments = [MessageSegment.text(text).dump()]
+        if mention_bot:
+            segments.insert(0, MessageSegment.mention(9_999).dump())
         return GroupMessageEvent.model_validate(
             {
                 "type": "message_receive",
@@ -153,7 +303,7 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
                     "message_seq": 456,
                     "sender_id": 789,
                     "time": 100,
-                    "segments": [MessageSegment.text(text).dump()],
+                    "segments": segments,
                 },
             }
         )
@@ -174,6 +324,29 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
             matched = await guess_rule(bot, self.event(), {})
 
         self.assertTrue(matched)
+
+    async def test_active_game_routes_mentioned_alias_command_as_command(self) -> None:
+        event = self.event("猜干员别名 查看 能天使", mention_bot=True)
+        state: dict[str, object] = {}
+        service = SimpleNamespace(is_engaged=lambda group_id: group_id == 123)
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
+            True,
+        ), patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_group_ids",
+            {123},
+        ), patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ):
+            matched = await guess_rule(bot, event, state)
+
+        self.assertTrue(matched)
+        self.assertEqual(
+            state["operator_guess_command"],
+            "猜干员别名 查看 能天使",
+        )
 
     async def test_active_game_handler_enqueues_plain_operator_name(self) -> None:
         service = SimpleNamespace(
@@ -309,6 +482,35 @@ class CatalogTests(unittest.TestCase):
             "/skills/skill_icon_skchr_test_1.png",
             item.skills[0].icon_url,
         )
+        asyncio.run(client.aclose())
+
+    def test_builtin_and_custom_aliases_resolve_to_operator(self) -> None:
+        client = httpx.AsyncClient()
+        catalog = OperatorCatalog(Config(), client, SimpleNamespace())
+        exusiai = operator("char_exusiai", "能天使")
+        catalog.source_operators = (exusiai,)
+        catalog.operators = catalog.source_operators
+        catalog._rebuild_answer_map()
+
+        self.assertIs(catalog.resolve("阿能"), exusiai)
+        self.assertIsNone(catalog.operator_by_name("阿能"))
+
+        catalog.apply_custom_aliases(
+            [
+                OperatorAlias(
+                    group_id=100,
+                    alias="苹果派",
+                    alias_key=normalize_answer("苹果派"),
+                    operator_id=exusiai.operator_id,
+                    operator_name=exusiai.name,
+                    updated_by=123,
+                )
+            ]
+        )
+
+        self.assertIs(catalog.resolve(" 苹 果 派 ", 100), exusiai)
+        self.assertIsNone(catalog.resolve("苹果派", 200))
+        self.assertEqual(catalog.aliases_for(100, exusiai), ("阿能", "苹果派"))
         asyncio.run(client.aclose())
 
 
@@ -698,6 +900,31 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows[0].games, 1)
             self.assertEqual(rows[0].wins, 1)
 
+    async def test_operator_alias_crud_persists_normalized_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = GuessDatabase(Path(directory) / "guess.sqlite3")
+            await database.initialize()
+            await database.set_operator_alias(
+                group_id=100,
+                alias="苹果派",
+                alias_key=normalize_answer("苹果派"),
+                operator_id="char_exusiai",
+                operator_name="能天使",
+                updated_by=123,
+            )
+
+            aliases = await database.list_operator_aliases()
+
+            self.assertEqual(len(aliases), 1)
+            self.assertEqual(aliases[0].group_id, 100)
+            self.assertEqual(aliases[0].alias, "苹果派")
+            self.assertEqual(aliases[0].operator_name, "能天使")
+            self.assertEqual(aliases[0].updated_by, 123)
+            self.assertTrue(
+                await database.delete_operator_alias(100, normalize_answer("苹果派"))
+            )
+            self.assertEqual(await database.list_operator_aliases(), [])
+
 
 class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
@@ -752,6 +979,49 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         rows = await self.database.leaderboard("2026-08", 100)
         self.assertEqual([row.user_id for row in rows], [1])
         self.bot.send_group_message.assert_awaited_once()
+
+    async def test_custom_alias_is_immediately_used_for_answer_matching(self) -> None:
+        response = await self.service.add_operator_alias(
+            100, "能天使", "苹果派", 999
+        )
+        session = self.session()
+
+        keep_running = await self.service._handle_batch(
+            self.bot,
+            session,
+            [GameInput(10, 1000, 1, "甲", "苹果派")],
+        )
+
+        self.assertIn("已将 苹果派 设为 能天使", response)
+        self.assertFalse(keep_running)
+        self.assertEqual(set(session.players), {1})
+        aliases = await self.database.list_operator_aliases()
+        self.assertEqual([item.alias for item in aliases], ["苹果派"])
+
+    async def test_delete_custom_alias_removes_answer_match(self) -> None:
+        await self.service.add_operator_alias(100, "能天使", "苹果派", 999)
+
+        response = await self.service.delete_operator_alias(100, "苹果派")
+
+        self.assertIn("已删除 能天使", response)
+        self.assertIsNone(self.catalog.resolve("苹果派", 100))
+        self.assertEqual(await self.database.list_operator_aliases(), [])
+
+    async def test_alias_rejects_formal_name_reserved_word_and_conflict(self) -> None:
+        formal = await self.service.add_operator_alias(
+            100, "能天使", "推进之王", 999
+        )
+        reserved = await self.service.add_operator_alias(
+            100, "能天使", "提示", 999
+        )
+        await self.service.add_operator_alias(100, "能天使", "苹果派", 999)
+        conflict = await self.service.add_operator_alias(
+            100, "推进之王", "苹果派", 999
+        )
+
+        self.assertIn("正式干员名", formal)
+        self.assertIn("操作词", reserved)
+        self.assertIn("已是 能天使", conflict)
 
     async def test_same_name_operator_form_is_accepted(self) -> None:
         alternate = operator("char_answer_alt", "能天使")

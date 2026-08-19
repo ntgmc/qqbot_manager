@@ -29,6 +29,7 @@ def get_service() -> GuessGameService | None:
 async def _initialize_catalog(catalog: OperatorCatalog) -> None:
     try:
         await catalog.initialize()
+        catalog.apply_custom_aliases(await database.list_operator_aliases())
     except Exception as error:
         catalog.ready = False
         catalog.last_error = f"资源初始化异常：{type(error).__name__}"

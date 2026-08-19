@@ -64,3 +64,12 @@ class LeaderboardEntry:
     wins: int
     max_combo: int
 
+
+@dataclass(frozen=True, slots=True)
+class OperatorAlias:
+    group_id: int
+    alias: str
+    alias_key: str
+    operator_id: str
+    operator_name: str
+    updated_by: int

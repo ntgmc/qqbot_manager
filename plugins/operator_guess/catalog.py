@@ -20,7 +20,13 @@ from .media import (
     MediaStorageError,
     PermanentMediaError,
 )
-from .models import GuessMode, OperatorInfo, PreparedQuestion, SkillInfo
+from .models import (
+    GuessMode,
+    OperatorAlias,
+    OperatorInfo,
+    PreparedQuestion,
+    SkillInfo,
+)
 
 
 PROFESSION_LABELS = {
@@ -39,6 +45,38 @@ QUESTION_CANDIDATE_LIMIT = 20
 QUESTION_PREPARE_CONCURRENCY = 4
 ASSET_INVENTORY_VERSION = 2
 SUPPORTED_ASSET_INVENTORY_VERSIONS = {1, ASSET_INVENTORY_VERSION}
+
+BUILTIN_OPERATOR_ALIASES: dict[str, tuple[str, ...]] = {
+    "阿米娅": ("阿米驴", "兔兔"),
+    "能天使": ("阿能",),
+    "推进之王": ("推王",),
+    "银灰": ("银老板",),
+    "艾雅法拉": ("小羊",),
+    "伊芙利特": ("小火龙",),
+    "塞雷娅": ("塞妈",),
+    "史尔特尔": ("42姐", "42"),
+    "棘刺": ("大刺刺",),
+    "山": ("山哥",),
+    "泥岩": ("泥宝",),
+    "凯尔希": ("老猞猁",),
+    "斯卡蒂": ("蒂蒂",),
+    "浊心斯卡蒂": ("红蒂",),
+    "假日威龙陈": ("水陈",),
+    "耀骑士临光": ("耀骑士", "耀临光"),
+    "缄默德克萨斯": ("异德",),
+    "麒麟R夜刀": ("麒麟夜刀", "异夜"),
+    "焰影苇草": ("异苇",),
+    "纯烬艾雅法拉": ("异羊",),
+    "玛恩纳": ("叔叔",),
+    "令": ("令姐",),
+    "铃兰": ("小狐狸",),
+    "安洁莉娜": ("洁哥",),
+    "陈": ("陈sir",),
+    "星熊": ("熊姐",),
+    "煌": ("大猫猫",),
+    "重岳": ("大哥",),
+    "W": ("W姐",),
+}
 
 
 class CatalogError(RuntimeError):
@@ -74,6 +112,9 @@ class OperatorCatalog:
         self.source_operators: tuple[OperatorInfo, ...] = ()
         self.operators: tuple[OperatorInfo, ...] = ()
         self.answer_map: dict[str, OperatorInfo] = {}
+        self.canonical_map: dict[str, OperatorInfo] = {}
+        self.operator_id_map: dict[str, OperatorInfo] = {}
+        self.custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
         self.ready = False
         self.last_error = ""
         self.cache_warming = False
@@ -338,10 +379,75 @@ class OperatorCatalog:
             raise CatalogError("游戏数据中没有可用干员")
         self.source_operators = tuple(operators)
         self.operators = self.source_operators
-        self.answer_map = {
+        self._rebuild_answer_map()
+        self.ready = False
+
+    def _rebuild_answer_map(self) -> None:
+        self.canonical_map = {
             normalize_answer(item.name): item for item in self.source_operators
         }
-        self.ready = False
+        self.operator_id_map = {
+            item.operator_id: item for item in self.source_operators
+        }
+        answer_map = dict(self.canonical_map)
+        for operator in self.source_operators:
+            for alias in BUILTIN_OPERATOR_ALIASES.get(operator.name, ()):
+                answer_map.setdefault(normalize_answer(alias), operator)
+        self.answer_map = answer_map
+
+    def apply_custom_aliases(
+        self,
+        aliases: tuple[OperatorAlias, ...] | list[OperatorAlias],
+    ) -> None:
+        custom_aliases: dict[int, dict[str, OperatorAlias]] = {}
+        for alias in aliases:
+            custom_aliases.setdefault(alias.group_id, {})[alias.alias_key] = alias
+        self.custom_aliases = custom_aliases
+
+    def operator_by_name(self, text: str) -> OperatorInfo | None:
+        return self.canonical_map.get(normalize_answer(text))
+
+    def aliases_for(
+        self,
+        group_id: int,
+        operator: OperatorInfo,
+    ) -> tuple[str, ...]:
+        return tuple(
+            dict.fromkeys(
+                (
+                    *self.builtin_aliases_for(operator),
+                    *self.custom_aliases_for(group_id, operator),
+                )
+            )
+        )
+
+    @staticmethod
+    def builtin_aliases_for(operator: OperatorInfo) -> tuple[str, ...]:
+        return BUILTIN_OPERATOR_ALIASES.get(operator.name, ())
+
+    def custom_aliases_for(
+        self,
+        group_id: int,
+        operator: OperatorInfo,
+    ) -> tuple[str, ...]:
+        return tuple(
+            alias.alias
+            for alias in self.custom_aliases.get(group_id, {}).values()
+            if alias.operator_id == operator.operator_id
+        )
+
+    def custom_alias(self, group_id: int, text: str) -> OperatorAlias | None:
+        return self.custom_aliases.get(group_id, {}).get(normalize_answer(text))
+
+    def builtin_alias_owner(self, text: str) -> OperatorInfo | None:
+        alias_key = normalize_answer(text)
+        for operator in self.source_operators:
+            if alias_key in {
+                normalize_answer(alias)
+                for alias in BUILTIN_OPERATOR_ALIASES.get(operator.name, ())
+            }:
+                return operator
+        return None
 
     async def _cache_portrait(
         self,
@@ -454,9 +560,7 @@ class OperatorCatalog:
                 )
             )
         self.operators = tuple(operators)
-        self.answer_map = {
-            normalize_answer(item.name): item for item in self.source_operators
-        }
+        self._rebuild_answer_map()
         return portrait_inventory
 
     async def preload_assets(self) -> None:
@@ -573,8 +677,15 @@ class OperatorCatalog:
             self.last_error = str(error)
             raise
 
-    def resolve(self, text: str) -> OperatorInfo | None:
-        return self.answer_map.get(normalize_answer(text))
+    def resolve(self, text: str, group_id: int | None = None) -> OperatorInfo | None:
+        answer_key = normalize_answer(text)
+        operator = self.answer_map.get(answer_key)
+        if operator is not None or group_id is None:
+            return operator
+        alias = self.custom_alias(group_id, text)
+        if alias is None:
+            return None
+        return self.operator_id_map.get(alias.operator_id)
 
     def status_text(self) -> str:
         if self.cache_warming:
