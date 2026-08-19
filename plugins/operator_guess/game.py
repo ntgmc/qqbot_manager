@@ -16,7 +16,7 @@ from nonebot.adapters.milky import Bot, Message, MessageSegment
 from .catalog import CatalogError, OperatorCatalog, normalize_answer
 from .config import Config
 from .database import GuessDatabase
-from .media import ImageCropper
+from .media import ImageCropper, PixelatedPortrait
 from .models import (
     GuessMode,
     OperatorAlias,
@@ -29,11 +29,13 @@ from .models import (
 MODE_LABELS: dict[GuessMode, str] = {
     "portrait": "立绘",
     "portrait_hard": "困难立绘",
+    "portrait_pixel": "像素立绘",
     "skill": "技能",
 }
 MODE_RATES: dict[GuessMode, int] = {
     "portrait": 1,
     "portrait_hard": 3,
+    "portrait_pixel": 2,
     "skill": 2,
 }
 MODE_CHOICES: dict[str, GuessMode] = {
@@ -42,6 +44,11 @@ MODE_CHOICES: dict[str, GuessMode] = {
     "困难": "portrait_hard",
     "困难立绘": "portrait_hard",
     "立绘困难": "portrait_hard",
+    "像素": "portrait_pixel",
+    "像素化": "portrait_pixel",
+    "像素立绘": "portrait_pixel",
+    "像素化立绘": "portrait_pixel",
+    "立绘像素": "portrait_pixel",
     "中级": "skill",
     "技能": "skill",
 }
@@ -160,11 +167,14 @@ class GuessGameService:
         return group_id in self.active
 
     def is_engaged(self, group_id: int) -> bool:
+        return group_id in self.active or self.pending_starter_id(group_id) is not None
+
+    def pending_starter_id(self, group_id: int) -> int | None:
         pending = self.pending.get(group_id)
         if pending is not None and pending.expires_at <= time.monotonic():
             self.pending.pop(group_id, None)
-            pending = None
-        return group_id in self.active or pending is not None
+            return None
+        return pending.starter_id if pending is not None else None
 
     def season_identity(self, now: datetime | None = None) -> SeasonIdentity:
         timezone = ZoneInfo(self.config.timezone)
@@ -339,6 +349,7 @@ class GuessGameService:
             "博士，请选择难度：\n\n"
             "【初级】立绘猜干员\n"
             "【困难】困难立绘猜干员\n"
+            "【像素】像素化立绘猜干员\n"
             "【中级】技能猜干员\n\n"
             "请回复【难度等级】开始游戏。语音和档案暂未开放。"
         )
@@ -353,6 +364,7 @@ class GuessGameService:
         group_id: int,
         text: str,
         *,
+        user_id: int,
         can_end: bool = False,
     ) -> str | None:
         normalized = text.strip()
@@ -367,8 +379,13 @@ class GuessGameService:
                 return None
             await self.cancel_pending(group_id)
             return "管理已结束猜干员游戏。"
+        if user_id != pending.starter_id:
+            return None
         if normalized in UNAVAILABLE_CHOICES:
-            return "语音和档案模式暂未开放，请选择【初级】、【困难】或【中级】。"
+            return (
+                "语音和档案模式暂未开放，请选择"
+                "【初级】、【困难】、【像素】或【中级】。"
+            )
         mode = MODE_CHOICES.get(normalized)
         if mode is None:
             await self.cancel_pending(group_id)
@@ -535,7 +552,7 @@ class GuessGameService:
     def _round_header(self, session: GameSession) -> str:
         title = (
             "立绘"
-            if session.mode in {"portrait", "portrait_hard"}
+            if session.mode in {"portrait", "portrait_hard", "portrait_pixel"}
             else MODE_LABELS[session.mode]
         )
         return (
@@ -692,6 +709,23 @@ class GuessGameService:
             return (
                 f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n图片再放大一些：",
                 cropper.crop(),
+                True,
+            )
+        if session.mode == "portrait_pixel":
+            pixelated = question.media_state
+            image = (
+                pixelated.refine()
+                if isinstance(pixelated, PixelatedPortrait)
+                else None
+            )
+            if image is None:
+                return "像素化立绘已经细化到最高等级了。", None, False
+            session.round_penalty -= 2
+            session.total_penalty -= 2
+            return (
+                f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n"
+                "像素化立绘变得更清晰了：",
+                image,
                 True,
             )
         if question.hints:

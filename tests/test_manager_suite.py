@@ -511,7 +511,7 @@ class ParserTests(unittest.TestCase):
             "admin", management_entry=False, topic="猜干员"
         )
         self.assertIn(
-            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            "@Bot 猜干员 [初级|困难|像素|中级|立绘|困难立绘|像素立绘|技能]",
             group_guess,
         )
         self.assertIn("@Bot 猜干员排行", group_guess)
@@ -530,12 +530,13 @@ class ParserTests(unittest.TestCase):
             "困难立绘积分倍率为普通立绘的 3 倍，技能为 2 倍",
             group_guess,
         )
+        self.assertIn("像素立绘从低分辨率整图开始", group_guess)
 
         member_guess = build_help_text(
             "member", management_entry=False, topic="猜干员"
         )
         self.assertNotIn(
-            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            "@Bot 猜干员 [初级|困难|像素|中级|立绘|困难立绘|像素立绘|技能]",
             member_guess,
         )
         self.assertIn("@Bot 猜干员排行", member_guess)

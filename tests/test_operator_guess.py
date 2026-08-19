@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import sqlite3
 import tempfile
@@ -55,6 +56,7 @@ from plugins.operator_guess.media import (
     ImageCropper,
     MediaError,
     MediaNotFoundError,
+    PixelatedPortrait,
 )
 from plugins.operator_guess.models import (
     OperatorInfo,
@@ -67,11 +69,28 @@ from plugins.operator_guess.models import (
 
 
 def png_bytes(*, transparent: bool = False) -> bytes:
-    import io
-
     output = io.BytesIO()
     color = (0, 0, 0, 0) if transparent else (220, 80, 40, 255)
     Image.new("RGBA", (100, 120), color).save(output, format="PNG")
+    return output.getvalue()
+
+
+def gradient_png_bytes(width: int = 128, height: int = 96) -> bytes:
+    output = io.BytesIO()
+    image = Image.new("RGBA", (width, height))
+    image.putdata(
+        [
+            (
+                x * 255 // max(1, width - 1),
+                y * 255 // max(1, height - 1),
+                (x + y) * 255 // max(1, width + height - 2),
+                255,
+            )
+            for y in range(height)
+            for x in range(width)
+        ]
+    )
+    image.save(output, format="PNG")
     return output.getvalue()
 
 
@@ -187,6 +206,15 @@ class CommandParsingTests(unittest.TestCase):
             _recognized_command("猜干员困难立绘"),
             "猜干员困难立绘",
         )
+        self.assertEqual(_recognized_command("猜干员 像素"), "猜干员 像素")
+        self.assertEqual(
+            _recognized_command("猜干员像素立绘"),
+            "猜干员像素立绘",
+        )
+        self.assertEqual(
+            _recognized_command("猜干员像素化立绘"),
+            "猜干员像素化立绘",
+        )
 
     def test_no_argument_commands_remain_exact(self) -> None:
         self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
@@ -292,6 +320,7 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
         text: str = "夏栎",
         *,
         mention_bot: bool = False,
+        sender_id: int = 789,
     ) -> GroupMessageEvent:
         segments = [MessageSegment.text(text).dump()]
         if mention_bot:
@@ -305,7 +334,7 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
                     "message_scene": "group",
                     "peer_id": 123,
                     "message_seq": 456,
-                    "sender_id": 789,
+                    "sender_id": sender_id,
                     "time": 100,
                     "segments": segments,
                 },
@@ -313,7 +342,10 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_active_game_rule_accepts_plain_answer_without_mention(self) -> None:
-        service = SimpleNamespace(is_engaged=lambda group_id: group_id == 123)
+        service = SimpleNamespace(
+            is_active=lambda group_id: group_id == 123,
+            pending_starter_id=lambda group_id: None,
+        )
         bot = SimpleNamespace(self_id="9999")
         with patch(
             "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
@@ -332,7 +364,10 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_active_game_routes_mentioned_alias_command_as_command(self) -> None:
         event = self.event("猜干员别名 查看 能天使", mention_bot=True)
         state: dict[str, object] = {}
-        service = SimpleNamespace(is_engaged=lambda group_id: group_id == 123)
+        service = SimpleNamespace(
+            is_active=lambda group_id: group_id == 123,
+            pending_starter_id=lambda group_id: None,
+        )
         bot = SimpleNamespace(self_id="9999")
         with patch(
             "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
@@ -351,6 +386,68 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
             state["operator_guess_command"],
             "猜干员别名 查看 能天使",
         )
+
+    async def test_pending_rule_accepts_only_starter_selection_message(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: False,
+            pending_starter_id=lambda group_id: 789,
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
+            True,
+        ), patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_group_ids",
+            {123},
+        ), patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ):
+            starter_matched = await guess_rule(
+                bot,
+                self.event("像素", sender_id=789),
+                {},
+            )
+            member_difficulty_matched = await guess_rule(
+                bot,
+                self.event("像素", sender_id=790),
+                {},
+            )
+            member_chat_matched = await guess_rule(
+                bot,
+                self.event("今天吃什么", sender_id=790),
+                {},
+            )
+
+        self.assertTrue(starter_matched)
+        self.assertFalse(member_difficulty_matched)
+        self.assertFalse(member_chat_matched)
+
+    async def test_pending_rule_routes_other_member_end_word_for_permission_check(
+        self,
+    ) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: False,
+            pending_starter_id=lambda group_id: 789,
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_enabled",
+            True,
+        ), patch(
+            "plugins.operator_guess.commands.plugin_config.operator_guess_group_ids",
+            {123},
+        ), patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ):
+            matched = await guess_rule(
+                bot,
+                self.event("结束", sender_id=790),
+                {},
+            )
+
+        self.assertTrue(matched)
 
     async def test_active_game_handler_enqueues_plain_operator_name(self) -> None:
         service = SimpleNamespace(
@@ -435,6 +532,34 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
             await handle_operator_guess(bot, self.event("不玩了"), {})
 
         service.choose_pending.assert_not_awaited()
+
+    async def test_pending_game_passes_sender_id_to_selection(self) -> None:
+        service = SimpleNamespace(
+            is_active=lambda group_id: False,
+            is_engaged=lambda group_id: group_id == 123,
+            choose_pending=AsyncMock(return_value=None),
+        )
+        bot = SimpleNamespace(self_id="9999")
+        with patch(
+            "plugins.operator_guess.commands.get_service",
+            return_value=service,
+        ), patch(
+            "plugins.operator_guess.commands.response_blocks.allows_response",
+            AsyncMock(return_value=True),
+        ):
+            await handle_operator_guess(
+                bot,
+                self.event("像素", sender_id=789),
+                {},
+            )
+
+        service.choose_pending.assert_awaited_once_with(
+            bot,
+            123,
+            "像素",
+            user_id=789,
+            can_end=False,
+        )
 
 
 class CatalogTests(unittest.TestCase):
@@ -533,6 +658,23 @@ class CatalogPreparationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(question.media_state, ImageCropper)
         assert isinstance(question.media_state, ImageCropper)
         self.assertEqual(question.media_state.difficulty, "hard")
+
+    async def test_pixel_portrait_uses_portrait_asset_and_pixel_state(self) -> None:
+        item = operator("char_pixel", "像素干员", skill=False)
+        catalog = OperatorCatalog(
+            Config(),
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(get_cached=AsyncMock(return_value=gradient_png_bytes())),
+        )
+        catalog.operators = (item,)
+
+        question = await catalog.prepare_question("portrait_pixel", set())
+
+        self.assertEqual(question.operator, item)
+        self.assertEqual(question.mode, "portrait_pixel")
+        self.assertIsInstance(question.media_state, PixelatedPortrait)
+        with Image.open(io.BytesIO(question.image)) as image:
+            self.assertEqual(image.size, (128, 96))
 
     async def test_slow_asset_does_not_block_available_candidate(self) -> None:
         class PredictableRng:
@@ -927,6 +1069,43 @@ class CropperTests(unittest.TestCase):
         self.assertEqual(MODE_RATES["portrait_hard"], 3)
         self.assertEqual(MODE_RATES["portrait"], 1)
 
+    def test_pixelated_portrait_refines_to_original(self) -> None:
+        pixelated = PixelatedPortrait(gradient_png_bytes())
+        initial_size = pixelated.pixel_size
+        with Image.open(io.BytesIO(pixelated.render())) as initial:
+            initial_colors = len(
+                set(initial.convert("RGBA").get_flattened_data())
+            )
+        original_colors = len(set(pixelated.image.get_flattened_data()))
+        rendered = pixelated.render()
+        sizes = [pixelated.pixel_size]
+
+        while True:
+            refined = pixelated.refine()
+            if refined is None:
+                break
+            rendered = refined
+            sizes.append(pixelated.pixel_size)
+
+        self.assertEqual(initial_size, 8)
+        self.assertEqual(sizes, sorted(set(sizes)))
+        self.assertLess(initial_colors, original_colors)
+        self.assertEqual(pixelated.pixel_size, min(pixelated.image.size))
+        with Image.open(io.BytesIO(rendered)) as final:
+            self.assertEqual(
+                list(final.convert("RGBA").get_flattened_data()),
+                list(pixelated.image.get_flattened_data()),
+            )
+        self.assertIsNone(pixelated.refine())
+
+    def test_pixel_portrait_uses_double_score_rate(self) -> None:
+        self.assertEqual(MODE_RATES["portrait_pixel"], 2)
+
+    def test_pixelated_portrait_caps_large_output_size(self) -> None:
+        pixelated = PixelatedPortrait(gradient_png_bytes(1600, 1200))
+
+        self.assertEqual(pixelated.image.size, (1024, 768))
+
 
 class DatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_game_settlement_is_idempotent(self) -> None:
@@ -1220,6 +1399,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.bot,
             100,
             "不玩了",
+            user_id=2,
         )
 
         self.assertIsNone(member_response)
@@ -1229,10 +1409,62 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.bot,
             100,
             "结束",
+            user_id=2,
             can_end=True,
         )
 
         self.assertEqual(admin_response, "管理已结束猜干员游戏。")
+        self.assertNotIn(100, self.service.pending)
+
+    async def test_pending_selection_ignores_other_member_messages(self) -> None:
+        await self.service.begin_selection(100, 1)
+
+        difficulty_response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "像素",
+            user_id=2,
+        )
+        chat_response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "今天吃什么",
+            user_id=2,
+        )
+
+        self.assertIsNone(difficulty_response)
+        self.assertIsNone(chat_response)
+        self.assertIn(100, self.service.pending)
+
+    async def test_pending_selection_starter_can_choose_difficulty(self) -> None:
+        await self.service.begin_selection(100, 1)
+
+        with patch.object(
+            self.service,
+            "start_game",
+            AsyncMock(return_value=None),
+        ) as start_game:
+            response = await self.service.choose_pending(
+                self.bot,
+                100,
+                "像素",
+                user_id=1,
+            )
+
+        self.assertIsNone(response)
+        start_game.assert_awaited_once_with(self.bot, 100, "portrait_pixel")
+
+    async def test_pending_selection_starter_invalid_text_cancels(self) -> None:
+        await self.service.begin_selection(100, 1)
+
+        response = await self.service.choose_pending(
+            self.bot,
+            100,
+            "今天吃什么",
+            user_id=1,
+        )
+
+        self.assertEqual(response, "没有识别到难度，游戏取消。")
         self.assertNotIn(100, self.service.pending)
 
     async def test_correct_result_is_sent_before_slow_next_question(self) -> None:
@@ -1340,6 +1572,39 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("这是哪位干员的立绘？", header)
         self.assertNotIn("困难立绘？", header)
+
+    def test_pixel_portrait_round_header_still_calls_it_portrait(self) -> None:
+        session = self.session()
+        session.mode = "portrait_pixel"
+
+        header = self.service._round_header(session)
+
+        self.assertIn("这是哪位干员的立绘？", header)
+        self.assertNotIn("像素立绘？", header)
+
+    def test_pixel_portrait_hint_refines_image(self) -> None:
+        session = self.session()
+        session.mode = "portrait_pixel"
+        pixelated = PixelatedPortrait(gradient_png_bytes())
+        session.question = PreparedQuestion(
+            operator=self.answer,
+            mode="portrait_pixel",
+            image=pixelated.render(),
+            media_state=pixelated,
+        )
+        before = pixelated.pixel_size
+
+        text, image, changed = self.service._apply_hint(
+            session,
+            GameInput(10, 1000, 1, "甲", "提示"),
+        )
+
+        self.assertTrue(changed)
+        self.assertIsNotNone(image)
+        self.assertGreater(pixelated.pixel_size, before)
+        self.assertIn("变得更清晰", text)
+        self.assertEqual(session.round_penalty, -2)
+        self.assertEqual(session.total_penalty, -2)
 
     def test_default_season_rolls_by_calendar_month(self) -> None:
         identity = self.service.season_identity(

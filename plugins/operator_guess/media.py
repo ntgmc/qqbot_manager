@@ -30,6 +30,20 @@ class MediaStorageError(MediaError):
     pass
 
 
+def _load_portrait_image(content: bytes) -> Image.Image:
+    try:
+        with Image.open(io.BytesIO(content)) as source:
+            source.load()
+            image = source.convert("RGBA")
+    except (OSError, UnidentifiedImageError) as error:
+        raise MediaError("立绘图片无法解析") from error
+    if image.width < 10 or image.height < 10:
+        raise MediaError("立绘图片尺寸过小")
+    if image.getchannel("A").getbbox() is None:
+        raise MediaError("立绘没有可见内容")
+    return image
+
+
 class ImageCropper:
     """Crop a useful opaque region without recursive random retries."""
 
@@ -56,16 +70,7 @@ class ImageCropper:
         difficulty: Literal["normal", "hard"] = "normal",
         max_transparent_ratio: float | None = None,
     ) -> None:
-        try:
-            with Image.open(io.BytesIO(content)) as source:
-                source.load()
-                self.image = source.convert("RGBA")
-        except (OSError, UnidentifiedImageError) as error:
-            raise MediaError("立绘图片无法解析") from error
-        if self.image.width < 10 or self.image.height < 10:
-            raise MediaError("立绘图片尺寸过小")
-        if self.image.getchannel("A").getbbox() is None:
-            raise MediaError("立绘没有可见内容")
+        self.image = _load_portrait_image(content)
         self.rng = rng or random.Random()
         if difficulty not in {"normal", "hard"}:
             raise ValueError(f"未知立绘裁剪难度：{difficulty}")
@@ -266,6 +271,54 @@ class ImageCropper:
         output = io.BytesIO()
         self.image.crop(self._box()).save(output, format="PNG", optimize=True)
         return output.getvalue()
+
+
+class PixelatedPortrait:
+    """Render a full portrait at progressively finer pixel resolutions."""
+
+    LEVEL_DIVISORS = (64, 32, 16, 8, 4, 2, 1)
+    MAX_OUTPUT_EDGE = 1024
+
+    def __init__(self, content: bytes) -> None:
+        self.image = _load_portrait_image(content)
+        if max(self.image.size) > self.MAX_OUTPUT_EDGE:
+            self.image.thumbnail(
+                (self.MAX_OUTPUT_EDGE, self.MAX_OUTPUT_EDGE),
+                Image.Resampling.LANCZOS,
+            )
+        short_edge = min(self.image.size)
+        self.levels = tuple(
+            dict.fromkeys(
+                min(short_edge, max(8, short_edge // divisor))
+                for divisor in self.LEVEL_DIVISORS
+            )
+        )
+        self.level_index = 0
+
+    @property
+    def pixel_size(self) -> int:
+        return self.levels[self.level_index]
+
+    def _render(self) -> bytes:
+        scale = self.pixel_size / min(self.image.size)
+        reduced_size = (
+            max(1, round(self.image.width * scale)),
+            max(1, round(self.image.height * scale)),
+        )
+        reduced = self.image.resize(reduced_size, Image.Resampling.BOX)
+        pixelated = reduced.resize(self.image.size, Image.Resampling.NEAREST)
+        output = io.BytesIO()
+        pixelated.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+    def render(self) -> bytes:
+        return self._render()
+
+    def refine(self) -> bytes | None:
+        if self.level_index + 1 >= len(self.levels):
+            return None
+        self.level_index += 1
+        return self._render()
 
 
 class AssetStore:

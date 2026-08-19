@@ -19,6 +19,7 @@ from .media import (
     MediaError,
     MediaStorageError,
     PermanentMediaError,
+    PixelatedPortrait,
 )
 from .models import (
     GuessMode,
@@ -720,7 +721,7 @@ class OperatorCatalog:
             if operator.operator_id not in excluded_ids
             and (
                 operator.portrait_urls
-                if mode in {"portrait", "portrait_hard"}
+                if mode in {"portrait", "portrait_hard", "portrait_pixel"}
                 else operator.skills
             )
         ]
@@ -740,9 +741,18 @@ class OperatorCatalog:
         mode: GuessMode,
         operator: OperatorInfo,
     ) -> PreparedQuestion:
-        if mode in {"portrait", "portrait_hard"}:
+        if mode in {"portrait", "portrait_hard", "portrait_pixel"}:
             url = self.rng.choice(operator.portrait_urls)
             content = await self.assets.get_cached(url)
+            if mode == "portrait_pixel":
+                pixelated = PixelatedPortrait(content)
+                return PreparedQuestion(
+                    operator=operator,
+                    mode=mode,
+                    image=pixelated.render(),
+                    media_state=pixelated,
+                    hints=self._hints(operator),
+                )
             cropper = ImageCropper(
                 content,
                 rng=self.rng,

@@ -116,8 +116,14 @@ async def guess_rule(bot: Bot, event: MessageEvent, state: T_State) -> bool:
     ):
         state["operator_guess_command"] = command
         return True
-    if service is not None and service.is_engaged(group_id):
-        return True
+    if service is not None:
+        if service.is_active(group_id):
+            return True
+        starter_id = service.pending_starter_id(group_id)
+        if starter_id is not None:
+            if int(event.get_user_id()) == starter_id:
+                return True
+            return event.get_plaintext().strip() in END_WORDS
     if command is None or not _mentions_bot(bot, event):
         return False
     state["operator_guess_command"] = command
@@ -261,6 +267,7 @@ async def handle_operator_guess(
             bot,
             group_id,
             text,
+            user_id=int(event.get_user_id()),
             can_end=can_end,
         )
         if response:
@@ -303,7 +310,8 @@ async def handle_operator_guess(
     mode = MODE_CHOICES.get(tail)
     if mode is None:
         await operator_guess.finish(
-            "用法：@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]"
+            "用法：@Bot 猜干员 "
+            "[初级|困难|像素|中级|立绘|困难立绘|像素立绘|技能]"
         )
     error = await service.start_game(bot, group_id, mode)
     if error:

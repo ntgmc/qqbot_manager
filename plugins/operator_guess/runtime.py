@@ -75,7 +75,8 @@ async def start_operator_guess() -> None:
         name="operator-guess-catalog",
     )
     logger.info(
-        "猜干员插件已启动：groups={};modes=portrait,portrait_hard,skill",
+        "猜干员插件已启动：groups={};"
+        "modes=portrait,portrait_hard,portrait_pixel,skill",
         len(plugin_config.operator_guess_group_ids),
     )
 

@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
-GuessMode = Literal["portrait", "portrait_hard", "skill"]
+GuessMode = Literal["portrait", "portrait_hard", "portrait_pixel", "skill"]
 
 
 @dataclass(frozen=True, slots=True)
