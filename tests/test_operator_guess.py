@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ nonebot.init(
     operator_guess_enabled=False,
 )
 
-from plugins.operator_guess.catalog import OperatorCatalog
+from plugins.operator_guess.catalog import CatalogError, OperatorCatalog
 from plugins.operator_guess.commands import (
     _recognized_command,
     guess_rule,
@@ -34,7 +35,12 @@ from plugins.operator_guess.commands import (
 from plugins.operator_guess.config import Config
 from plugins.operator_guess.database import GuessDatabase
 from plugins.operator_guess.game import GameInput, GameSession, GuessGameService
-from plugins.operator_guess.media import ImageCropper, MediaError
+from plugins.operator_guess.media import (
+    AssetStore,
+    ImageCropper,
+    MediaError,
+    MediaNotFoundError,
+)
 from plugins.operator_guess.models import (
     OperatorInfo,
     PlayerScore,
@@ -87,6 +93,9 @@ class FakeCatalog:
 
     def resolve(self, text: str) -> OperatorInfo | None:
         return self.answer_map.get(text.strip())
+
+    def status_text(self) -> str:
+        return "测试资源状态"
 
 
 class ConfigTests(unittest.TestCase):
@@ -208,7 +217,6 @@ class CatalogTests(unittest.TestCase):
             },
             "skill": {
                 "skchr_test_1": {
-                    "iconId": "skill_icon_skchr_test_1",
                     "levels": [{"name": "测试技能"}],
                 }
             },
@@ -224,8 +232,8 @@ class CatalogTests(unittest.TestCase):
 
         catalog._apply_snapshot(snapshot)
 
-        self.assertTrue(catalog.ready)
-        self.assertEqual(len(catalog.operators), 1)
+        self.assertFalse(catalog.ready)
+        self.assertEqual(len(catalog.source_operators), 1)
         item = catalog.resolve(" 测试干员 ")
         self.assertIsNotNone(item)
         assert item is not None
@@ -235,6 +243,251 @@ class CatalogTests(unittest.TestCase):
             item.skills[0].icon_url,
         )
         asyncio.run(client.aclose())
+
+
+class CatalogPreparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_asset_does_not_block_available_candidate(self) -> None:
+        class PredictableRng:
+            @staticmethod
+            def shuffle(items: list[object]) -> None:
+                return None
+
+            @staticmethod
+            def choice(items: tuple[str, ...] | str) -> str:
+                return items[0]
+
+            @staticmethod
+            def randint(start: int, end: int) -> int:
+                return start
+
+        slow_started = asyncio.Event()
+        slow_cancelled = asyncio.Event()
+
+        async def get_cached(url: str) -> bytes:
+            if url.endswith("slow.png"):
+                slow_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    slow_cancelled.set()
+            return png_bytes()
+
+        slow = OperatorInfo(
+            operator_id="char_slow",
+            name="慢资源",
+            rarity=6,
+            profession="狙击",
+            sub_profession="fastshot",
+            portrait_urls=("https://example.com/slow.png",),
+            skills=(),
+        )
+        available = OperatorInfo(
+            operator_id="char_available",
+            name="可用资源",
+            rarity=6,
+            profession="狙击",
+            sub_profession="fastshot",
+            portrait_urls=("https://example.com/available.png",),
+            skills=(),
+        )
+        catalog = OperatorCatalog(
+            Config(),
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(get_cached=get_cached),  # type: ignore[arg-type]
+            rng=PredictableRng(),  # type: ignore[arg-type]
+        )
+        catalog.operators = (slow, available)
+
+        question = await asyncio.wait_for(
+            catalog.prepare_question("portrait", set()),
+            timeout=1,
+        )
+
+        self.assertTrue(slow_started.is_set())
+        self.assertTrue(slow_cancelled.is_set())
+        self.assertEqual(question.operator.operator_id, "char_available")
+
+
+class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
+    class FakeAssets:
+        def __init__(self, transient_url: str | None = None) -> None:
+            self.cached: set[str] = set()
+            self.get_calls: list[str] = []
+            self.download_calls: list[str] = []
+            self.cached_reads: list[str] = []
+            self.pruned_with: set[str] | None = None
+            self.transient_url = transient_url
+            self.transient_failed = False
+
+        def is_cached(self, url: str) -> bool:
+            return url in self.cached
+
+        async def get(self, url: str) -> bytes:
+            self.get_calls.append(url)
+            if url in self.cached:
+                return png_bytes()
+            self.download_calls.append(url)
+            if url.endswith("missing.png"):
+                raise MediaNotFoundError("missing")
+            if url == self.transient_url and not self.transient_failed:
+                self.transient_failed = True
+                raise MediaError("temporary")
+            self.cached.add(url)
+            return png_bytes()
+
+        async def get_cached(self, url: str) -> bytes:
+            self.cached_reads.append(url)
+            if url not in self.cached:
+                raise AssertionError("question tried to read an uncached asset")
+            return png_bytes()
+
+        async def prune(self, keep_urls: set[str]) -> int:
+            self.pruned_with = set(keep_urls)
+            self.cached.intersection_update(keep_urls)
+            return 0
+
+    @staticmethod
+    def operators() -> tuple[OperatorInfo, ...]:
+        return (
+            OperatorInfo(
+                operator_id="char_one",
+                name="甲",
+                rarity=6,
+                profession="狙击",
+                sub_profession="fastshot",
+                portrait_urls=("https://example.com/one.png",),
+                skills=(
+                    SkillInfo("skill-one", "技能一", "https://example.com/skill-one.png"),
+                ),
+            ),
+            OperatorInfo(
+                operator_id="char_two",
+                name="乙",
+                rarity=5,
+                profession="先锋",
+                sub_profession="pioneer",
+                portrait_urls=("https://example.com/missing.png",),
+                skills=(
+                    SkillInfo("skill-two", "技能二", "https://example.com/skill-two.png"),
+                ),
+            ),
+        )
+
+    async def test_preload_retries_only_transient_and_skips_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(operator_guess_cache_directory=Path(directory))
+            assets = self.FakeAssets(
+                transient_url="https://example.com/skill-two.png"
+            )
+            catalog = OperatorCatalog(
+                config,
+                SimpleNamespace(),  # type: ignore[arg-type]
+                assets,  # type: ignore[arg-type]
+            )
+            catalog.source_operators = self.operators()
+
+            with patch("plugins.operator_guess.catalog.asyncio.sleep", AsyncMock()):
+                await catalog.preload_assets()
+
+            self.assertTrue(catalog.ready)
+            self.assertEqual(catalog.cache_total, 4)
+            self.assertEqual(catalog.cache_completed, 3)
+            self.assertEqual(catalog.cache_skipped, 1)
+            self.assertEqual(
+                Counter(assets.download_calls),
+                Counter(
+                    {
+                        "https://example.com/one.png": 1,
+                        "https://example.com/missing.png": 1,
+                        "https://example.com/skill-one.png": 1,
+                        "https://example.com/skill-two.png": 2,
+                    }
+                ),
+            )
+            self.assertEqual(
+                assets.pruned_with,
+                {
+                    "https://example.com/one.png",
+                    "https://example.com/skill-one.png",
+                    "https://example.com/skill-two.png",
+                },
+            )
+            self.assertIn("1 张立绘、2 个技能图标", catalog.status_text())
+
+            assets.get_calls.clear()
+            assets.download_calls.clear()
+            restarted = OperatorCatalog(
+                config,
+                SimpleNamespace(),  # type: ignore[arg-type]
+                assets,  # type: ignore[arg-type]
+            )
+            restarted.source_operators = self.operators()
+
+            await restarted.preload_assets()
+
+            self.assertTrue(restarted.ready)
+            self.assertEqual(restarted.cache_skipped, 1)
+            self.assertNotIn("https://example.com/missing.png", assets.get_calls)
+            self.assertEqual(assets.download_calls, [])
+
+    async def test_complete_cache_does_not_download_and_questions_read_local(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            assets = self.FakeAssets()
+            operators = self.operators()
+            assets.cached = {
+                operators[0].portrait_urls[0],
+                operators[0].skills[0].icon_url,
+                operators[1].portrait_urls[0],
+                operators[1].skills[0].icon_url,
+            }
+            catalog = OperatorCatalog(
+                Config(operator_guess_cache_directory=Path(directory)),
+                SimpleNamespace(),  # type: ignore[arg-type]
+                assets,  # type: ignore[arg-type]
+            )
+            catalog.source_operators = operators
+
+            await catalog.preload_assets()
+            question = await catalog.prepare_question("skill", set())
+
+            self.assertTrue(catalog.ready)
+            self.assertEqual(assets.download_calls, [])
+            self.assertIn(question.operator.skills[0].icon_url, assets.cached_reads)
+            self.assertTrue(set(assets.cached_reads) <= assets.cached)
+            self.assertIn("不再访问远端", catalog.status_text())
+
+
+class AssetStoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cached_read_never_uses_http_client(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = SimpleNamespace()
+            store = AssetStore(
+                Config(operator_guess_cache_directory=Path(directory)),
+                client,  # type: ignore[arg-type]
+            )
+            url = "https://example.com/image.png"
+            path = store._path_for(url)
+            path.parent.mkdir(parents=True)
+            path.write_bytes(png_bytes())
+
+            content = await store.get_cached(url)
+
+            self.assertEqual(content, png_bytes())
+
+    async def test_cache_stops_before_reserved_disk_space_is_used(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Config(
+                operator_guess_cache_directory=Path(directory),
+                operator_guess_cache_min_free_bytes=1024,
+            )
+            store = AssetStore(config, SimpleNamespace())  # type: ignore[arg-type]
+            store._download = AsyncMock(return_value=png_bytes())  # type: ignore[method-assign]
+
+            with patch(
+                "plugins.operator_guess.media.shutil.disk_usage",
+                return_value=SimpleNamespace(free=1024),
+            ), self.assertRaisesRegex(MediaError, "磁盘剩余空间不足"):
+                await store.get("https://example.com/image.png")
 
 
 class CropperTests(unittest.TestCase):
@@ -400,6 +653,30 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
             release_next_question.set()
             self.assertTrue(await asyncio.wait_for(task, timeout=1))
+
+    async def test_failed_prefetch_is_replaced_by_fresh_question(self) -> None:
+        session = self.session()
+
+        async def failed_prefetch() -> PreparedQuestion:
+            raise CatalogError("temporary failure")
+
+        session.prefetch_task = asyncio.create_task(failed_prefetch())
+        session.prefetch_started_at = asyncio.get_running_loop().time()
+        await asyncio.sleep(0)
+        fresh_question = PreparedQuestion(
+            operator=self.wrong,
+            mode="portrait",
+            image=png_bytes(),
+        )
+        self.catalog.prepare_question = AsyncMock(  # type: ignore[attr-defined]
+            return_value=fresh_question
+        )
+
+        question = await self.service._prepare_question(session)
+
+        self.assertIs(question, fresh_question)
+        self.assertIs(session.question, fresh_question)
+        self.catalog.prepare_question.assert_awaited_once()  # type: ignore[attr-defined]
 
     async def test_duplicate_message_sequence_is_not_enqueued_twice(self) -> None:
         session = self.session()

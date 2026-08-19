@@ -5,6 +5,7 @@ import json
 import random
 import time
 import unicodedata
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -12,7 +13,14 @@ from urllib.parse import quote
 import httpx
 
 from .config import Config
-from .media import AssetStore, ImageCropper, MediaError
+from .media import (
+    AssetStore,
+    ImageCropper,
+    MediaError,
+    MediaNotFoundError,
+    MediaStorageError,
+    PermanentMediaError,
+)
 from .models import GuessMode, OperatorInfo, PreparedQuestion, SkillInfo
 
 
@@ -28,6 +36,9 @@ PROFESSION_LABELS = {
 }
 
 GENERIC_SKILL_NAMES = {"α型", "β型", "γ型", "急救"}
+QUESTION_CANDIDATE_LIMIT = 20
+QUESTION_PREPARE_CONCURRENCY = 4
+ASSET_INVENTORY_VERSION = 1
 
 
 class CatalogError(RuntimeError):
@@ -60,15 +71,25 @@ class OperatorCatalog:
         self.client = client
         self.assets = assets
         self.rng = rng or random.Random()
+        self.source_operators: tuple[OperatorInfo, ...] = ()
         self.operators: tuple[OperatorInfo, ...] = ()
         self.answer_map: dict[str, OperatorInfo] = {}
         self.ready = False
         self.last_error = ""
+        self.cache_warming = False
+        self.cache_total = 0
+        self.cache_completed = 0
+        self.cache_skipped = 0
+        self.cache_retrying = 0
         self._refresh_lock = asyncio.Lock()
 
     @property
     def snapshot_path(self) -> Path:
         return self.config.operator_guess_cache_directory / "catalog_snapshot.json"
+
+    @property
+    def asset_inventory_path(self) -> Path:
+        return self.config.operator_guess_cache_directory / "asset_inventory.json"
 
     async def _request_json(self, url: str) -> Any:
         last_error: Exception | None = None
@@ -100,6 +121,62 @@ class OperatorCatalog:
         )
         temporary.replace(path)
 
+    @staticmethod
+    def _read_asset_inventory(
+        path: Path,
+    ) -> tuple[dict[str, tuple[str, ...]], set[str]]:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version") != ASSET_INVENTORY_VERSION
+        ):
+            raise CatalogError("本地资源清单格式错误")
+        raw_portraits = payload.get("skipped_portraits", {})
+        raw_skills = payload.get("skipped_skills", [])
+        if not isinstance(raw_portraits, dict) or not isinstance(raw_skills, list):
+            raise CatalogError("本地资源清单格式错误")
+        skipped_portraits: dict[str, tuple[str, ...]] = {}
+        for operator_id, urls in raw_portraits.items():
+            if (
+                not isinstance(operator_id, str)
+                or not isinstance(urls, list)
+                or not all(isinstance(url, str) for url in urls)
+            ):
+                raise CatalogError("本地资源清单格式错误")
+            skipped_portraits[operator_id] = tuple(urls)
+        if not all(isinstance(url, str) for url in raw_skills):
+            raise CatalogError("本地资源清单格式错误")
+        return skipped_portraits, set(raw_skills)
+
+    @staticmethod
+    def _write_asset_inventory(
+        path: Path,
+        portraits: dict[str, str],
+        skills: set[str],
+        skipped_portraits: dict[str, tuple[str, ...]],
+        skipped_skills: set[str],
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(
+                {
+                    "version": ASSET_INVENTORY_VERSION,
+                    "portraits": dict(sorted(portraits.items())),
+                    "skills": sorted(skills),
+                    "skipped_portraits": {
+                        operator_id: list(urls)
+                        for operator_id, urls in sorted(skipped_portraits.items())
+                    },
+                    "skipped_skills": sorted(skipped_skills),
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+
     async def initialize(self) -> None:
         path = self.snapshot_path
         cached: dict[str, Any] | None = None
@@ -120,6 +197,8 @@ class OperatorCatalog:
                 self.last_error = str(error)
                 if cached is None:
                     self.ready = False
+        if self.source_operators:
+            await self.preload_assets()
 
     async def refresh(self) -> None:
         async with self._refresh_lock:
@@ -166,13 +245,14 @@ class OperatorCatalog:
             name = str(row.get("name", "")).strip()
             if not name or "预备干员" in name:
                 continue
-            operator_portraits = tuple(dict.fromkeys(portraits.get(str(operator_id), ())))
-            if not operator_portraits:
-                fallback_id = f"{operator_id}_1"
-                operator_portraits = (
-                    f"{self.config.operator_guess_portrait_base_url}/"
-                    f"{quote(fallback_id, safe='')}.png",
-                )
+            fallback_id = f"{operator_id}_1"
+            fallback_url = (
+                f"{self.config.operator_guess_portrait_base_url}/"
+                f"{quote(fallback_id, safe='')}.png"
+            )
+            operator_portraits = tuple(
+                dict.fromkeys((fallback_url, *portraits.get(str(operator_id), ())))
+            )
             skills: list[SkillInfo] = []
             for skill_ref in row.get("skills") or ():
                 if not isinstance(skill_ref, dict):
@@ -186,7 +266,9 @@ class OperatorCatalog:
                 skill_name = str(first_level.get("name") or skill_row.get("name") or "").strip()
                 if not skill_name or skill_name in GENERIC_SKILL_NAMES:
                     continue
-                icon_id = str(skill_row.get("iconId") or skill_id).strip()
+                icon_id = str(
+                    skill_row.get("iconId") or f"skill_icon_{skill_id}"
+                ).strip()
                 if not icon_id:
                     continue
                 skills.append(
@@ -212,12 +294,260 @@ class OperatorCatalog:
             )
         if not operators:
             raise CatalogError("游戏数据中没有可用干员")
+        self.source_operators = tuple(operators)
+        self.operators = self.source_operators
+        self.answer_map = {
+            normalize_answer(item.name): item for item in self.source_operators
+        }
+        self.ready = False
+
+    async def _cache_portrait(
+        self,
+        operator: OperatorInfo,
+    ) -> tuple[str | None, bool]:
+        retryable = False
+        urls = sorted(
+            operator.portrait_urls,
+            key=lambda url: not self.assets.is_cached(url),
+        )
+        for url in urls:
+            try:
+                await self.assets.get(url)
+            except MediaStorageError:
+                raise
+            except MediaNotFoundError:
+                continue
+            except PermanentMediaError:
+                continue
+            except MediaError:
+                retryable = True
+                continue
+            return url, False
+        return None, retryable
+
+    async def _cache_skill(self, url: str) -> tuple[bool, bool]:
+        try:
+            await self.assets.get(url)
+        except MediaStorageError:
+            raise
+        except PermanentMediaError:
+            return False, False
+        except MediaError:
+            return False, True
+        return True, False
+
+    async def _cache_round(
+        self,
+        portrait_pending: dict[str, OperatorInfo],
+        skill_pending: set[str],
+    ) -> tuple[
+        dict[str, str],
+        set[str],
+        dict[str, OperatorInfo],
+        set[str],
+    ]:
+        semaphore = asyncio.Semaphore(self.config.operator_guess_asset_cache_concurrency)
+
+        async def run_portrait(
+            operator: OperatorInfo,
+        ) -> tuple[str, str, str | None, bool]:
+            async with semaphore:
+                url, retryable = await self._cache_portrait(operator)
+                return "portrait", operator.operator_id, url, retryable
+
+        async def run_skill(url: str) -> tuple[str, str, str | None, bool]:
+            async with semaphore:
+                cached, retryable = await self._cache_skill(url)
+                return "skill", url, url if cached else None, retryable
+
+        tasks = [
+            asyncio.create_task(run_portrait(operator))
+            for operator in portrait_pending.values()
+        ]
+        tasks.extend(asyncio.create_task(run_skill(url)) for url in skill_pending)
+        cached_portraits: dict[str, str] = {}
+        cached_skills: set[str] = set()
+        next_portraits: dict[str, OperatorInfo] = {}
+        next_skills: set[str] = set()
+        try:
+            for future in asyncio.as_completed(tasks):
+                kind, key, cached_url, retryable = await future
+                if cached_url is not None:
+                    self.cache_completed += 1
+                elif not retryable:
+                    self.cache_skipped += 1
+                if kind == "portrait":
+                    if cached_url is not None:
+                        cached_portraits[key] = cached_url
+                    elif retryable:
+                        operator = portrait_pending[key]
+                        next_portraits[key] = operator
+                elif cached_url is not None:
+                    cached_skills.add(cached_url)
+                elif retryable:
+                    next_skills.add(key)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return (
+            cached_portraits,
+            cached_skills,
+            next_portraits,
+            next_skills,
+        )
+
+    def _publish_cached_operators(
+        self,
+        portraits: dict[str, str],
+        skills: set[str],
+    ) -> None:
+        operators: list[OperatorInfo] = []
+        for operator in self.source_operators:
+            portrait_url = portraits.get(operator.operator_id)
+            cached_skills = tuple(
+                skill for skill in operator.skills if skill.icon_url in skills
+            )
+            if portrait_url is None and not cached_skills:
+                continue
+            operators.append(
+                replace(
+                    operator,
+                    portrait_urls=(portrait_url,) if portrait_url else (),
+                    skills=cached_skills,
+                )
+            )
         self.operators = tuple(operators)
-        self.answer_map = {normalize_answer(item.name): item for item in operators}
-        self.ready = True
+        self.answer_map = {
+            normalize_answer(item.name): item for item in self.source_operators
+        }
+
+    async def preload_assets(self) -> None:
+        self.ready = False
+        self.cache_warming = True
+        recorded_skipped_portraits: dict[str, tuple[str, ...]] = {}
+        recorded_skipped_skills: set[str] = set()
+        if self.asset_inventory_path.exists():
+            try:
+                (
+                    recorded_skipped_portraits,
+                    recorded_skipped_skills,
+                ) = await asyncio.to_thread(
+                    self._read_asset_inventory,
+                    self.asset_inventory_path,
+                )
+            except (OSError, json.JSONDecodeError, CatalogError):
+                recorded_skipped_portraits = {}
+                recorded_skipped_skills = set()
+        portraits: dict[str, str] = {}
+        portrait_pending: dict[str, OperatorInfo] = {}
+        skipped_portraits: dict[str, tuple[str, ...]] = {}
+        for operator in self.source_operators:
+            recorded_urls = recorded_skipped_portraits.get(operator.operator_id)
+            if recorded_urls is not None and set(recorded_urls) == set(
+                operator.portrait_urls
+            ):
+                skipped_portraits[operator.operator_id] = operator.portrait_urls
+            else:
+                portrait_pending[operator.operator_id] = operator
+
+        unique_skills = {
+            skill.icon_url
+            for operator in self.source_operators
+            for skill in operator.skills
+        }
+        skipped_skills = unique_skills & recorded_skipped_skills
+        skill_pending = unique_skills - skipped_skills
+        self.cache_total = len(self.source_operators) + len(unique_skills)
+        self.cache_completed = 0
+        self.cache_skipped = len(skipped_portraits) + len(skipped_skills)
+        self.cache_retrying = len(portrait_pending) + len(skill_pending)
+        cached_skills: set[str] = set()
+        try:
+            while portrait_pending or skill_pending:
+                current_portraits = portrait_pending
+                current_skills = skill_pending
+                (
+                    new_portraits,
+                    new_skills,
+                    next_portraits,
+                    next_skills,
+                ) = await self._cache_round(current_portraits, current_skills)
+                portraits.update(new_portraits)
+                cached_skills.update(new_skills)
+                for operator_id in (
+                    set(current_portraits) - set(new_portraits) - set(next_portraits)
+                ):
+                    skipped_portraits[operator_id] = current_portraits[
+                        operator_id
+                    ].portrait_urls
+                skipped_skills.update(
+                    current_skills - new_skills - next_skills
+                )
+                portrait_pending = next_portraits
+                skill_pending = next_skills
+                self.cache_retrying = len(portrait_pending) + len(skill_pending)
+                if portrait_pending or skill_pending:
+                    await asyncio.sleep(self.config.operator_guess_asset_retry_seconds)
+            self._publish_cached_operators(portraits, cached_skills)
+            self.cache_warming = False
+            self.cache_retrying = 0
+            await self.assets.prune(set(portraits.values()) | cached_skills)
+            await asyncio.to_thread(
+                self._write_asset_inventory,
+                self.asset_inventory_path,
+                portraits,
+                cached_skills,
+                skipped_portraits,
+                skipped_skills,
+            )
+            if not any(operator.portrait_urls for operator in self.operators):
+                raise CatalogError("本地没有可用立绘资源")
+            if not any(operator.skills for operator in self.operators):
+                raise CatalogError("本地没有可用技能资源")
+            self.ready = True
+            self.last_error = ""
+        except asyncio.CancelledError:
+            self.cache_warming = False
+            raise
+        except Exception as error:
+            self.cache_warming = False
+            self.ready = False
+            self.last_error = str(error)
+            raise
 
     def resolve(self, text: str) -> OperatorInfo | None:
         return self.answer_map.get(normalize_answer(text))
+
+    def status_text(self) -> str:
+        if self.cache_warming:
+            processed = self.cache_completed + self.cache_skipped
+            retry_text = (
+                f"，剩余 {self.cache_retrying} 项"
+                if self.cache_retrying
+                else ""
+            )
+            return (
+                f"猜干员本地资源缓存中：已处理 {processed}/{self.cache_total} 项"
+                f"（成功 {self.cache_completed}，跳过 {self.cache_skipped}{retry_text}）。"
+                "缓存完成前暂不开局。"
+            )
+        if self.ready:
+            portraits = sum(bool(operator.portrait_urls) for operator in self.operators)
+            skills = len(
+                {
+                    skill.icon_url
+                    for operator in self.operators
+                    for skill in operator.skills
+                }
+            )
+            return (
+                f"猜干员本地资源已就绪：{portraits} 张立绘、"
+                f"{skills} 个技能图标，游戏出题不再访问远端。"
+            )
+        detail = f"：{self.last_error}" if self.last_error else "。"
+        return f"猜干员资源索引尚未就绪{detail}"
 
     def candidates(self, mode: GuessMode, excluded_ids: set[str]) -> list[OperatorInfo]:
         result = [
@@ -237,6 +567,31 @@ class OperatorCatalog:
         self.rng.shuffle(hints)
         return hints
 
+    async def _prepare_candidate(
+        self,
+        mode: GuessMode,
+        operator: OperatorInfo,
+    ) -> PreparedQuestion:
+        if mode == "portrait":
+            url = self.rng.choice(operator.portrait_urls)
+            content = await self.assets.get_cached(url)
+            cropper = ImageCropper(content, rng=self.rng)
+            return PreparedQuestion(
+                operator=operator,
+                mode=mode,
+                image=cropper.crop(),
+                media_state=cropper,
+                hints=self._hints(operator),
+            )
+        skill = self.rng.choice(operator.skills)
+        content = await self.assets.get_cached(skill.icon_url)
+        return PreparedQuestion(
+            operator=operator,
+            mode=mode,
+            image=content,
+            hints=self._hints(operator),
+        )
+
     async def prepare_question(
         self,
         mode: GuessMode,
@@ -244,28 +599,51 @@ class OperatorCatalog:
     ) -> PreparedQuestion:
         candidates = self.candidates(mode, excluded_ids)
         self.rng.shuffle(candidates)
+        remaining = iter(candidates[:QUESTION_CANDIDATE_LIMIT])
+        active: set[asyncio.Task[PreparedQuestion]] = set()
         last_error: Exception | None = None
-        for operator in candidates[:20]:
-            try:
-                if mode == "portrait":
-                    url = self.rng.choice(operator.portrait_urls)
-                    content = await self.assets.get(url)
-                    cropper = ImageCropper(content, rng=self.rng)
-                    return PreparedQuestion(
-                        operator=operator,
-                        mode=mode,
-                        image=cropper.crop(),
-                        media_state=cropper,
-                        hints=self._hints(operator),
+
+        def fill_active() -> None:
+            while len(active) < QUESTION_PREPARE_CONCURRENCY:
+                operator = next(remaining, None)
+                if operator is None:
+                    return
+                active.add(
+                    asyncio.create_task(
+                        self._prepare_candidate(mode, operator),
+                        name=f"operator-guess-asset-{operator.operator_id}",
                     )
-                skill = self.rng.choice(operator.skills)
-                content = await self.assets.get(skill.icon_url)
-                return PreparedQuestion(
-                    operator=operator,
-                    mode=mode,
-                    image=content,
-                    hints=self._hints(operator),
                 )
-            except MediaError as error:
-                last_error = error
-        raise CatalogError(f"没有可用题目资源：{type(last_error).__name__}") from last_error
+
+        fill_active()
+        try:
+            while active:
+                done, active = await asyncio.wait(
+                    active,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                prepared: PreparedQuestion | None = None
+                unexpected_error: Exception | None = None
+                for task in done:
+                    try:
+                        result = task.result()
+                    except MediaError as error:
+                        last_error = error
+                    except Exception as error:
+                        unexpected_error = unexpected_error or error
+                    else:
+                        prepared = prepared or result
+                if unexpected_error is not None:
+                    raise unexpected_error
+                if prepared is not None:
+                    return prepared
+                fill_active()
+        finally:
+            for task in active:
+                task.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
+
+        raise CatalogError(
+            f"没有可用题目资源：{type(last_error).__name__}"
+        ) from last_error

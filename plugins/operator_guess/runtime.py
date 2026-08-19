@@ -34,7 +34,12 @@ async def _initialize_catalog(catalog: OperatorCatalog) -> None:
         catalog.last_error = f"资源初始化异常：{type(error).__name__}"
         logger.exception("猜干员资源初始化异常")
     if catalog.ready:
-        logger.info("猜干员资源加载完成：operators={}", len(catalog.operators))
+        logger.info(
+            "猜干员本地资源池加载完成：operators={};assets={};skipped={}",
+            len(catalog.operators),
+            catalog.cache_completed,
+            catalog.cache_skipped,
+        )
     else:
         logger.error("猜干员资源加载失败：{}", catalog.last_error or "未知错误")
 

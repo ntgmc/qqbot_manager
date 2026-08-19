@@ -47,6 +47,13 @@ class Config(BaseModel):
     operator_guess_resource_stale_hours: int = Field(default=24, ge=1, le=24 * 30)
     operator_guess_request_timeout_seconds: float = Field(default=20, gt=0, le=120)
     operator_guess_request_retries: int = Field(default=2, ge=0, le=6)
+    operator_guess_asset_cache_concurrency: int = Field(default=8, ge=1, le=32)
+    operator_guess_asset_retry_seconds: int = Field(default=30, ge=5, le=3600)
+    operator_guess_cache_min_free_bytes: int = Field(
+        default=1024 * 1024 * 1024,
+        ge=0,
+        le=20 * 1024 * 1024 * 1024,
+    )
     operator_guess_http_proxy: SecretStr | None = None
     operator_guess_max_image_bytes: int = Field(
         default=15 * 1024 * 1024,

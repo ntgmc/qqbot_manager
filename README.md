@@ -237,7 +237,7 @@ OPERATOR_GUESS_DATABASE_PATH=data/operator_guess.sqlite3
 OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
 ```
 
-默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。完整规则、并发处理与资源缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
+默认按自然月切换赛季，以独立 SQLite 数据库保存对局和积分。首次启动会在后台缓存每位干员的一张立绘和全部技能图标，并记录已确认缺失的上游资源；完整缓存可直接随部署上传，后续出题和重启校验只读取本地资源。完整规则、并发处理与缓存机制见 [plugins/operator_guess/README.md](plugins/operator_guess/README.md)。
 
 ## 命令概览
 
@@ -317,7 +317,7 @@ Bot 会转发来源群、召唤者、时间、触发词、说明和消息序号�
 
 PRTS 插件使用独立的 `data/prts_difficulty.sqlite3` 保存作业快照、详情缓存和刷新进度。
 
-猜干员插件使用独立的 `data/operator_guess.sqlite3` 保存赛季、幂等对局记录和群内积分，并在 `data/operator_guess_cache/` 缓存游戏数据快照与按需下载的图片。
+猜干员插件使用独立的 `data/operator_guess.sqlite3` 保存赛季、幂等对局记录和群内积分，并在 `data/operator_guess_cache/` 保存游戏数据快照与完整的本地出题资源池。
 
 后台任务包括消息保留清理、锁群到期处理、成员扫描、自动清理和 PRTS 数据刷新。持久化任务在进程重启后根据数据库状态继续处理。
 

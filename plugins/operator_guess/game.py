@@ -176,8 +176,7 @@ class GuessGameService:
             if group_id in self.active:
                 return "本群已有一局猜干员正在进行。"
             if not self.catalog.ready:
-                detail = f"（{self.catalog.last_error}）" if self.catalog.last_error else ""
-                return f"猜干员资源仍在准备中，请稍后再试。{detail}"
+                return self.catalog.status_text()
             self.pending.pop(group_id, None)
             session = GameSession(
                 game_id=uuid.uuid4().hex,
@@ -239,30 +238,47 @@ class GuessGameService:
     async def _prepare_question(self, session: GameSession) -> PreparedQuestion:
         task = session.prefetch_task
         started_at = session.prefetch_started_at
-        if task is None:
-            started_at = time.monotonic()
-            task = asyncio.create_task(
-                self.catalog.prepare_question(
-                    session.mode,
-                    set(session.used_operator_ids),
-                ),
-                name=f"operator-guess-prepare-{session.group_id}",
+        session.prefetch_task = None
+        session.prefetch_started_at = 0.0
+
+        if task is not None:
+            remaining = max(
+                0.01,
+                self.config.operator_guess_question_prepare_timeout_seconds
+                - (time.monotonic() - started_at),
             )
-        remaining = max(
-            0.01,
-            self.config.operator_guess_question_prepare_timeout_seconds
-            - (time.monotonic() - started_at),
+            try:
+                question = await asyncio.wait_for(task, timeout=remaining)
+            except (CatalogError, TimeoutError) as error:
+                logger.warning(
+                    "猜干员预取失败，重新准备题目：group_id={};error_type={}",
+                    session.group_id,
+                    type(error).__name__,
+                )
+            else:
+                return self._activate_question(session, question)
+
+        task = asyncio.create_task(
+            self.catalog.prepare_question(
+                session.mode,
+                set(session.used_operator_ids),
+            ),
+            name=f"operator-guess-prepare-{session.group_id}",
         )
         try:
-            question = await asyncio.wait_for(task, timeout=remaining)
+            question = await asyncio.wait_for(
+                task,
+                timeout=self.config.operator_guess_question_prepare_timeout_seconds,
+            )
         except TimeoutError as error:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
             raise CatalogError("题目资源准备超时") from error
-        finally:
-            session.prefetch_task = None
-            session.prefetch_started_at = 0.0
+        return self._activate_question(session, question)
+
+    def _activate_question(
+        self,
+        session: GameSession,
+        question: PreparedQuestion,
+    ) -> PreparedQuestion:
         if question.operator.operator_id in session.used_operator_ids:
             session.used_operator_ids.clear()
         session.used_operator_ids.add(question.operator.operator_id)
@@ -721,10 +737,7 @@ class GuessGameService:
             )
         if group_id in self.pending:
             return "本群正在等待选择猜干员难度。"
-        if self.catalog.ready:
-            return f"猜干员资源已就绪，共 {len(self.catalog.operators)} 位干员。"
-        detail = f"：{self.catalog.last_error}" if self.catalog.last_error else "。"
-        return f"猜干员资源尚未就绪{detail}"
+        return self.catalog.status_text()
 
     async def shutdown(self) -> None:
         sessions = list(self.active.values())

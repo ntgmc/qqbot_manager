@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import random
+import shutil
 from pathlib import Path
 
 import httpx
@@ -13,6 +14,18 @@ from .config import Config
 
 
 class MediaError(RuntimeError):
+    pass
+
+
+class PermanentMediaError(MediaError):
+    pass
+
+
+class MediaNotFoundError(PermanentMediaError):
+    pass
+
+
+class MediaStorageError(MediaError):
     pass
 
 
@@ -122,6 +135,13 @@ class AssetStore:
     def _path_for(self, url: str) -> Path:
         return self.directory / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()}.bin"
 
+    def is_cached(self, url: str) -> bool:
+        path = self._path_for(url)
+        try:
+            return path.is_file() and path.stat().st_size > 0
+        except OSError:
+            return False
+
     @staticmethod
     def _validate_image(content: bytes) -> None:
         try:
@@ -129,34 +149,52 @@ class AssetStore:
                 image.verify()
                 width, height = image.size
         except (OSError, UnidentifiedImageError) as error:
-            raise MediaError("下载内容不是有效图片") from error
+            raise PermanentMediaError("下载内容不是有效图片") from error
         if width < 10 or height < 10 or width * height > 40_000_000:
-            raise MediaError("图片尺寸不在允许范围内")
+            raise PermanentMediaError("图片尺寸不在允许范围内")
 
     async def _download(self, url: str) -> bytes:
         last_error: Exception | None = None
         for attempt in range(self.config.operator_guess_request_retries + 1):
             try:
                 async with self.client.stream("GET", url) as response:
+                    if response.status_code == 404:
+                        raise MediaNotFoundError("图片资源不存在")
                     response.raise_for_status()
                     content_type = response.headers.get("content-type", "")
                     if content_type and not content_type.lower().startswith("image/"):
-                        raise MediaError("资源服务器返回了非图片内容")
+                        raise PermanentMediaError("资源服务器返回了非图片内容")
                     chunks: list[bytes] = []
                     size = 0
                     async for chunk in response.aiter_bytes():
                         size += len(chunk)
                         if size > self.config.operator_guess_max_image_bytes:
-                            raise MediaError("图片超过大小限制")
+                            raise PermanentMediaError("图片超过大小限制")
                         chunks.append(chunk)
                 content = b"".join(chunks)
                 await asyncio.to_thread(self._validate_image, content)
                 return content
+            except MediaNotFoundError:
+                raise
+            except PermanentMediaError:
+                raise
             except (httpx.HTTPError, MediaError) as error:
                 last_error = error
                 if attempt < self.config.operator_guess_request_retries:
                     await asyncio.sleep(2**attempt)
         raise MediaError(f"图片获取失败：{type(last_error).__name__}") from last_error
+
+    async def get_cached(self, url: str) -> bytes:
+        path = self._path_for(url)
+        lock = self._locks.setdefault(url, asyncio.Lock())
+        async with lock:
+            try:
+                content = await asyncio.to_thread(path.read_bytes)
+                await asyncio.to_thread(self._validate_image, content)
+                return content
+            except (OSError, MediaError) as error:
+                path.unlink(missing_ok=True)
+                raise MediaError("本地图片缓存不可用") from error
 
     async def get(self, url: str) -> bytes:
         path = self._path_for(url)
@@ -171,7 +209,29 @@ class AssetStore:
                     path.unlink(missing_ok=True)
             content = await self._download(url)
             self.directory.mkdir(parents=True, exist_ok=True)
+            free_bytes = shutil.disk_usage(self.directory).free
+            if (
+                free_bytes - len(content)
+                < self.config.operator_guess_cache_min_free_bytes
+            ):
+                raise MediaStorageError("磁盘剩余空间不足，停止缓存图片")
             temporary = path.with_suffix(".tmp")
             await asyncio.to_thread(temporary.write_bytes, content)
             temporary.replace(path)
             return content
+
+    async def prune(self, keep_urls: set[str]) -> int:
+        if not self.directory.exists():
+            return 0
+        keep_names = {self._path_for(url).name for url in keep_urls}
+
+        def remove_unused() -> int:
+            removed = 0
+            for path in self.directory.iterdir():
+                if not path.is_file() or path.name in keep_names:
+                    continue
+                path.unlink(missing_ok=True)
+                removed += 1
+            return removed
+
+        return await asyncio.to_thread(remove_unused)
