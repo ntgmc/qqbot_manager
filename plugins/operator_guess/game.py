@@ -890,14 +890,21 @@ class GuessGameService:
             return "本局无人得分。"
         labels = ("第一名", "第二名", "第三名")
         lines = ["本局排行榜："]
-        for index, band in enumerate(bands):
-            label = labels[index] if index < len(labels) else "未上榜"
+        for label, band in zip(labels, bands[: len(labels)]):
             lines.append(label + "：")
             for player in band:
                 lines.append(
                     f"- {player.nickname}（{player.round_score} 分，"
                     f"最高 {player.max_combo} 连击）"
                 )
+        if len(bands) > len(labels):
+            lines.append("未上榜：")
+            for band in bands[len(labels) :]:
+                for player in band:
+                    lines.append(
+                        f"- {player.nickname}（{player.round_score} 分，"
+                        f"最高 {player.max_combo} 连击）"
+                    )
         return "\n".join(lines)
 
     def _apply_podium(self, session: GameSession) -> set[int]:

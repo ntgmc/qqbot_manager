@@ -1400,6 +1400,23 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.service.active[100] = session
         return session
 
+    def test_round_ranking_groups_all_non_podium_players_once(self) -> None:
+        session = self.session()
+        session.players = {
+            score: PlayerScore(
+                user_id=score,
+                nickname=f"玩家{score}",
+                round_score=score,
+            )
+            for score in range(1, 6)
+        }
+
+        ranking = self.service._round_ranking_text(session)
+
+        self.assertEqual(ranking.count("未上榜："), 1)
+        self.assertLess(ranking.index("未上榜："), ranking.index("- 玩家2"))
+        self.assertIn("- 玩家1（1 分，最高 1 连击）", ranking)
+
     async def test_simultaneous_correct_answers_only_reward_first_message(self) -> None:
         session = self.session()
         batch = [
