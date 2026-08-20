@@ -63,6 +63,7 @@ from plugins.prts_difficulty.parsing import (
     OperatorCatalog,
     StageCatalog,
     extract_text_requirement,
+    infer_stage_labels_from_titles,
     mode_mask_for_content,
     parse_text_requirements,
     resolve_requirement,
@@ -246,6 +247,107 @@ class ParsingTests(unittest.TestCase):
             stage_aliases("H13-4（标准）"),
             {"h13-4", "h13-4(标准)"},
         )
+
+    def test_stage_label_inference_uses_unique_repeated_title_text(self) -> None:
+        stages = [
+            StageInfo(
+                "level_rune_02-03",
+                "level_rune_02-03",
+                "危机合约",
+                "level_rune_02-03",
+                "level_rune_02-03",
+            ),
+            StageInfo(
+                "level_rune_02-04",
+                "level_rune_02-04",
+                "危机合约",
+                "level_rune_02-04",
+                "level_rune_02-04",
+            ),
+            StageInfo(
+                "level_crisis_v2_01-01",
+                "level_crisis_v2_01-01",
+                "危机合约",
+                "浊燃作战",
+                "level_crisis_v2_01-01",
+            ),
+        ]
+        inferred = infer_stage_labels_from_titles(
+            stages,
+            {
+                "level_rune_02-03": [
+                    "危机合约 符文试炼-3 低配",
+                    "符文试炼-3 单核",
+                    "【符文试炼-3】挂机",
+                ],
+                "level_rune_02-04": [
+                    "危机合约 符文试炼-4 低配",
+                    "符文试炼-4 单核",
+                ],
+                "level_crisis_v2_01-01": [
+                    "浊燃作战 - 无名庇护所 - 低配",
+                    "无名庇护所 单核",
+                    "【无名庇护所】攻略",
+                ],
+            },
+        )
+
+        self.assertEqual(inferred[0].cat_three, "符文试炼-3")
+        self.assertEqual(inferred[1].cat_three, "符文试炼-4")
+        self.assertEqual(inferred[2].cat_three, "无名庇护所")
+
+    def test_stage_label_inference_rejects_cross_stage_ambiguity(self) -> None:
+        missing = StageInfo(
+            "level_unknown_01",
+            "level_unknown_01",
+            "危机合约",
+            "未分类",
+            "level_unknown_01",
+        )
+        known = StageInfo(
+            "known_stage",
+            "已有名称",
+            "危机合约",
+            "未分类",
+            "KNOWN-1",
+        )
+        inferred = infer_stage_labels_from_titles(
+            [missing, known],
+            {
+                "level_unknown_01": ["低配 单核", "低配 挂机"],
+                "known_stage": ["低配 自用", "KNOWN-1 低配"],
+            },
+        )
+
+        self.assertEqual(inferred[0], missing)
+        self.assertEqual(inferred[1], known)
+
+    def test_stage_label_inference_rejects_weak_title_consensus(self) -> None:
+        stage = StageInfo(
+            "level_unknown_02",
+            "level_unknown_02",
+            "危机合约",
+            "未分类",
+            "level_unknown_02",
+        )
+        inferred = infer_stage_labels_from_titles(
+            [stage],
+            {
+                "level_unknown_02": [
+                    "维什戴尔单核 低配",
+                    "维什戴尔单核 挂机",
+                    "玛恩纳攻略",
+                    "银灰攻略",
+                    "棘刺攻略",
+                    "山攻略",
+                    "煌攻略",
+                    "泥岩攻略",
+                    "塞雷娅攻略",
+                ]
+            },
+        )
+
+        self.assertEqual(inferred[0], stage)
 
     def test_compact_and_module_text(self) -> None:
         values = extract_text_requirement(
@@ -1146,16 +1248,27 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                 return [
                     StageInfo(
                         "main_01-01",
-                        "1-1",
+                        "main_01-01",
                         "主题曲",
                         "第一章",
-                        "1-1",
+                        "main_01-01",
                     )
                 ]
 
             async def fetch_homework_summaries(self, *, progress=None):
                 summaries = [
-                    make_summary(index, content, views=1_000 * index, likes=20 * index)
+                    make_summary(
+                        index,
+                        {
+                            **content,
+                            "doc": {
+                                "title": f"训练关 {'低配' if index == 1 else '单核' if index == 2 else '攻略'}",
+                                "details": "全员精二60技能7",
+                            },
+                        },
+                        views=1_000 * index,
+                        likes=20 * index,
+                    )
                     for index in range(1, 4)
                 ]
                 if progress is not None:
@@ -1229,6 +1342,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status.details_processed, 1)
         self.assertEqual(status.details_total, 1)
         self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].cat_three, "训练关")
         self.assertGreater(rows[0].typical_score, 0)
         self.assertEqual(rows[0].availability_coverage, 1)
         self.assertEqual(rows[0].training_coverage, 1)

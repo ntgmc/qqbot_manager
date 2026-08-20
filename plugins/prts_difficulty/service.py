@@ -31,6 +31,7 @@ from .models import (
 from .parsing import (
     OperatorCatalog,
     StageCatalog,
+    infer_stage_labels_from_titles,
     mode_mask_for_content,
     normalize_text,
     stage_aliases,
@@ -214,7 +215,6 @@ class DifficultyService:
                 )
                 summaries_count = len(summaries)
                 stage_catalog = StageCatalog(stage_rows)
-                stages_by_id = {stage.stage_id: stage for stage in stage_rows}
                 eligible: list[tuple[HomeworkSummary, StageInfo, int]] = []
                 for summary in summaries:
                     resolved = self._eligible_summary(summary, stage_catalog)
@@ -222,6 +222,23 @@ class DifficultyService:
                         continue
                     stage, mode_mask = resolved
                     eligible.append((summary, stage, mode_mask))
+                titles_by_stage: dict[str, list[str]] = defaultdict(list)
+                for summary, stage, _ in eligible:
+                    document = summary.content.get("doc")
+                    if not isinstance(document, dict):
+                        continue
+                    title = str(document.get("title", "")).strip()
+                    if title:
+                        titles_by_stage[stage.stage_id].append(title)
+                stage_rows = infer_stage_labels_from_titles(
+                    stage_rows,
+                    titles_by_stage,
+                )
+                stages_by_id = {stage.stage_id: stage for stage in stage_rows}
+                eligible = [
+                    (summary, stages_by_id[stage.stage_id], mode_mask)
+                    for summary, stage, mode_mask in eligible
+                ]
                 eligible_count = len(eligible)
                 await self.database.update_sync_progress(
                     run_id,

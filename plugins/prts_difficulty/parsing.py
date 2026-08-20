@@ -4,6 +4,8 @@ import json
 import re
 import unicodedata
 from collections import defaultdict
+from dataclasses import replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -27,6 +29,41 @@ STAGE_QUALIFIER_RE = re.compile(
     r"\s*\((?:标准|普通|突袭|挑战|标准模式|普通模式|突袭模式)\)\s*$",
     re.IGNORECASE,
 )
+TITLE_CANDIDATE_LIMIT = 24
+TITLE_TRIM_CHARS = " \t\r\n-–—_·|｜:：,，。;；/\\[]【】()（）<>《》"
+TITLE_PART_RE = re.compile(r"\s+|[·|｜:：,，。;；/\\]+")
+TITLE_NOISE_SUFFIX_RE = re.compile(
+    r"(?:[\s\-–—_·|｜:：,，。;；/\\]+)?"
+    r"(?:摆完挂机|保姆级|低配|高配|挂机|单核|双核|三核|少人|多人|"
+    r"突袭|普通|标准|自用|复刻|攻略|作业|教程|演示|蚀刻章|信赖队|"
+    r"信赖|无伤|借一)\s*$",
+    re.IGNORECASE,
+)
+TITLE_NOISE_KEYS = {
+    "低配",
+    "高配",
+    "挂机",
+    "摆完挂机",
+    "单核",
+    "双核",
+    "三核",
+    "少人",
+    "多人",
+    "突袭",
+    "普通",
+    "标准",
+    "自用",
+    "复刻",
+    "攻略",
+    "作业",
+    "教程",
+    "演示",
+    "蚀刻章",
+    "信赖",
+    "信赖队",
+    "无伤",
+    "借一",
+}
 
 
 DEFAULT_REQUIREMENTS: dict[int, tuple[int, int, int]] = {
@@ -56,6 +93,158 @@ def stage_aliases(value: str) -> set[str]:
     if base != normalized:
         aliases.add(normalize_text(base))
     return {alias for alias in aliases if alias}
+
+
+def _title_search_form(value: str) -> tuple[str, str, list[int]]:
+    display = unicodedata.normalize("NFKC", value).strip()
+    characters: list[str] = []
+    positions: list[int] = []
+    for index, character in enumerate(display):
+        if character.isalnum():
+            characters.append(character.casefold())
+            positions.append(index)
+    return display, "".join(characters), positions
+
+
+def _placeholder_stage_label(value: str, stage_id: str) -> bool:
+    return not value.strip() or normalize_text(value) == normalize_text(stage_id)
+
+
+def _clean_title_candidate(value: str, stage: StageInfo) -> str:
+    candidate = re.sub(
+        r"\s+",
+        " ",
+        unicodedata.normalize("NFKC", value),
+    ).strip(TITLE_TRIM_CHARS)
+    for known_prefix in sorted(
+        (stage.cat_one, stage.cat_two, stage.stage_id),
+        key=len,
+        reverse=True,
+    ):
+        prefix = unicodedata.normalize("NFKC", known_prefix).strip()
+        if not prefix:
+            continue
+        candidate = re.sub(
+            rf"^{re.escape(prefix)}[\s\-–—_·|｜:：,，。;；/\\\[\]【】()（）]+",
+            "",
+            candidate,
+            count=1,
+            flags=re.IGNORECASE,
+        ).strip(TITLE_TRIM_CHARS)
+    previous = None
+    while candidate and candidate != previous:
+        previous = candidate
+        candidate = TITLE_NOISE_SUFFIX_RE.sub("", candidate).strip(
+            TITLE_TRIM_CHARS
+        )
+    candidate = re.sub(r"\s+\d+$", "", candidate).strip(TITLE_TRIM_CHARS)
+    return candidate
+
+
+def _valid_title_candidate(value: str, stage: StageInfo) -> bool:
+    _, key, _ = _title_search_form(value)
+    if len(key) < 2 or key.isdigit():
+        return False
+    if (
+        key.isascii()
+        and not any(character.isdigit() for character in key)
+        and len(key) < 4
+    ):
+        return False
+    noise_keys = {_title_search_form(value)[1] for value in TITLE_NOISE_KEYS}
+    if key in noise_keys:
+        return False
+    known_keys = {
+        _title_search_form(value)[1]
+        for value in (stage.stage_id, stage.cat_one, stage.cat_two)
+    }
+    return key not in known_keys
+
+
+def infer_stage_labels_from_titles(
+    stages: Iterable[StageInfo],
+    titles_by_stage: dict[str, Iterable[str]],
+) -> list[StageInfo]:
+    """Fill placeholder stage labels from repeated, stage-unique homework titles."""
+
+    stage_rows = list(stages)
+    all_titles: dict[str, list[str]] = {}
+    sampled_titles: dict[str, list[tuple[str, str, list[int]]]] = {}
+    for stage_id, raw_titles in titles_by_stage.items():
+        seen: set[str] = set()
+        search_titles: list[str] = []
+        samples: list[tuple[str, str, list[int]]] = []
+        for raw_title in raw_titles:
+            display, search, positions = _title_search_form(str(raw_title))
+            if not search or search in seen:
+                continue
+            seen.add(search)
+            search_titles.append(search)
+            if len(samples) < TITLE_CANDIDATE_LIMIT:
+                samples.append((display, search, positions))
+        all_titles[stage_id] = search_titles
+        sampled_titles[stage_id] = samples
+
+    inferred: list[StageInfo] = []
+    for stage in stage_rows:
+        if not _placeholder_stage_label(stage.cat_three, stage.stage_id):
+            inferred.append(stage)
+            continue
+        if not _placeholder_stage_label(stage.name, stage.stage_id):
+            inferred.append(replace(stage, cat_three=stage.name))
+            continue
+
+        samples = sampled_titles.get(stage.stage_id, [])
+        if len(samples) < 2:
+            inferred.append(stage)
+            continue
+        candidates: dict[str, str] = {}
+        for left_index, (left_display, left_search, left_positions) in enumerate(
+            samples[:-1]
+        ):
+            for _, right_search, _ in samples[left_index + 1 :]:
+                matcher = SequenceMatcher(
+                    None,
+                    left_search,
+                    right_search,
+                    autojunk=False,
+                )
+                for block in matcher.get_matching_blocks():
+                    if block.size < 2:
+                        continue
+                    start = left_positions[block.a]
+                    end = left_positions[block.a + block.size - 1] + 1
+                    common = left_display[start:end]
+                    for fragment in (common, *TITLE_PART_RE.split(common)):
+                        candidate = _clean_title_candidate(fragment, stage)
+                        if not _valid_title_candidate(candidate, stage):
+                            continue
+                        _, candidate_key, _ = _title_search_form(candidate)
+                        existing = candidates.get(candidate_key)
+                        if existing is None or len(candidate) < len(existing):
+                            candidates[candidate_key] = candidate
+
+        stage_titles = all_titles.get(stage.stage_id, [])
+        minimum_support = max(2, (len(stage_titles) + 3) // 4)
+        ranked: list[tuple[int, int, str]] = []
+        for candidate_key, candidate in candidates.items():
+            support = sum(candidate_key in title for title in stage_titles)
+            if support < minimum_support:
+                continue
+            ambiguous = any(
+                other_stage_id != stage.stage_id
+                and any(candidate_key in title for title in other_titles)
+                for other_stage_id, other_titles in all_titles.items()
+            )
+            if ambiguous:
+                continue
+            ranked.append((support, len(candidate_key), candidate))
+        if not ranked:
+            inferred.append(stage)
+            continue
+        _, _, label = max(ranked, key=lambda item: (item[0], item[1]))
+        inferred.append(replace(stage, cat_three=label))
+    return inferred
 
 
 def strip_stage_suffix(stage_name: str) -> tuple[str, bool]:
