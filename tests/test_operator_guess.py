@@ -1165,23 +1165,29 @@ class CropperTests(unittest.TestCase):
         self.assertLess(hard_area, nightmare_area)
         self.assertLess(nightmare_area, normal_area)
 
-    def test_nightmare_silhouette_removes_original_colors(self) -> None:
+    def test_nightmare_false_color_shifts_hues_and_preserves_detail(self) -> None:
         import random
 
         portrait = NightmarePortrait(
             gradient_png_bytes(),
             rng=random.Random(0),
-            effect="silhouette",
+            effect="false_color",
         )
+        original = portrait.cropper.cropped_image()
 
         with Image.open(io.BytesIO(portrait.render())) as image:
-            visible_colors = {
-                pixel[:3]
-                for pixel in image.convert("RGBA").get_flattened_data()
-                if pixel[3] > 0
-            }
+            transformed = image.convert("RGBA")
+            transformed_colors = set(transformed.get_flattened_data())
 
-        self.assertEqual(visible_colors, {NightmarePortrait.SILHOUETTE_COLOR[:3]})
+        self.assertNotEqual(
+            list(original.get_flattened_data()),
+            list(transformed.get_flattened_data()),
+        )
+        self.assertEqual(
+            original.getchannel("A").tobytes(),
+            transformed.getchannel("A").tobytes(),
+        )
+        self.assertGreater(len(transformed_colors), 16)
 
     def test_nightmare_duotone_recolors_and_expands(self) -> None:
         import random
@@ -1810,7 +1816,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         session.mode = "portrait_nightmare"
         nightmare = NightmarePortrait(
             gradient_png_bytes(),
-            effect="silhouette",
+            effect="false_color",
         )
         session.question = PreparedQuestion(
             operator=self.answer,
@@ -1829,7 +1835,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(image)
         self.assertGreater(nightmare.cropper.size[0], before[0])
         self.assertGreater(nightmare.cropper.size[1], before[1])
-        self.assertEqual(nightmare.effect, "silhouette")
+        self.assertEqual(nightmare.effect, "false_color")
         self.assertIn("视野扩大", text)
 
     def test_pixel_portrait_hint_refines_image(self) -> None:

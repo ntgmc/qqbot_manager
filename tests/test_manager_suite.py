@@ -529,7 +529,7 @@ class ParserTests(unittest.TestCase):
         self.assertIn("困难立绘优先展示角色外缘的小视野", group_guess)
         self.assertIn("积分倍率为 3 倍", group_guess)
         self.assertIn(
-            "噩梦立绘在外缘裁剪上增加轮廓化、双色转色或黑白勾线",
+            "噩梦立绘在外缘裁剪上增加伪彩错色、双色转色或黑白勾线",
             group_guess,
         )
         self.assertIn("积分倍率为 4 倍；技能为 2 倍", group_guess)

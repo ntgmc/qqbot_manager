@@ -287,23 +287,23 @@ class ImageCropper:
 
 
 class NightmarePortrait:
-    """Apply a stable silhouette, duotone, or line-art effect."""
+    """Apply a stable false-color, duotone, or line-art effect."""
 
-    EFFECTS = ("silhouette", "duotone", "outline")
+    EFFECTS = ("false_color", "duotone", "outline")
+    FALSE_COLOR_HUE_SHIFTS = (48, 80, 112, 144, 176, 208)
     DUOTONE_PALETTES = (
         ((20, 24, 38), (235, 73, 96)),
         ((15, 33, 42), (62, 214, 190)),
         ((34, 27, 20), (241, 188, 74)),
         ((28, 24, 42), (167, 139, 250)),
     )
-    SILHOUETTE_COLOR = (88, 96, 112, 255)
 
     def __init__(
         self,
         content: bytes,
         *,
         rng: random.Random | None = None,
-        effect: Literal["silhouette", "duotone", "outline"] | None = None,
+        effect: Literal["false_color", "duotone", "outline"] | None = None,
     ) -> None:
         self.rng = rng or random.Random()
         self.cropper = ImageCropper(
@@ -315,6 +315,7 @@ class NightmarePortrait:
         if selected_effect not in self.EFFECTS:
             raise ValueError(f"未知噩梦立绘效果：{selected_effect}")
         self.effect = selected_effect
+        self.hue_shift = self.rng.choice(self.FALSE_COLOR_HUE_SHIFTS)
         self.palette = self.rng.choice(self.DUOTONE_PALETTES)
 
     def expand(self) -> bool:
@@ -343,12 +344,26 @@ class NightmarePortrait:
             ),
         )
 
+    def _false_color(self, image: Image.Image) -> Image.Image:
+        alpha = image.getchannel("A")
+        hue, saturation, value = image.convert("RGB").convert("HSV").split()
+        shifted_hue = hue.point(
+            lambda channel: (channel + self.hue_shift) % 256
+        )
+        boosted_saturation = saturation.point(
+            lambda channel: min(255, max(64, round(channel * 1.15)))
+        )
+        transformed = Image.merge(
+            "HSV",
+            (shifted_hue, boosted_saturation, value),
+        ).convert("RGBA")
+        transformed.putalpha(alpha)
+        return transformed
+
     def _transform(self, image: Image.Image) -> Image.Image:
         alpha = image.getchannel("A")
-        if self.effect == "silhouette":
-            transformed = Image.new("RGBA", image.size, self.SILHOUETTE_COLOR)
-            transformed.putalpha(alpha)
-            return transformed
+        if self.effect == "false_color":
+            return self._false_color(image)
         if self.effect == "outline":
             return self._outline(image)
         grayscale = ImageOps.grayscale(image.convert("RGB"))
@@ -356,7 +371,7 @@ class NightmarePortrait:
             grayscale,
             black=self.palette[0],
             white=self.palette[1],
-        ).convert("RGBA")
+        )
         transformed.putalpha(alpha)
         return transformed
 
