@@ -16,7 +16,7 @@ from nonebot.adapters.milky import Bot, Message, MessageSegment
 from .catalog import CatalogError, OperatorCatalog, normalize_answer
 from .config import Config
 from .database import GuessDatabase
-from .media import ImageCropper, PixelatedPortrait
+from .media import ImageCropper, NightmarePortrait, PixelatedPortrait
 from .models import (
     GuessMode,
     OperatorAlias,
@@ -29,12 +29,14 @@ from .models import (
 MODE_LABELS: dict[GuessMode, str] = {
     "portrait": "立绘",
     "portrait_hard": "困难立绘",
+    "portrait_nightmare": "噩梦立绘",
     "portrait_pixel": "像素立绘",
     "skill": "技能",
 }
 MODE_RATES: dict[GuessMode, int] = {
     "portrait": 1,
     "portrait_hard": 3,
+    "portrait_nightmare": 4,
     "portrait_pixel": 2,
     "skill": 2,
 }
@@ -44,6 +46,9 @@ MODE_CHOICES: dict[str, GuessMode] = {
     "困难": "portrait_hard",
     "困难立绘": "portrait_hard",
     "立绘困难": "portrait_hard",
+    "噩梦": "portrait_nightmare",
+    "噩梦立绘": "portrait_nightmare",
+    "立绘噩梦": "portrait_nightmare",
     "中级": "skill",
     "技能": "skill",
 }
@@ -352,6 +357,7 @@ class GuessGameService:
             "博士，请选择难度：\n\n"
             "【初级】立绘猜干员\n"
             "【困难】困难立绘猜干员\n"
+            "【噩梦】变色、轮廓或勾线立绘猜干员\n"
             "【中级】技能猜干员\n\n"
             "请回复【难度等级】开始游戏。语音和档案暂未开放。"
         )
@@ -386,12 +392,12 @@ class GuessGameService:
         if normalized in DISABLED_CHOICES:
             return (
                 "像素立绘模式已禁用，请选择"
-                "【初级】、【困难】或【中级】。"
+                "【初级】、【困难】、【噩梦】或【中级】。"
             )
         if normalized in UNAVAILABLE_CHOICES:
             return (
                 "语音和档案模式暂未开放，请选择"
-                "【初级】、【困难】或【中级】。"
+                "【初级】、【困难】、【噩梦】或【中级】。"
             )
         mode = MODE_CHOICES.get(normalized)
         if mode is None:
@@ -557,11 +563,13 @@ class GuessGameService:
             await task
 
     def _round_header(self, session: GameSession) -> str:
-        title = (
-            "立绘"
-            if session.mode in {"portrait", "portrait_hard", "portrait_pixel"}
-            else MODE_LABELS[session.mode]
-        )
+        portrait_modes = {
+            "portrait",
+            "portrait_hard",
+            "portrait_nightmare",
+            "portrait_pixel",
+        }
+        title = "立绘" if session.mode in portrait_modes else MODE_LABELS[session.mode]
         return (
             f"第 {session.completed_questions + 1}/{self.config.operator_guess_questions} 题\n"
             f"博士，这是哪位干员的{title}？请直接发送干员名。"
@@ -716,6 +724,21 @@ class GuessGameService:
             return (
                 f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n图片再放大一些：",
                 cropper.crop(),
+                True,
+            )
+        if session.mode == "portrait_nightmare":
+            nightmare = question.media_state
+            if (
+                not isinstance(nightmare, NightmarePortrait)
+                or not nightmare.expand()
+            ):
+                return "噩梦立绘已经不能继续放大了。", None, False
+            session.round_penalty -= 2
+            session.total_penalty -= 2
+            return (
+                f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n"
+                "噩梦立绘的视野扩大了：",
+                nightmare.render(),
                 True,
             )
         if session.mode == "portrait_pixel":

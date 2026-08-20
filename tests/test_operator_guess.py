@@ -58,6 +58,7 @@ from plugins.operator_guess.media import (
     ImageCropper,
     MediaError,
     MediaNotFoundError,
+    NightmarePortrait,
     PixelatedPortrait,
 )
 from plugins.operator_guess.models import (
@@ -217,6 +218,11 @@ class CommandParsingTests(unittest.TestCase):
             _recognized_command("猜干员像素化立绘"),
             "猜干员像素化立绘",
         )
+        self.assertEqual(_recognized_command("猜干员 噩梦"), "猜干员 噩梦")
+        self.assertEqual(
+            _recognized_command("猜干员噩梦立绘"),
+            "猜干员噩梦立绘",
+        )
 
     def test_pixel_mode_entry_is_disabled_but_command_remains_recognized(
         self,
@@ -230,6 +236,7 @@ class CommandParsingTests(unittest.TestCase):
         self.assertEqual(_recognized_command("猜干员排行"), "猜干员排行")
         self.assertIsNone(_recognized_command("猜干员排行榜"))
         self.assertIsNone(_recognized_command("猜干员立绘马上开始"))
+        self.assertIsNone(_recognized_command("猜干员噩梦立绘马上开始"))
 
     def test_alias_command_accepts_spaced_and_compact_forms(self) -> None:
         expected = ("添加", ("能天使", "苹果派", "红发天使"))
@@ -707,6 +714,21 @@ class CatalogPreparationTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(question.media_state, ImageCropper)
         self.assertEqual(question.media_state.difficulty, "hard")
 
+    async def test_nightmare_portrait_uses_transformed_portrait_asset(self) -> None:
+        item = operator("char_nightmare", "噩梦干员", skill=False)
+        catalog = OperatorCatalog(
+            Config(),
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(get_cached=AsyncMock(return_value=gradient_png_bytes())),
+        )
+        catalog.operators = (item,)
+
+        question = await catalog.prepare_question("portrait_nightmare", set())
+
+        self.assertEqual(question.operator, item)
+        self.assertEqual(question.mode, "portrait_nightmare")
+        self.assertIsInstance(question.media_state, NightmarePortrait)
+
     async def test_pixel_portrait_uses_portrait_asset_and_pixel_state(self) -> None:
         item = operator("char_pixel", "像素干员", skill=False)
         catalog = OperatorCatalog(
@@ -1117,6 +1139,92 @@ class CropperTests(unittest.TestCase):
         self.assertEqual(MODE_RATES["portrait_hard"], 3)
         self.assertEqual(MODE_RATES["portrait"], 1)
 
+    def test_nightmare_portrait_uses_quadruple_score_rate(self) -> None:
+        self.assertEqual(MODE_RATES["portrait_nightmare"], 4)
+
+    def test_nightmare_crop_is_relaxed_from_hard_but_smaller_than_normal(
+        self,
+    ) -> None:
+        import random
+
+        normal = ImageCropper(png_bytes(), rng=random.Random(0))
+        hard = ImageCropper(
+            png_bytes(),
+            rng=random.Random(0),
+            difficulty="hard",
+        )
+        nightmare = ImageCropper(
+            png_bytes(),
+            rng=random.Random(0),
+            difficulty="nightmare",
+        )
+        normal_area = normal.size[0] * normal.size[1]
+        hard_area = hard.size[0] * hard.size[1]
+        nightmare_area = nightmare.size[0] * nightmare.size[1]
+
+        self.assertLess(hard_area, nightmare_area)
+        self.assertLess(nightmare_area, normal_area)
+
+    def test_nightmare_silhouette_removes_original_colors(self) -> None:
+        import random
+
+        portrait = NightmarePortrait(
+            gradient_png_bytes(),
+            rng=random.Random(0),
+            effect="silhouette",
+        )
+
+        with Image.open(io.BytesIO(portrait.render())) as image:
+            visible_colors = {
+                pixel[:3]
+                for pixel in image.convert("RGBA").get_flattened_data()
+                if pixel[3] > 0
+            }
+
+        self.assertEqual(visible_colors, {NightmarePortrait.SILHOUETTE_COLOR[:3]})
+
+    def test_nightmare_duotone_recolors_and_expands(self) -> None:
+        import random
+
+        portrait = NightmarePortrait(
+            gradient_png_bytes(),
+            rng=random.Random(0),
+            effect="duotone",
+        )
+        before = tuple(portrait.cropper.size)
+        initial = portrait.render()
+
+        with Image.open(io.BytesIO(initial)) as transformed:
+            transformed_pixels = list(
+                transformed.convert("RGBA").get_flattened_data()
+            )
+        original_pixels = list(
+            portrait.cropper.cropped_image().get_flattened_data()
+        )
+
+        self.assertNotEqual(transformed_pixels, original_pixels)
+        self.assertGreater(len(set(transformed_pixels)), 1)
+        self.assertTrue(portrait.expand())
+        self.assertGreater(portrait.cropper.size[0], before[0])
+        self.assertGreater(portrait.cropper.size[1], before[1])
+        self.assertNotEqual(initial, portrait.render())
+
+    def test_nightmare_outline_is_pure_black_and_white(self) -> None:
+        import random
+
+        portrait = NightmarePortrait(
+            gradient_png_bytes(),
+            rng=random.Random(0),
+            effect="outline",
+        )
+
+        with Image.open(io.BytesIO(portrait.render())) as image:
+            pixels = set(image.convert("RGBA").get_flattened_data())
+
+        self.assertTrue(pixels <= {(0, 0, 0, 255), (255, 255, 255, 255)})
+        self.assertIn((0, 0, 0, 255), pixels)
+        self.assertIn((255, 255, 255, 255), pixels)
+
     def test_pixelated_portrait_refines_to_original(self) -> None:
         pixelated = PixelatedPortrait(gradient_png_bytes())
         initial_size = pixelated.pixel_size
@@ -1503,6 +1611,29 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(response)
         start_game.assert_awaited_once_with(self.bot, 100, "portrait_hard")
 
+    async def test_pending_selection_starter_can_choose_nightmare(self) -> None:
+        selection = await self.service.begin_selection(100, 1)
+
+        with patch.object(
+            self.service,
+            "start_game",
+            AsyncMock(return_value=None),
+        ) as start_game:
+            response = await self.service.choose_pending(
+                self.bot,
+                100,
+                "噩梦",
+                user_id=1,
+            )
+
+        self.assertIn("【噩梦】", selection)
+        self.assertIsNone(response)
+        start_game.assert_awaited_once_with(
+            self.bot,
+            100,
+            "portrait_nightmare",
+        )
+
     async def test_pending_selection_reports_disabled_pixel_mode(self) -> None:
         await self.service.begin_selection(100, 1)
 
@@ -1515,7 +1646,8 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             response,
-            "像素立绘模式已禁用，请选择【初级】、【困难】或【中级】。",
+            "像素立绘模式已禁用，请选择"
+            "【初级】、【困难】、【噩梦】或【中级】。",
         )
         self.assertIn(100, self.service.pending)
 
@@ -1646,6 +1778,42 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("这是哪位干员的立绘？", header)
         self.assertNotIn("像素立绘？", header)
+
+    def test_nightmare_portrait_round_header_still_calls_it_portrait(self) -> None:
+        session = self.session()
+        session.mode = "portrait_nightmare"
+
+        header = self.service._round_header(session)
+
+        self.assertIn("这是哪位干员的立绘？", header)
+        self.assertNotIn("噩梦立绘？", header)
+
+    def test_nightmare_portrait_hint_expands_without_changing_effect(self) -> None:
+        session = self.session()
+        session.mode = "portrait_nightmare"
+        nightmare = NightmarePortrait(
+            gradient_png_bytes(),
+            effect="silhouette",
+        )
+        session.question = PreparedQuestion(
+            operator=self.answer,
+            mode="portrait_nightmare",
+            image=nightmare.render(),
+            media_state=nightmare,
+        )
+        before = tuple(nightmare.cropper.size)
+
+        text, image, changed = self.service._apply_hint(
+            session,
+            GameInput(10, 1000, 1, "甲", "提示"),
+        )
+
+        self.assertTrue(changed)
+        self.assertIsNotNone(image)
+        self.assertGreater(nightmare.cropper.size[0], before[0])
+        self.assertGreater(nightmare.cropper.size[1], before[1])
+        self.assertEqual(nightmare.effect, "silhouette")
+        self.assertIn("视野扩大", text)
 
     def test_pixel_portrait_hint_refines_image(self) -> None:
         session = self.session()

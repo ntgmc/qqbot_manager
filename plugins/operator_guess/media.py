@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageChops, ImageFilter, ImageOps, UnidentifiedImageError
 
 from .config import Config
 
@@ -52,6 +52,11 @@ class ImageCropper:
         (0.14, 0.14),
         (0.18, 0.10),
     )
+    NIGHTMARE_SIZE_RATIOS = (
+        (0.13, 0.21),
+        (0.17, 0.17),
+        (0.21, 0.13),
+    )
     HARD_ANCHORS = (
         (0.08, 0.18),
         (0.08, 0.50),
@@ -67,22 +72,27 @@ class ImageCropper:
         content: bytes,
         *,
         rng: random.Random | None = None,
-        difficulty: Literal["normal", "hard"] = "normal",
+        difficulty: Literal["normal", "hard", "nightmare"] = "normal",
         max_transparent_ratio: float | None = None,
     ) -> None:
         self.image = _load_portrait_image(content)
         self.rng = rng or random.Random()
-        if difficulty not in {"normal", "hard"}:
+        if difficulty not in {"normal", "hard", "nightmare"}:
             raise ValueError(f"未知立绘裁剪难度：{difficulty}")
         self.difficulty = difficulty
         self.max_transparent_ratio = (
             max_transparent_ratio
             if max_transparent_ratio is not None
-            else (45.0 if difficulty == "hard" else 30.0)
+            else (45.0 if difficulty in {"hard", "nightmare"} else 30.0)
         )
         if difficulty == "hard":
             width_ratio, height_ratio = self.rng.choice(self.HARD_SIZE_RATIOS)
             self.expand_ratio = 0.12
+        elif difficulty == "nightmare":
+            width_ratio, height_ratio = self.rng.choice(
+                self.NIGHTMARE_SIZE_RATIOS
+            )
+            self.expand_ratio = 0.14
         else:
             width_ratio = height_ratio = 0.20
             self.expand_ratio = 0.20
@@ -210,7 +220,7 @@ class ImageCropper:
         min_y = max(0, opaque_top - self.size[1] + 1)
         candidate_max_x = min(max_x, max(min_x, opaque_right - 1))
         candidate_max_y = min(max_y, max(min_y, opaque_bottom - 1))
-        if self.difficulty == "hard":
+        if self.difficulty in {"hard", "nightmare"}:
             positions = self._hard_positions(
                 min_x=min_x,
                 min_y=min_y,
@@ -269,7 +279,94 @@ class ImageCropper:
 
     def crop(self) -> bytes:
         output = io.BytesIO()
-        self.image.crop(self._box()).save(output, format="PNG", optimize=True)
+        self.cropped_image().save(output, format="PNG", optimize=True)
+        return output.getvalue()
+
+    def cropped_image(self) -> Image.Image:
+        return self.image.crop(self._box())
+
+
+class NightmarePortrait:
+    """Apply a stable silhouette, duotone, or line-art effect."""
+
+    EFFECTS = ("silhouette", "duotone", "outline")
+    DUOTONE_PALETTES = (
+        ((20, 24, 38), (235, 73, 96)),
+        ((15, 33, 42), (62, 214, 190)),
+        ((34, 27, 20), (241, 188, 74)),
+        ((28, 24, 42), (167, 139, 250)),
+    )
+    SILHOUETTE_COLOR = (88, 96, 112, 255)
+
+    def __init__(
+        self,
+        content: bytes,
+        *,
+        rng: random.Random | None = None,
+        effect: Literal["silhouette", "duotone", "outline"] | None = None,
+    ) -> None:
+        self.rng = rng or random.Random()
+        self.cropper = ImageCropper(
+            content,
+            rng=self.rng,
+            difficulty="nightmare",
+        )
+        selected_effect = effect or self.rng.choice(self.EFFECTS)
+        if selected_effect not in self.EFFECTS:
+            raise ValueError(f"未知噩梦立绘效果：{selected_effect}")
+        self.effect = selected_effect
+        self.palette = self.rng.choice(self.DUOTONE_PALETTES)
+
+    def expand(self) -> bool:
+        return self.cropper.expand()
+
+    @staticmethod
+    def _outline(image: Image.Image) -> Image.Image:
+        alpha = image.getchannel("A")
+        white_background = Image.new("RGBA", image.size, (255, 255, 255, 255))
+        composite = Image.alpha_composite(white_background, image)
+        luminance = ImageOps.grayscale(composite.convert("RGB")).filter(
+            ImageFilter.GaussianBlur(0.45)
+        )
+        detail_edges = luminance.filter(ImageFilter.FIND_EDGES)
+        alpha_edges = alpha.filter(ImageFilter.FIND_EDGES)
+        edges = ImageChops.lighter(detail_edges, alpha_edges)
+        edges = ImageOps.autocontrast(edges).filter(ImageFilter.MaxFilter(3))
+        line_art = edges.point(lambda value: 0 if value >= 40 else 255)
+        return Image.merge(
+            "RGBA",
+            (
+                line_art,
+                line_art,
+                line_art,
+                Image.new("L", image.size, 255),
+            ),
+        )
+
+    def _transform(self, image: Image.Image) -> Image.Image:
+        alpha = image.getchannel("A")
+        if self.effect == "silhouette":
+            transformed = Image.new("RGBA", image.size, self.SILHOUETTE_COLOR)
+            transformed.putalpha(alpha)
+            return transformed
+        if self.effect == "outline":
+            return self._outline(image)
+        grayscale = ImageOps.grayscale(image.convert("RGB"))
+        transformed = ImageOps.colorize(
+            grayscale,
+            black=self.palette[0],
+            white=self.palette[1],
+        ).convert("RGBA")
+        transformed.putalpha(alpha)
+        return transformed
+
+    def render(self) -> bytes:
+        output = io.BytesIO()
+        self._transform(self.cropper.cropped_image()).save(
+            output,
+            format="PNG",
+            optimize=True,
+        )
         return output.getvalue()
 
 

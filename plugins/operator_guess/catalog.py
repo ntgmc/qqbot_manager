@@ -18,6 +18,7 @@ from .media import (
     ImageCropper,
     MediaError,
     MediaStorageError,
+    NightmarePortrait,
     PermanentMediaError,
     PixelatedPortrait,
 )
@@ -725,15 +726,17 @@ class OperatorCatalog:
         return f"猜干员资源索引尚未就绪{detail}"
 
     def candidates(self, mode: GuessMode, excluded_ids: set[str]) -> list[OperatorInfo]:
+        portrait_mode = mode in {
+            "portrait",
+            "portrait_hard",
+            "portrait_nightmare",
+            "portrait_pixel",
+        }
         result = [
             operator
             for operator in self.operators
             if operator.operator_id not in excluded_ids
-            and (
-                operator.portrait_urls
-                if mode in {"portrait", "portrait_hard", "portrait_pixel"}
-                else operator.skills
-            )
+            and (operator.portrait_urls if portrait_mode else operator.skills)
         ]
         if not result and excluded_ids:
             return self.candidates(mode, set())
@@ -751,7 +754,12 @@ class OperatorCatalog:
         mode: GuessMode,
         operator: OperatorInfo,
     ) -> PreparedQuestion:
-        if mode in {"portrait", "portrait_hard", "portrait_pixel"}:
+        if mode in {
+            "portrait",
+            "portrait_hard",
+            "portrait_nightmare",
+            "portrait_pixel",
+        }:
             url = self.rng.choice(operator.portrait_urls)
             content = await self.assets.get_cached(url)
             if mode == "portrait_pixel":
@@ -761,6 +769,15 @@ class OperatorCatalog:
                     mode=mode,
                     image=pixelated.render(),
                     media_state=pixelated,
+                    hints=self._hints(operator),
+                )
+            if mode == "portrait_nightmare":
+                nightmare = NightmarePortrait(content, rng=self.rng)
+                return PreparedQuestion(
+                    operator=operator,
+                    mode=mode,
+                    image=nightmare.render(),
+                    media_state=nightmare,
                     hints=self._hints(operator),
                 )
             cropper = ImageCropper(

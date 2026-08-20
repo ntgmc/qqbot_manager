@@ -511,7 +511,7 @@ class ParserTests(unittest.TestCase):
             "admin", management_entry=False, topic="猜干员"
         )
         self.assertIn(
-            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            "@Bot 猜干员 [初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]",
             group_guess,
         )
         self.assertIn("@Bot 猜干员排行", group_guess)
@@ -526,17 +526,20 @@ class ParserTests(unittest.TestCase):
         self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
         self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)
         self.assertIn("管理 < 群主 < 超管 < 主人", group_guess)
+        self.assertIn("困难立绘优先展示角色外缘的小视野", group_guess)
+        self.assertIn("积分倍率为 3 倍", group_guess)
         self.assertIn(
-            "困难立绘积分倍率为普通立绘的 3 倍，技能为 2 倍",
+            "噩梦立绘在外缘裁剪上增加轮廓化、双色转色或黑白勾线",
             group_guess,
         )
+        self.assertIn("积分倍率为 4 倍；技能为 2 倍", group_guess)
         self.assertIn("像素立绘已禁用", group_guess)
 
         member_guess = build_help_text(
             "member", management_entry=False, topic="猜干员"
         )
         self.assertNotIn(
-            "@Bot 猜干员 [初级|困难|中级|立绘|困难立绘|技能]",
+            "@Bot 猜干员 [初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]",
             member_guess,
         )
         self.assertIn("@Bot 猜干员排行", member_guess)

@@ -320,7 +320,7 @@ async def handle_operator_guess(
     if mode is None:
         await operator_guess.finish(
             "用法：@Bot 猜干员 "
-            "[初级|困难|中级|立绘|困难立绘|技能]"
+            "[初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]"
         )
     error = await service.start_game(bot, group_id, mode)
     if error:
