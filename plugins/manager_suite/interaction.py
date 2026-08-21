@@ -173,6 +173,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("自动清理", "group", "super_admin", "none", True, "auto_cleanup", "自动清理 [开 天数 等级|关]", "管理自动清理"),
     CommandSpec("入群验证", "group", "group_owner", "none", True, "join_verification", "入群验证 [群聊 [分钟]|私聊 [分钟]|关|重入 允许|拒绝]", "管理新人入群验证"),
     CommandSpec("头衔申请", "group", "group_owner", "none", False, "title_request_settings", "头衔申请 [开 [等级 N] [入群 N] [连续 N]|关]", "管理成员头衔申请"),
+    CommandSpec("欢迎", "group", "group_owner", "none", False, "welcome", "欢迎 [文本|开|关|继承]", "管理本群欢迎语"),
     CommandSpec("状态", "group", "admin", "none", False, "status", "状态", "查看群状态"),
     CommandSpec("成员", "group", "admin", "none", False, "members", "成员 [未发言天数]", "查看成员活跃度"),
     CommandSpec("扫描", "group", "admin", "none", False, "scan", "扫描", "实时扫描本群"),
@@ -180,10 +181,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("导出", "group", "admin", "none", False, "export", "导出 <时间范围>", "导出归档消息"),
     CommandSpec("问答", "group", "admin", "none", False, "qa", "问答 [列表|加|改|改问|改答|删|权限 ...]", "管理本群问答"),
     CommandSpec("设置", "group", "admin", "none", False, "settings", "设置", "查看群设置"),
-    CommandSpec("容量", "group", "group_owner", "none", False, "capacity", "容量 <人数>", "设置容量阈值"),
-    CommandSpec("入口", "group", "super_admin", "none", True, "entry_group", "入口", "设置唯一入口群", management_only=True),
     CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量|操作编号]", "查看群审计"),
-    CommandSpec("帮助", "group", "member", "none", False, "help", "帮助 [分类]", "查看群命令帮助"),
+    CommandSpec("帮助", "group", "member", "none", False, "help", "帮助 [分类|命令]", "查看群命令帮助"),
     CommandSpec("解黑", "global", "super_admin", "qq", True, "blacklist_remove", "解黑 [分组] <QQ号|@成员>", "移出分组黑名单"),
     CommandSpec("全局问答", "global", "super_admin", "none", False, "global_qa", "全局问答 [分组] [列表|加|改|改问|改答|删 ...]", "管理分组全局问答"),
     CommandSpec("全局违禁词", "global", "super_admin", "none", False, "global_forbidden_words", "全局违禁词 [分组] [+|- <词>]", "管理分组统一违禁词"),
@@ -191,10 +190,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("全局锁群", "global", "super_admin", "none", True, "global_lock", "全局锁群 [分组] <分钟>", "锁定分组内目标群"),
     CommandSpec("全局解锁", "global", "super_admin", "none", False, "global_unlock", "全局解锁 [分组]", "解除分组内目标群锁定"),
     CommandSpec("全局欢迎", "global", "super_admin", "none", False, "global_welcome", "全局欢迎 [分组] [文本|开|关]", "管理分组统一欢迎语"),
-    CommandSpec("入口告警", "global", "super_admin", "none", False, "entry_alert", "入口告警 [分组] [开|关]", "管理分组入口容量告警"),
     CommandSpec("全局统计", "global", "super_admin", "none", False, "global_stats", "全局统计 [分组]", "查看分组跨群统计"),
     CommandSpec("全扫", "global", "super_admin", "none", False, "scan_all", "全扫 [分组]", "扫描分组内全部目标群"),
-    CommandSpec("换群", "global", "super_admin", "none", False, "switch_advice", "换群 [分组]", "查看分组入口换群建议"),
     CommandSpec("群组", "global", "admin", "none", False, "groups", "群组", "查看有权管理的群"),
     CommandSpec("黑名单", "global", "super_admin", "none", False, "blacklist", "黑名单 [分组] [数量]", "查看分组黑名单"),
     CommandSpec("清空黑名单", "global", "owner", "none", True, "blacklist_clear", "清空黑名单 [分组]", "清空分组黑名单"),
@@ -203,7 +200,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号|@成员>]", "管理动态超管"),
     CommandSpec("屏蔽对象", "global", "super_admin", "none", True, "response_blocked_users", "屏蔽对象 [加|删 <QQ号|@成员>]", "管理全局响应屏蔽对象"),
     CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量|操作编号]", "查看全局审计"),
-    CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类]", "查看可用命令"),
+    CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类|命令]", "查看可用命令"),
 )
 
 # These commands are owned by other plugins. Keep them out of the manager
@@ -466,50 +463,47 @@ GLOBAL_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "glob
 CANONICAL_WORDS = frozenset({spec.word for spec in COMMAND_SPECS} | {"确认"})
 
 HELP_CATEGORIES: tuple[str, ...] = (
-    "消息管理",
-    "成员管理",
+    "群管理",
     "内容管理",
-    "黑名单",
+    "黑名单管理",
     "群设置",
     "查询分析",
-    "问答",
+    "问答管理",
     "PRTS作业",
-    "猜干员",
+    "猜干员游戏",
     "截止提醒",
     "全局管理",
     "系统",
 )
 
 HELP_CATEGORY_BY_WORD: dict[str, str] = {
-    "撤回": "消息管理",
-    "禁言": "成员管理",
-    "踢": "成员管理",
-    "设管": "成员管理",
-    "撤管": "成员管理",
-    "申请头衔": "成员管理",
-    "警告": "成员管理",
-    "违规": "成员管理",
-    "撤警": "成员管理",
+    "撤回": "群管理",
+    "禁言": "群管理",
+    "踢": "群管理",
+    "设管": "群管理",
+    "撤管": "群管理",
+    "警告": "群管理",
+    "违规": "群管理",
+    "撤警": "群管理",
+    "清理": "群管理",
+    "自动清理": "群管理",
     "违禁词": "内容管理",
     "白名单": "内容管理",
     "全局违禁词": "内容管理",
     "全局同步": "内容管理",
-    "拉黑": "黑名单",
-    "解黑": "黑名单",
-    "黑名单": "黑名单",
-    "清空黑名单": "黑名单",
+    "拉黑": "黑名单管理",
+    "解黑": "黑名单管理",
+    "黑名单": "黑名单管理",
+    "清空黑名单": "黑名单管理",
     "锁群": "群设置",
     "解锁群": "群设置",
-    "清理": "群设置",
-    "自动清理": "群设置",
     "入群验证": "群设置",
+    "申请头衔": "群设置",
     "头衔申请": "群设置",
-    "容量": "群设置",
-    "入口": "群设置",
+    "欢迎": "群设置",
     "全局锁群": "群设置",
     "全局解锁": "群设置",
     "全局欢迎": "群设置",
-    "入口告警": "群设置",
     "状态": "查询分析",
     "成员": "查询分析",
     "扫描": "查询分析",
@@ -519,7 +513,6 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "审计": "查询分析",
     "全局统计": "查询分析",
     "全扫": "查询分析",
-    "换群": "查询分析",
     "群组": "查询分析",
     "关卡难度": "PRTS作业",
     "活动难度排行": "PRTS作业",
@@ -529,14 +522,14 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "干员统计": "PRTS作业",
     "作业数据状态": "PRTS作业",
     "刷新作业数据": "PRTS作业",
-    "猜干员": "猜干员",
-    "猜干员排行": "猜干员",
-    "猜干员积分": "猜干员",
-    "猜干员状态": "猜干员",
-    "猜干员别名": "猜干员",
+    "猜干员": "猜干员游戏",
+    "猜干员排行": "猜干员游戏",
+    "猜干员积分": "猜干员游戏",
+    "猜干员状态": "猜干员游戏",
+    "猜干员别名": "猜干员游戏",
     "提醒": "截止提醒",
-    "问答": "问答",
-    "全局问答": "问答",
+    "问答": "问答管理",
+    "全局问答": "问答管理",
     "群别名": "全局管理",
     "管理分组": "全局管理",
     "超管": "全局管理",
@@ -558,6 +551,24 @@ HELP_DETAILS_BY_TOPIC: dict[str, tuple[str, ...]] = {
         "- 噩梦立绘在外缘裁剪上增加伪彩错色、双色转色或黑白勾线，积分倍率为 4 倍；技能为 2 倍。",
         "- 同批答案只结算第一条有效正确答案；未知、重复答案和重复消息不消耗机会。",
         "- 每位干员可有多个别名；管理及以上权限可添加或删除全局自定义别名。",
+    ),
+}
+HELP_DETAILS_BY_TOPIC["猜干员游戏"] = HELP_DETAILS_BY_TOPIC["猜干员"]
+
+HELP_USAGES_BY_WORD: dict[str, tuple[str, ...]] = {
+    "入群验证": (
+        "入群验证",
+        "入群验证 群聊 [1–60分钟]",
+        "入群验证 私聊 [1–60分钟]",
+        "入群验证 重入 允许|拒绝",
+        "入群验证 关",
+    ),
+    "欢迎": (
+        "欢迎",
+        "欢迎 <文本>",
+        "欢迎 开",
+        "欢迎 关",
+        "欢迎 继承",
     ),
 }
 
@@ -696,11 +707,6 @@ def build_help_text(
         for spec in help_specs
         if role_allows(role, spec.minimum_role)
         and (management_entry or spec.scope == "group")
-        and (
-            not topic
-            or spec.word == topic
-            or HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == topic
-        )
     ]
     if not specs:
         return "没有匹配且当前角色可执行的规范命令。"
@@ -708,7 +714,7 @@ def build_help_text(
         (spec.scope, spec.word, spec.usage): spec for spec in specs
     }
 
-    def command_line(spec: CommandSpec) -> str:
+    def command_prefix(spec: CommandSpec) -> str:
         prefix = "" if private_chat else "@Bot "
         if (
             management_entry
@@ -716,15 +722,20 @@ def build_help_text(
             and spec not in HELP_ONLY_SPECS
         ):
             prefix += "<群> "
-        return f"{prefix}{spec.usage} — {spec.description}"
+        return prefix
+
+    def command_line(spec: CommandSpec) -> str:
+        return f"{command_prefix(spec)}{spec.usage}"
 
     if not topic:
         categories: list[str] = []
         for category in HELP_CATEGORIES:
-            count = sum(
-                1
+            count = len(
+                {
+                    (spec.scope, spec.word)
                 for spec in unique.values()
                 if HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == category
+                }
             )
             if count:
                 categories.append(f"{category}（{count} 条）")
@@ -733,7 +744,7 @@ def build_help_text(
         lines = ["可用分类："]
         lines.extend(f"{index}. {category}" for index, category in enumerate(categories, 1))
         hint = "帮助 <分类>" if private_chat else "@Bot 帮助 <分类>"
-        lines.append(f"发送 {hint} 查看命令。")
+        lines.append(f"发送 {hint} 查看分类下的命令。")
         return "\n".join(lines)
 
     category_specs = [
@@ -742,12 +753,36 @@ def build_help_text(
         if HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == topic
     ]
     word_specs = [spec for spec in unique.values() if spec.word == topic]
-    selected = category_specs or word_specs
-    if not selected:
+    if category_specs:
+        command_specs: dict[tuple[str, str], CommandSpec] = {}
+        for spec in category_specs:
+            command_specs.setdefault((spec.scope, spec.word), spec)
+        lines = [f"{topic}："]
+        lines.extend(
+            f"{command_prefix(spec)}{spec.word} — {spec.description}"
+            for spec in command_specs.values()
+        )
+        hint = "帮助 <命令>" if private_chat else "@Bot 帮助 <命令>"
+        lines.append(f"发送 {hint} 查看具体用法。")
+        lines.extend(HELP_DETAILS_BY_TOPIC.get(topic, ()))
+        return "\n".join(lines)
+
+    if not word_specs:
         hint = "帮助" if private_chat else "@Bot 帮助"
         return f"没有找到分类或命令：{topic}；发送 {hint} 查看可用分类。"
+
     lines = [f"{topic}："]
-    lines.extend(command_line(spec) for spec in selected)
+    detailed_usages = HELP_USAGES_BY_WORD.get(topic)
+    if detailed_usages:
+        spec = word_specs[0]
+        lines.extend(
+            f"{command_prefix(spec)}{usage}"
+            for usage in detailed_usages
+        )
+    else:
+        lines.extend(command_line(spec) for spec in word_specs)
+    descriptions = list(dict.fromkeys(spec.description for spec in word_specs))
+    lines.extend(f"说明：{description}" for description in descriptions)
     lines.extend(HELP_DETAILS_BY_TOPIC.get(topic, ()))
     return "\n".join(lines)
 

@@ -29,7 +29,7 @@ QQ Bot Manager 是一个基于 [NoneBot2](https://nonebot.dev/) 与 Milky 适配
 ### 群运营
 
 - 定时锁群、自动解锁和分组批量控制；
-- 分组欢迎语、入口群容量监控和管理群告警；
+- 单群欢迎语与分组统一欢迎语；
 - 单群问答与分组问答，支持精确、正则、模糊匹配和图片答案；
 - 管理召唤关键词转发，自动通知管理群中的超管及以上权限成员；
 - 消息归档、时间范围分析、Markdown/PNG 报告和消息导出；
@@ -182,10 +182,8 @@ uv run python bot.py
 | `CLEANUP_MAX_LEVEL_DEFAULT` | `10` | 人工清理默认最高群等级 |
 | `CLEANUP_ACTION_DELAY_SECONDS` | `1.0` | 连续成员操作之间的等待秒数 |
 | `CLEANUP_AUTO_INTERVAL_HOURS` | `24` | 自动清理检查周期 |
-| `GROUP_CAPACITY_RESERVE` | `20` | 计算入口群容量阈值时预留的人数 |
 | `MEMBER_SCAN_INTERVAL_HOURS` | `24` | 成员扫描周期 |
 | `MEMBER_SCAN_INITIAL_DELAY_SECONDS` | `120` | 启动后执行成员扫描前的等待秒数 |
-| `CAPACITY_ALERT_COOLDOWN_HOURS` | `12` | 入口群容量告警冷却时间 |
 
 ### 消息分析模型
 
@@ -254,6 +252,7 @@ OPERATOR_GUESS_CACHE_DIRECTORY=data/operator_guess_cache
 @Bot 撤回 20
 @Bot 违禁词 + 广告
 @Bot 问答 加 精确 下载地址 => https://example.com/download
+@Bot 欢迎 欢迎加入本群
 @Bot 入群验证 群聊 5
 @Bot 确认
 ```

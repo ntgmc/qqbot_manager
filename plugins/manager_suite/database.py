@@ -21,6 +21,7 @@ MIGRATION_V7 = "0007_question_answers"
 MIGRATION_V8 = "0008_primary_management_group"
 MIGRATION_V9 = "0009_title_requests"
 MIGRATION_V10 = "0010_response_blocked_users"
+MIGRATION_V11 = "0011_group_welcome_overrides"
 DEFAULT_MANAGEMENT_GROUP_ID = 1
 DEFAULT_MANAGEMENT_GROUP_NAME = "默认"
 
@@ -121,6 +122,10 @@ class Database:
                 connection.execute(
                     "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (MIGRATION_V10, int(time.time())),
+                )
+                connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                    (MIGRATION_V11, int(time.time())),
                 )
                 connection.commit()
             except Exception:
@@ -234,6 +239,8 @@ class Database:
                 title_request_min_level INTEGER,
                 title_request_min_join_days INTEGER,
                 title_request_min_streak_days INTEGER,
+                welcome_text TEXT,
+                welcome_enabled INTEGER,
                 updated_at INTEGER NOT NULL
             )
             """,
@@ -272,6 +279,8 @@ class Database:
             "title_request_min_level": "INTEGER",
             "title_request_min_join_days": "INTEGER",
             "title_request_min_streak_days": "INTEGER",
+            "welcome_text": "TEXT",
+            "welcome_enabled": "INTEGER",
         }
         for column, definition in setting_additions.items():
             if column not in setting_columns:
@@ -320,6 +329,8 @@ class Database:
                     title_request_min_level INTEGER,
                     title_request_min_join_days INTEGER,
                     title_request_min_streak_days INTEGER,
+                    welcome_text TEXT,
+                    welcome_enabled INTEGER,
                     updated_at INTEGER NOT NULL
                 )
                 """
@@ -332,14 +343,16 @@ class Database:
                     cleanup_inactive_days, cleanup_max_level,
                     last_auto_cleanup_at, title_request_enabled,
                     title_request_min_level, title_request_min_join_days,
-                    title_request_min_streak_days, updated_at
+                    title_request_min_streak_days, welcome_text,
+                    welcome_enabled, updated_at
                 )
                 SELECT group_id, capacity_alert_threshold, is_website_entry,
                        last_capacity_alert_at, auto_cleanup_enabled,
                        cleanup_inactive_days, cleanup_max_level,
                        last_auto_cleanup_at, title_request_enabled,
                        title_request_min_level, title_request_min_join_days,
-                       title_request_min_streak_days, updated_at
+                       title_request_min_streak_days, welcome_text,
+                       welcome_enabled, updated_at
                 FROM group_settings
                 """
             )
@@ -1301,14 +1314,6 @@ class Database:
 
         return await self._read(select)
 
-    async def set_capacity_threshold(self, group_id: int, threshold: int) -> None:
-        await self._upsert_group_setting(
-            group_id,
-            "capacity_alert_threshold = excluded.capacity_alert_threshold",
-            "capacity_alert_threshold",
-            threshold,
-        )
-
     async def _upsert_group_setting(
         self,
         group_id: int,
@@ -1436,51 +1441,6 @@ class Database:
             run_at,
         )
 
-    async def set_website_entry_group(
-        self,
-        group_id: int,
-        *,
-        management_group_id: int | None = None,
-    ) -> None:
-        updated_at = int(time.time())
-
-        def update(connection: sqlite3.Connection) -> None:
-            scope_id = management_group_id
-            if scope_id is None:
-                assignment = connection.execute(
-                    """
-                    SELECT management_group_id FROM management_group_members
-                    WHERE group_id = ?
-                    """,
-                    (group_id,),
-                ).fetchone()
-                scope_id = (
-                    int(assignment["management_group_id"])
-                    if assignment is not None
-                    else DEFAULT_MANAGEMENT_GROUP_ID
-                )
-            connection.execute(
-                """
-                UPDATE management_group_settings
-                SET entry_group_id = ?, updated_at = ?
-                WHERE management_group_id = ?
-                """,
-                (group_id, updated_at, scope_id),
-            )
-            if scope_id == DEFAULT_MANAGEMENT_GROUP_ID:
-                connection.execute("UPDATE group_settings SET is_website_entry = 0")
-                connection.execute(
-                    """
-                    INSERT INTO group_settings(group_id, is_website_entry, updated_at)
-                    VALUES (?, 1, ?)
-                    ON CONFLICT(group_id) DO UPDATE SET
-                        is_website_entry = 1, updated_at = excluded.updated_at
-                    """,
-                    (group_id, updated_at),
-                )
-
-        await self._write(update)
-
     async def get_group_setting(self, group_id: int) -> dict[str, Any] | None:
         def select(connection: sqlite3.Connection) -> dict[str, Any] | None:
             row = connection.execute(
@@ -1490,47 +1450,51 @@ class Database:
 
         return await self._read(select)
 
-    async def get_website_entry_group(
+    async def update_group_welcome(
         self,
-        management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
-    ) -> int | None:
-        def select(connection: sqlite3.Connection) -> int | None:
-            row = connection.execute(
+        group_id: int,
+        *,
+        welcome_text: str | None,
+        welcome_enabled: bool | None,
+    ) -> None:
+        updated_at = int(time.time())
+
+        def upsert(connection: sqlite3.Connection) -> None:
+            connection.execute(
                 """
-                SELECT entry_group_id FROM management_group_settings
-                WHERE management_group_id = ?
+                INSERT INTO group_settings(
+                    group_id, welcome_text, welcome_enabled, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    welcome_text = excluded.welcome_text,
+                    welcome_enabled = excluded.welcome_enabled,
+                    updated_at = excluded.updated_at
                 """,
-                (management_group_id,),
-            ).fetchone()
-            return (
-                int(row["entry_group_id"])
-                if row is not None and row["entry_group_id"] is not None
-                else None
+                (
+                    group_id,
+                    welcome_text,
+                    None if welcome_enabled is None else int(welcome_enabled),
+                    updated_at,
+                ),
             )
 
+        await self._write(upsert)
+
+    async def list_group_welcome_settings(self) -> dict[int, dict[str, Any]]:
+        def select(connection: sqlite3.Connection) -> dict[int, dict[str, Any]]:
+            return {
+                int(row["group_id"]): dict(row)
+                for row in connection.execute(
+                    """
+                    SELECT group_id, welcome_text, welcome_enabled
+                    FROM group_settings
+                    WHERE welcome_text IS NOT NULL
+                       OR welcome_enabled IS NOT NULL
+                    """
+                )
+            }
+
         return await self._read(select)
-
-    async def should_send_capacity_alert(
-        self,
-        *,
-        group_id: int,
-        now: int,
-        cooldown_seconds: int,
-    ) -> bool:
-        setting = await self.get_group_setting(group_id)
-        return bool(
-            setting is None
-            or setting["last_capacity_alert_at"] is None
-            or now - int(setting["last_capacity_alert_at"]) >= cooldown_seconds
-        )
-
-    async def mark_capacity_alert_sent(self, group_id: int, sent_at: int) -> None:
-        await self._upsert_group_setting(
-            group_id,
-            "last_capacity_alert_at = excluded.last_capacity_alert_at",
-            "last_capacity_alert_at",
-            sent_at,
-        )
 
     async def list_super_admins(self) -> list[dict[str, Any]]:
         return await self._list_table("super_admins", "created_at DESC")
@@ -2848,7 +2812,6 @@ class Database:
             "forbidden_sync_enabled",
             "welcome_text",
             "welcome_enabled",
-            "entry_alert_enabled",
         }
         if not values or not set(values) <= allowed:
             raise ValueError("invalid global setting")

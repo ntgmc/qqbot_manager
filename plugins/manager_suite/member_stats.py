@@ -9,7 +9,7 @@ from typing import Any
 from nonebot import get_bots, get_driver, logger
 from nonebot.adapters.milky import Bot
 
-from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
+from .database import plugin_config, store
 from .interaction import new_operation_id
 from .notifications import send_admin_alert, send_owner_alert
 from .permissions import permissions, target_group_ids
@@ -348,191 +348,6 @@ def format_cleanup_execution(
     return "\n".join(lines)
 
 
-async def resolve_capacity_threshold(group: Any) -> int:
-    setting = await store.get_group_setting(int(group.group_id))
-    if setting and setting["capacity_alert_threshold"] is not None:
-        return int(setting["capacity_alert_threshold"])
-    return max(group.max_member_count - plugin_config.group_capacity_reserve, 1)
-
-
-async def build_switch_advice(
-    bot: Bot,
-    requested_entry_group_id: int | None = None,
-    *,
-    management_group_id: int = DEFAULT_MANAGEMENT_GROUP_ID,
-) -> str:
-    all_groups = await bot.get_group_list(no_cache=True)
-    groups = [
-        group
-        for group in all_groups
-        if int(group.group_id) in target_group_ids(management_group_id)
-    ]
-    if not groups:
-        raise ValueError("Bot 当前没有获取到任何受管群信息。")
-
-    entry_group_id = requested_entry_group_id
-    if entry_group_id is None:
-        entry_group_id = await store.get_website_entry_group(management_group_id)
-    if (
-        entry_group_id is None
-        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
-        and plugin_config.website_entry_group_id
-        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
-    ):
-        entry_group_id = plugin_config.website_entry_group_id
-    if entry_group_id is None:
-        raise ValueError(
-            "尚未设置官网入口群，请在管理群发送：@Bot <群> 入口"
-        )
-
-    group_map = {int(group.group_id): group for group in groups}
-    entry = group_map.get(int(entry_group_id))
-    if entry is None:
-        raise ValueError("官网入口群不在 MANAGED_GROUP_IDS 中或 Bot 不在该群。")
-
-    now = int(time.time())
-    for group in groups:
-        await store.save_group_snapshot(
-            group_id=int(group.group_id),
-            group_name=group.group_name,
-            member_count=group.member_count,
-            max_member_count=group.max_member_count,
-            snapshot_at=now,
-        )
-
-    threshold = await resolve_capacity_threshold(entry)
-    candidates = sorted(
-        (group for group in groups if int(group.group_id) != int(entry.group_id)),
-        key=lambda group: (
-            group.max_member_count - group.member_count,
-            -group.member_count,
-        ),
-        reverse=True,
-    )
-    usable_candidates = [
-        group
-        for group in candidates
-        if group.max_member_count - group.member_count
-        > plugin_config.group_capacity_reserve
-    ]
-
-    lines = [
-        "【官网入口换群建议】",
-        f"当前入口群：{entry.group_name}（{entry.group_id}）",
-        f"当前人数：{entry.member_count}/{entry.max_member_count}",
-        f"告警阈值：{threshold}",
-    ]
-
-    if entry.member_count < threshold:
-        lines.append("结论：当前尚未达到换群阈值，可继续使用现入口群。")
-    elif usable_candidates:
-        recommended = usable_candidates[0]
-        free_slots = recommended.max_member_count - recommended.member_count
-        lines.extend(
-            [
-                "结论：入口群已达到或超过阈值，建议人工更换官网入口。",
-                f"推荐目标：{recommended.group_name}（{recommended.group_id}）",
-                f"目标人数：{recommended.member_count}/{recommended.max_member_count}",
-                f"目标剩余名额：{free_slots}",
-            ]
-        )
-    else:
-        lines.append(
-            "结论：入口群已达到阈值，但没有剩余名额充足的受管群，"
-            "建议先清理沉默成员或准备新群。"
-        )
-
-    lines.append("说明：Bot 只给出建议，不会自动修改官网入口。")
-    return "\n".join(lines)
-
-
-async def monitor_capacity(
-    bot: Bot,
-    requested_group_id: int | None = None,
-    *,
-    management_group_id: int | None = None,
-) -> None:
-    scope_id = management_group_id
-    if scope_id is None and requested_group_id is not None:
-        scope_id = await store.management_group_for_group(requested_group_id)
-    if scope_id is None:
-        scope_id = DEFAULT_MANAGEMENT_GROUP_ID
-    global_setting = await store.get_global_settings(scope_id)
-    if not bool(global_setting["entry_alert_enabled"]):
-        return
-    entry_group_id = await store.get_website_entry_group(scope_id)
-    if (
-        entry_group_id is None
-        and scope_id == DEFAULT_MANAGEMENT_GROUP_ID
-        and plugin_config.website_entry_group_id
-        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
-    ):
-        entry_group_id = plugin_config.website_entry_group_id
-    if (
-        entry_group_id is None
-        or entry_group_id not in target_group_ids(scope_id)
-    ):
-        return
-    if requested_group_id is not None and requested_group_id != entry_group_id:
-        return
-    groups = await bot.get_group_list(no_cache=True)
-    now = int(time.time())
-    cooldown = plugin_config.capacity_alert_cooldown_hours * 3_600
-
-    for group in groups:
-        group_id = int(group.group_id)
-        if group_id != entry_group_id:
-            continue
-
-        await store.save_group_snapshot(
-            group_id=group_id,
-            group_name=group.group_name,
-            member_count=group.member_count,
-            max_member_count=group.max_member_count,
-            snapshot_at=now,
-        )
-        threshold = await resolve_capacity_threshold(group)
-        if group.member_count < threshold:
-            continue
-        if not await store.should_send_capacity_alert(
-            group_id=group_id,
-            now=now,
-            cooldown_seconds=cooldown,
-        ):
-            continue
-
-        operation_id = new_operation_id()
-        try:
-            await send_admin_alert(
-                bot,
-                "入口群容量告警\n"
-                f"群：{group.group_name}（{group_id}）\n"
-                f"人数：{group.member_count}/{group.max_member_count}\n"
-                f"阈值：{threshold}",
-            )
-        except Exception as error:
-            await store.record_audit(
-                operation_id=operation_id,
-                actor_id=int(bot.self_id),
-                actor_role="bot",
-                action="entry_capacity_alert",
-                target_group_id=group_id,
-                outcome="platform_failure",
-                detail=f"threshold={threshold};error={type(error).__name__}",
-            )
-            raise
-        await store.mark_capacity_alert_sent(group_id, now)
-        await store.record_audit(
-            operation_id=operation_id,
-            actor_id=int(bot.self_id),
-            actor_role="bot",
-            action="entry_capacity_alert",
-            target_group_id=group_id,
-            outcome="success",
-            detail=f"member_count={group.member_count};threshold={threshold}",
-        )
-
-
 async def run_full_member_scan(bot: Bot) -> None:
     for group_id in sorted(target_group_ids()):
         try:
@@ -669,15 +484,10 @@ async def member_monitor_loop() -> None:
 
         bot = bots[0]
         try:
-            for management_group in await store.list_management_groups():
-                await monitor_capacity(
-                    bot,
-                    management_group_id=int(management_group["id"]),
-                )
             await run_full_member_scan(bot)
             await run_automatic_cleanups(bot)
         except Exception:
-            logger.exception("定时群容量/成员扫描任务失败")
+            logger.exception("定时成员扫描任务失败")
 
         await asyncio.sleep(max(plugin_config.member_scan_interval_hours, 1) * 3_600)
 

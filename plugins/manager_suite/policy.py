@@ -36,7 +36,12 @@ class ManagementGroupPolicy:
     forbidden_sync_enabled: bool
     welcome_text: str
     welcome_enabled: bool
-    entry_alert_enabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class GroupWelcomePolicy:
+    welcome_text: str | None
+    welcome_enabled: bool | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +51,7 @@ class PolicySnapshot:
     whitelist: frozenset[tuple[int, int]]
     settings: dict[int, ManagementGroupPolicy]
     assignments: dict[int, int]
+    welcome_overrides: dict[int, GroupWelcomePolicy]
 
     def management_group_id_for(self, group_id: int) -> int:
         return self.assignments.get(group_id, DEFAULT_MANAGEMENT_GROUP_ID)
@@ -54,28 +60,52 @@ class PolicySnapshot:
         return self.blacklists.get(self.management_group_id_for(group_id), frozenset())
 
     def settings_for(self, group_id: int) -> ManagementGroupPolicy:
-        return self.settings.get(
+        settings = self.settings.get(
             self.management_group_id_for(group_id),
-            ManagementGroupPolicy(False, "", False, False),
+            ManagementGroupPolicy(False, "", False),
+        )
+        override = self.welcome_overrides.get(group_id)
+        if override is None:
+            return settings
+        return ManagementGroupPolicy(
+            forbidden_sync_enabled=settings.forbidden_sync_enabled,
+            welcome_text=(
+                override.welcome_text
+                if override.welcome_text is not None
+                else settings.welcome_text
+            ),
+            welcome_enabled=(
+                override.welcome_enabled
+                if override.welcome_enabled is not None
+                else settings.welcome_enabled
+            ),
         )
 
 
 class PolicyCache:
     def __init__(self) -> None:
         self.snapshot = PolicySnapshot(
-            {}, (), frozenset(), {}, {}
+            {}, (), frozenset(), {}, {}, {}
         )
         self._lock = asyncio.Lock()
         self._initialized = False
 
     async def refresh(self) -> None:
         async with self._lock:
-            blacklists, words, whitelist, settings, assignments = await asyncio.gather(
+            (
+                blacklists,
+                words,
+                whitelist,
+                settings,
+                assignments,
+                welcome_overrides,
+            ) = await asyncio.gather(
                 store.list_blacklist_ids_by_management_group(),
                 store.list_forbidden_words(),
                 store.get_whitelist_pairs(),
                 store.list_global_settings(),
                 store.list_management_group_assignments(),
+                store.list_group_welcome_settings(),
             )
             self.snapshot = PolicySnapshot(
                 blacklists=blacklists,
@@ -98,11 +128,25 @@ class PolicyCache:
                         forbidden_sync_enabled=bool(value["forbidden_sync_enabled"]),
                         welcome_text=str(value["welcome_text"]),
                         welcome_enabled=bool(value["welcome_enabled"]),
-                        entry_alert_enabled=bool(value["entry_alert_enabled"]),
                     )
                     for management_group_id, value in settings.items()
                 },
                 assignments=assignments,
+                welcome_overrides={
+                    group_id: GroupWelcomePolicy(
+                        welcome_text=(
+                            str(value["welcome_text"])
+                            if value["welcome_text"] is not None
+                            else None
+                        ),
+                        welcome_enabled=(
+                            bool(value["welcome_enabled"])
+                            if value["welcome_enabled"] is not None
+                            else None
+                        ),
+                    )
+                    for group_id, value in welcome_overrides.items()
+                },
             )
             self._initialized = True
 
@@ -371,8 +415,3 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
     verification_started = await start_join_verification(bot, group_id, user_id)
     if not verification_started:
         await send_welcome(bot, group_id, user_id)
-
-    if policy_cache.snapshot.settings_for(group_id).entry_alert_enabled:
-        from .member_stats import monitor_capacity
-
-        await monitor_capacity(bot, requested_group_id=group_id)

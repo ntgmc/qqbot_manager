@@ -99,10 +99,14 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed.spec.handler, "response_blocked_users")
         self.assertEqual(parsed.spec.minimum_role, "super_admin")
         self.assertTrue(parsed.spec.confirmation)
-        self.assertIn(
-            "屏蔽对象 [加|删 <QQ号|@成员>]",
-            build_help_text("owner", management_entry=True, topic="全局管理"),
+        global_help = build_help_text(
+            "owner", management_entry=True, topic="全局管理"
         )
+        self.assertIn("@Bot 屏蔽对象 — 管理全局响应屏蔽对象", global_help)
+        command_help = build_help_text(
+            "owner", management_entry=True, topic="屏蔽对象"
+        )
+        self.assertIn("屏蔽对象 [加|删 <QQ号|@成员>]", command_help)
 
         await self.database.add_response_blocked_user(3_001, 2_001)
         service = ResponseBlockService()

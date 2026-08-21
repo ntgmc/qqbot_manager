@@ -74,6 +74,7 @@ from plugins.manager_suite.management import (
     handle_recall,
     handle_title_request,
     handle_title_request_settings,
+    handle_welcome,
     handle_warn,
 )
 from plugins.manager_suite.member_stats import (
@@ -83,10 +84,10 @@ from plugins.manager_suite.member_stats import (
     get_inactive_members,
     run_automatic_cleanups,
     select_cleanup_batch,
-    monitor_capacity,
 )
 from plugins.manager_suite.notifications import send_admin_alert, send_owner_alert
 from plugins.manager_suite.policy import (
+    GroupWelcomePolicy,
     ManagementGroupPolicy,
     PolicyCache,
     PolicySnapshot,
@@ -132,7 +133,7 @@ def make_policy_snapshot(
     words: tuple[tuple[int, int, int | None, str], ...] = (),
     welcome_text: str = "",
     welcome_enabled: bool = False,
-    entry_alert_enabled: bool = False,
+    welcome_overrides: dict[int, GroupWelcomePolicy] | None = None,
 ) -> PolicySnapshot:
     return PolicySnapshot(
         blacklists={DEFAULT_MANAGEMENT_GROUP_ID: blacklist},
@@ -143,10 +144,10 @@ def make_policy_snapshot(
                 forbidden_sync_enabled=False,
                 welcome_text=welcome_text,
                 welcome_enabled=welcome_enabled,
-                entry_alert_enabled=entry_alert_enabled,
             )
         },
         assignments={},
+        welcome_overrides=welcome_overrides or {},
     )
 
 
@@ -176,7 +177,7 @@ class NotificationRoutingTests(unittest.IsolatedAsyncioTestCase):
             "effective_super_admin_ids",
             AsyncMock(return_value=frozenset({2_001})),
         ):
-            await send_admin_alert(bot, "入口群容量告警")
+            await send_admin_alert(bot, "管理告警")
 
         bot.send_group_message.assert_awaited_once()
         self.assertEqual(
@@ -283,6 +284,7 @@ class ParserTests(unittest.TestCase):
             ("分析6时", "分析", "6时"),
             ("问答列表", "问答", "列表"),
             ("帮助PRTS作业", "帮助", "PRTS作业"),
+            ("欢迎欢迎新人", "欢迎", "欢迎新人"),
         ):
             compact = parse_flat_command(
                 text,
@@ -311,6 +313,25 @@ class ParserTests(unittest.TestCase):
                 managed_group_ids={2101, 2102},
             )
         )
+
+    def test_removed_entry_commands_are_not_parsed(self) -> None:
+        cases = (
+            ("容量 480", 2101, None),
+            ("二群 入口", 1000, {"二群": 2102}),
+            ("入口告警 开", 1000, None),
+            ("换群", 1000, None),
+        )
+        for command, chat_group_id, aliases in cases:
+            with self.subTest(command=command):
+                self.assertIsNone(
+                    parse_flat_command(
+                        command,
+                        chat_group_id=chat_group_id,
+                        management_group_id=1000,
+                        managed_group_ids={2101, 2102},
+                        aliases=aliases,
+                    )
+                )
 
     def test_title_request_matches_bounded_natural_language(self) -> None:
         cases = {
@@ -468,85 +489,94 @@ class ParserTests(unittest.TestCase):
         self.assertFalse(role_allows("admin", "group_owner"))
         self.assertFalse(role_is_above("admin", "admin"))
 
-    def test_help_is_categorized_second_level_menu(self) -> None:
+    def test_help_uses_category_and_command_detail_levels(self) -> None:
         group_help = build_help_text("admin", management_entry=False)
         self.assertIn("可用分类：", group_help)
-        self.assertIn("消息管理", group_help)
+        self.assertIn("群管理", group_help)
         self.assertIn("PRTS作业", group_help)
-        self.assertIn("猜干员", group_help)
+        self.assertIn("猜干员游戏", group_help)
+        self.assertNotIn("消息管理", group_help)
+        self.assertNotIn("成员管理", group_help)
         self.assertNotIn("系统", group_help)
         self.assertNotIn("@Bot 撤回 [", group_help)
-        self.assertNotIn("@Bot 帮助 [分类]", group_help)
+        self.assertNotIn("@Bot 帮助 [分类|命令]", group_help)
         self.assertNotIn("全局锁群", group_help)
         self.assertNotIn("违禁词", group_help)
 
         group_system = build_help_text(
             "admin", management_entry=False, topic="系统"
         )
-        self.assertNotIn("@Bot 帮助 [分类]", group_system)
+        self.assertNotIn("@Bot 帮助 [分类|命令]", group_system)
 
-        group_members = build_help_text(
-            "admin", management_entry=False, topic="成员管理"
+        group_management = build_help_text(
+            "admin", management_entry=False, topic="群管理"
         )
-        self.assertIn("@Bot 禁言 <QQ号|@成员>", group_members)
-        self.assertIn("@Bot 警告 <QQ号|@成员>", group_members)
-        self.assertNotIn("全局锁群", group_members)
+        self.assertIn("@Bot 撤回 — 撤回回复消息或最近消息", group_management)
+        self.assertIn("@Bot 禁言 — 禁言或解禁成员", group_management)
+        self.assertIn("@Bot 踢 — 踢出成员", group_management)
+        self.assertNotIn("<QQ号|@成员>", group_management)
+        self.assertNotIn("全局锁群", group_management)
+
+        mute_help = build_help_text(
+            "admin", management_entry=False, topic="禁言"
+        )
+        self.assertIn("@Bot 禁言 <QQ号|@成员> [分钟]", mute_help)
 
         group_prts = build_help_text(
             "admin", management_entry=False, topic="PRTS作业"
         )
+        self.assertIn("@Bot 关卡难度 — 查询 PRTS 关卡难度", group_prts)
+        self.assertIn("@Bot 活动难度排行", group_prts)
+        self.assertNotIn("刷新作业数据", group_prts)
+        stage_help = build_help_text(
+            "admin", management_entry=False, topic="关卡难度"
+        )
         self.assertIn(
             "@Bot 关卡难度 <关卡代号或名称> [综合|普通|突袭]",
-            group_prts,
+            stage_help,
         )
-        self.assertIn("@Bot 活动难度排行 [页码]", group_prts)
-        self.assertIn("@Bot 难度排行 [综合|普通|突袭] [分类] [页码]", group_prts)
-        self.assertIn("@Bot 低配排行 [综合|普通|突袭] [分类] [页码]", group_prts)
-        self.assertIn("@Bot 干员排行 [出场|关联]", group_prts)
-        self.assertIn("@Bot 干员统计 <干员名>", group_prts)
-        self.assertIn("@Bot 作业数据状态", group_prts)
-        self.assertNotIn("刷新作业数据", group_prts)
 
         group_guess = build_help_text(
+            "admin", management_entry=False, topic="猜干员游戏"
+        )
+        self.assertIn("@Bot 猜干员 —", group_guess)
+        self.assertIn("@Bot 猜干员排行", group_guess)
+        guess_help = build_help_text(
             "admin", management_entry=False, topic="猜干员"
         )
         self.assertIn(
             "@Bot 猜干员 [初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]",
-            group_guess,
+            guess_help,
         )
-        self.assertIn("@Bot 猜干员排行", group_guess)
-        self.assertIn("@Bot 猜干员积分", group_guess)
-        self.assertIn("@Bot 猜干员状态", group_guess)
-        self.assertIn("@Bot 猜干员别名 查看 <干员名>", group_guess)
-        self.assertIn(
-            "@Bot 猜干员别名 添加 <干员名> <别名1> [别名2 ...]",
-            group_guess,
-        )
-        self.assertIn("@Bot 猜干员别名 删除 <别名>", group_guess)
-        self.assertIn("开局后所有成员直接发送干员名答题", group_guess)
-        self.assertIn("发起和结束游戏需要管理及以上权限", group_guess)
-        self.assertIn("管理 < 群主 < 超管 < 主人", group_guess)
-        self.assertIn("困难立绘优先展示角色外缘的小视野", group_guess)
-        self.assertIn("积分倍率为 3 倍", group_guess)
+        self.assertIn("开局后所有成员直接发送干员名答题", guess_help)
+        self.assertIn("发起和结束游戏需要管理及以上权限", guess_help)
+        self.assertIn("管理 < 群主 < 超管 < 主人", guess_help)
+        self.assertIn("困难立绘优先展示角色外缘的小视野", guess_help)
+        self.assertIn("积分倍率为 3 倍", guess_help)
         self.assertIn(
             "噩梦立绘在外缘裁剪上增加伪彩错色、双色转色或黑白勾线",
-            group_guess,
+            guess_help,
         )
-        self.assertIn("积分倍率为 4 倍；技能为 2 倍", group_guess)
-        self.assertIn("像素立绘已禁用", group_guess)
+        self.assertIn("积分倍率为 4 倍；技能为 2 倍", guess_help)
+        self.assertIn("像素立绘已禁用", guess_help)
 
         member_guess = build_help_text(
-            "member", management_entry=False, topic="猜干员"
+            "member", management_entry=False, topic="猜干员游戏"
         )
         self.assertNotIn(
             "@Bot 猜干员 [初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]",
             member_guess,
         )
         self.assertIn("@Bot 猜干员排行", member_guess)
-        self.assertIn("@Bot 猜干员别名 查看 <干员名>", member_guess)
         self.assertNotIn("@Bot 猜干员别名 添加", member_guess)
         self.assertNotIn("@Bot 猜干员别名 删除", member_guess)
         self.assertIn("游戏规则：", member_guess)
+        member_alias = build_help_text(
+            "member", management_entry=False, topic="猜干员别名"
+        )
+        self.assertIn("@Bot 猜干员别名 查看 <干员名>", member_alias)
+        self.assertNotIn("@Bot 猜干员别名 添加", member_alias)
+        self.assertNotIn("@Bot 猜干员别名 删除", member_alias)
 
         owner_help = build_help_text("owner", management_entry=True)
         self.assertIn("可用分类：", owner_help)
@@ -561,15 +591,32 @@ class ParserTests(unittest.TestCase):
         owner_prts = build_help_text(
             "owner", management_entry=True, topic="PRTS作业"
         )
-        self.assertIn("@Bot 关卡难度 <关卡代号或名称>", owner_prts)
+        self.assertIn("@Bot 关卡难度 — 查询 PRTS 关卡难度", owner_prts)
         self.assertIn("@Bot 刷新作业数据", owner_prts)
         self.assertNotIn("@Bot <群> 关卡难度", owner_prts)
+        owner_management = build_help_text(
+            "owner", management_entry=True, topic="群管理"
+        )
+        self.assertIn("@Bot <群> 清理", owner_management)
         owner_settings = build_help_text(
             "owner", management_entry=True, topic="群设置"
         )
-        self.assertIn("@Bot <群> 清理", owner_settings)
-        self.assertIn("@Bot <群> 入口 — 设置唯一入口群", owner_settings)
-        self.assertNotIn("@Bot <群> <群> 入口", owner_settings)
+        self.assertIn("@Bot <群> 欢迎 — 管理本群欢迎语", owner_settings)
+        self.assertNotIn("入口", owner_settings)
+        verification_help = build_help_text(
+            "group_owner", management_entry=False, topic="入群验证"
+        )
+        self.assertEqual(
+            verification_help.splitlines()[:6],
+            [
+                "入群验证：",
+                "@Bot 入群验证",
+                "@Bot 入群验证 群聊 [1–60分钟]",
+                "@Bot 入群验证 私聊 [1–60分钟]",
+                "@Bot 入群验证 重入 允许|拒绝",
+                "@Bot 入群验证 关",
+            ],
+        )
 
         private_help = build_help_text(
             "owner", management_entry=True, private_chat=True
@@ -1165,6 +1212,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
                     "PRAGMA table_info(management_groups)"
                 )
             }
+            group_setting_columns = {
+                row[1]
+                for row in connection.execute(
+                    "PRAGMA table_info(group_settings)"
+                )
+            }
             migrations = {
                 row[0]
                 for row in connection.execute(
@@ -1202,11 +1255,14 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             <= columns
         )
         self.assertIn("is_primary", management_group_columns)
+        self.assertTrue(
+            {"welcome_text", "welcome_enabled"} <= group_setting_columns
+        )
         settings = await self.database.get_global_settings()
         self.assertEqual(settings["forbidden_sync_enabled"], 0)
         self.assertEqual(settings["welcome_enabled"], 0)
-        self.assertEqual(settings["entry_alert_enabled"], 0)
         self.assertIn("0008_primary_management_group", migrations)
+        self.assertIn("0011_group_welcome_overrides", migrations)
         self.assertEqual(
             int((await self.database.get_primary_management_group())["id"]),
             DEFAULT_MANAGEMENT_GROUP_ID,
@@ -1359,11 +1415,23 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             forbidden_sync_enabled=True,
             welcome_text="欢迎",
             welcome_enabled=True,
-            entry_alert_enabled=True,
         )
         settings = await self.database.get_global_settings()
         self.assertEqual(settings["welcome_text"], "欢迎")
-        self.assertEqual(settings["entry_alert_enabled"], 1)
+        await self.database.update_group_welcome(
+            20,
+            welcome_text="本群欢迎",
+            welcome_enabled=True,
+        )
+        local = (await self.database.list_group_welcome_settings())[20]
+        self.assertEqual(local["welcome_text"], "本群欢迎")
+        self.assertEqual(local["welcome_enabled"], 1)
+        await self.database.update_group_welcome(
+            20,
+            welcome_text=None,
+            welcome_enabled=None,
+        )
+        self.assertNotIn(20, await self.database.list_group_welcome_settings())
 
     async def test_management_groups_isolate_project_policies(self) -> None:
         project_a = await self.database.create_management_group("项目A", 100)
@@ -1460,17 +1528,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             "共享",
             {row["word"] for row in await self.database.list_forbidden_words(2102)},
         )
-
-        await self.database.set_website_entry_group(
-            2101,
-            management_group_id=project_a,
-        )
-        await self.database.set_website_entry_group(
-            2102,
-            management_group_id=project_b,
-        )
-        self.assertEqual(await self.database.get_website_entry_group(project_a), 2101)
-        self.assertEqual(await self.database.get_website_entry_group(project_b), 2102)
 
         with self.assertRaises(ValueError):
             await self.database.delete_management_group(project_a)
@@ -1665,8 +1722,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message, "保留消息")
         self.assertEqual(actions, ["member_scan"])
         self.assertEqual(setting, (480, 1))
-        self.assertEqual(await migrated.get_website_entry_group(), 20)
-
     async def test_v5_migrates_global_policies_to_default_management_group(self) -> None:
         path = Path(self.temp_directory.name) / "v4.sqlite3"
         database = Database(path)
@@ -1958,6 +2013,54 @@ class ModerationHandlerTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(text, "已解禁")
             self.assertEqual(self.bot.mutes[-1]["duration"], 0)
+
+    async def test_group_welcome_overrides_and_restores_inheritance(self) -> None:
+        await self.database.update_global_settings(
+            welcome_text="分组欢迎",
+            welcome_enabled=True,
+        )
+        with (
+            patch("plugins.manager_suite.management.store", self.database),
+            patch.object(policy_cache, "safe_refresh", AsyncMock()) as refresh,
+        ):
+            inherited = await handle_welcome(
+                self.bot,
+                object(),
+                self.context("欢迎", "", operation_id="WELCOME-QUERY"),
+            )
+            self.assertIn("继承分组（当前开；正文：分组欢迎）", inherited)
+
+            updated = await handle_welcome(
+                self.bot,
+                object(),
+                self.context("欢迎", "本群欢迎", operation_id="WELCOME-TEXT"),
+            )
+            self.assertEqual(updated, "已更新并开启本群欢迎语")
+            setting = await self.database.get_group_setting(2101)
+            self.assertEqual(setting["welcome_text"], "本群欢迎")
+            self.assertEqual(setting["welcome_enabled"], 1)
+
+            closed = await handle_welcome(
+                self.bot,
+                object(),
+                self.context("欢迎", "关", operation_id="WELCOME-OFF"),
+            )
+            self.assertEqual(closed, "已关闭本群欢迎语")
+            setting = await self.database.get_group_setting(2101)
+            self.assertEqual(setting["welcome_text"], "本群欢迎")
+            self.assertEqual(setting["welcome_enabled"], 0)
+
+            restored = await handle_welcome(
+                self.bot,
+                object(),
+                self.context("欢迎", "继承", operation_id="WELCOME-INHERIT"),
+            )
+            self.assertEqual(restored, "本群欢迎语已改为继承分组设置")
+            setting = await self.database.get_group_setting(2101)
+            self.assertIsNone(setting["welcome_text"])
+            self.assertIsNone(setting["welcome_enabled"])
+
+        self.assertEqual(refresh.await_count, 3)
 
     async def test_title_request_reports_missing_conditions_and_forwards(self) -> None:
         now = int(datetime.fromisoformat("2026-08-17T12:00:00+08:00").timestamp())
@@ -3195,10 +3298,14 @@ class ManagementGroupPolicyTests(unittest.TestCase):
             ),
             whitelist=frozenset(),
             settings={
-                2: ManagementGroupPolicy(True, "欢迎 A", True, False),
-                3: ManagementGroupPolicy(False, "欢迎 B", False, True),
+                2: ManagementGroupPolicy(True, "欢迎 A", True),
+                3: ManagementGroupPolicy(False, "欢迎 B", False),
             },
             assignments={2101: 2, 2102: 3},
+            welcome_overrides={
+                2101: GroupWelcomePolicy("本群 A", True),
+                2102: GroupWelcomePolicy(None, True),
+            },
         )
 
         self.assertEqual(cache.snapshot.blacklist_for(2101), frozenset({30}))
@@ -3206,8 +3313,9 @@ class ManagementGroupPolicyTests(unittest.TestCase):
         self.assertEqual(cache.matching_rule_ids(2101, "广告和本群"), [1, 3])
         self.assertEqual(cache.matching_rule_ids(2102, "广告和本群"), [])
         self.assertEqual(cache.matching_rule_ids(2102, "测试"), [2])
-        self.assertEqual(cache.snapshot.settings_for(2101).welcome_text, "欢迎 A")
-        self.assertFalse(cache.snapshot.settings_for(2102).welcome_enabled)
+        self.assertEqual(cache.snapshot.settings_for(2101).welcome_text, "本群 A")
+        self.assertEqual(cache.snapshot.settings_for(2102).welcome_text, "欢迎 B")
+        self.assertTrue(cache.snapshot.settings_for(2102).welcome_enabled)
 
 
 class ManagementGroupCommandTests(unittest.IsolatedAsyncioTestCase):
@@ -3518,42 +3626,6 @@ class AutomaticPolicyTests(unittest.IsolatedAsyncioTestCase):
             bot, SimpleNamespace(data=SimpleNamespace(group_id=2101, user_id=31))
         )
         self.assertEqual(len(bot.messages), 1)
-
-    async def test_entry_capacity_alert_only_monitors_entry_and_cools_down(self) -> None:
-        class Bot:
-            self_id = "99"
-
-            async def get_group_list(self, *, no_cache):
-                return [
-                    SimpleNamespace(
-                        group_id=2101,
-                        group_name="入口群",
-                        member_count=100,
-                        max_member_count=500,
-                    ),
-                    SimpleNamespace(
-                        group_id=2102,
-                        group_name="其他群",
-                        member_count=500,
-                        max_member_count=500,
-                    ),
-                ]
-
-        await self.database.set_website_entry_group(2101)
-        await self.database.set_capacity_threshold(2101, 100)
-        await self.database.update_global_settings(entry_alert_enabled=True)
-        alert = AsyncMock()
-        with (
-            patch("plugins.manager_suite.member_stats.store", self.database),
-            patch("plugins.manager_suite.member_stats.send_admin_alert", alert),
-        ):
-            await monitor_capacity(Bot())
-            await monitor_capacity(Bot())
-        self.assertEqual(alert.await_count, 1)
-        rows = await self.database.list_audit_logs(action="entry_capacity_alert")
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["target_group_id"], 2101)
-
 
 if __name__ == "__main__":
     unittest.main()

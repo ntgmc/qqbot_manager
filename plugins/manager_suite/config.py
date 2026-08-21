@@ -44,8 +44,5 @@ class Config(BaseModel):
     cleanup_min_remaining_members: int = 100
     cleanup_action_delay_seconds: float = 1.0
     cleanup_auto_interval_hours: int = 24
-    website_entry_group_id: int | None = None
-    group_capacity_reserve: int = 20
     member_scan_interval_hours: int = 24
     member_scan_initial_delay_seconds: int = 120
-    capacity_alert_cooldown_hours: int = 12

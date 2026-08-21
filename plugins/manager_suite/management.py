@@ -39,14 +39,12 @@ from .interaction import (
 from .llm_client import LLMClient, LLMNotConfiguredError, LLMResponseError
 from .locks import lock_all_groups, lock_group, unlock_all_groups, unlock_group
 from .member_stats import (
-    build_switch_advice,
     execute_member_cleanup,
     format_cleanup_execution,
     format_cleanup_simulation,
     format_group_statistics,
     get_cleanup_candidates,
     get_protected_user_ids,
-    monitor_capacity,
     scan_group,
     select_cleanup_batch,
 )
@@ -242,17 +240,41 @@ async def _resolve_managed_group_token(token: str) -> int:
     return group_id
 
 
-async def _entry_group_for_target(group_id: int) -> tuple[int, int | None]:
+async def _group_welcome_values(
+    group_id: int,
+) -> tuple[str | None, bool | None, str, bool]:
+    setting = await store.get_group_setting(group_id)
     management_group_id = await store.management_group_for_group(group_id)
-    entry_group_id = await store.get_website_entry_group(management_group_id)
-    if (
-        entry_group_id is None
-        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
-        and plugin_config.website_entry_group_id
-        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
-    ):
-        entry_group_id = plugin_config.website_entry_group_id
-    return management_group_id, entry_group_id
+    global_setting = await store.get_global_settings(management_group_id)
+    local_text = setting["welcome_text"] if setting is not None else None
+    local_enabled_value = setting["welcome_enabled"] if setting is not None else None
+    local_enabled = (
+        bool(local_enabled_value) if local_enabled_value is not None else None
+    )
+    effective_text = (
+        str(local_text)
+        if local_text is not None
+        else str(global_setting["welcome_text"])
+    )
+    effective_enabled = (
+        local_enabled
+        if local_enabled is not None
+        else bool(global_setting["welcome_enabled"])
+    )
+    return local_text, local_enabled, effective_text, effective_enabled
+
+
+def _welcome_summary(
+    local_text: str | None,
+    local_enabled: bool | None,
+    effective_text: str,
+    effective_enabled: bool,
+) -> str:
+    mode = "继承分组" if local_text is None and local_enabled is None else "单群覆盖"
+    return (
+        f"{mode}（当前{'开' if effective_enabled else '关'}；"
+        f"正文：{effective_text or '未设置'}）"
+    )
 
 
 def _member_target(
@@ -455,7 +477,6 @@ async def execute_confirmation(
         "cleanup": "group_owner",
         "set_admin": "group_owner",
         "unset_admin": "group_owner",
-        "entry_group": "super_admin",
         "auto_cleanup_enable": "super_admin",
         "group_alias_set": "super_admin",
         "group_alias_delete": "super_admin",
@@ -1172,16 +1193,16 @@ async def handle_status(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
     setting = await store.get_group_setting(int(ctx.target_group_id))
     last_scan = await store.latest_member_snapshot_at(int(ctx.target_group_id))
-    _, entry = await _entry_group_for_target(int(ctx.target_group_id))
-    threshold = setting["capacity_alert_threshold"] if setting else None
     auto = bool(setting and setting["auto_cleanup_enabled"])
+    welcome = _welcome_summary(
+        *await _group_welcome_values(int(ctx.target_group_id))
+    )
     return (
         f"群状态：{group.group_name}（{group.group_id}）\n"
         f"人数：{group.member_count}/{group.max_member_count}\n"
-        f"入口群：{'是' if entry == int(ctx.target_group_id) else '否'}\n"
-        f"容量阈值：{threshold if threshold is not None else '自动'}\n"
         f"最近扫描：{format_timestamp(last_scan, plugin_config.timezone) if last_scan else '从未'}\n"
-        f"自动清理：{'开' if auto else '关'}"
+        f"自动清理：{'开' if auto else '关'}\n"
+        f"欢迎语：{welcome}"
     )
 
 
@@ -1340,8 +1361,6 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
 async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
     setting = await store.get_group_setting(int(ctx.target_group_id))
-    _, entry = await _entry_group_for_target(int(ctx.target_group_id))
-    threshold = setting["capacity_alert_threshold"] if setting else None
     auto = bool(setting and setting["auto_cleanup_enabled"])
     days = int(
         setting["cleanup_inactive_days"]
@@ -1361,13 +1380,15 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     mode_label = {"off": "关", "group": "群聊", "private": "私聊"}[
         str(verification["mode"])
     ]
+    welcome = _welcome_summary(
+        *await _group_welcome_values(int(ctx.target_group_id))
+    )
     return (
         f"群设置：{group.group_name}（{group.group_id}）\n"
-        f"容量阈值：{threshold if threshold is not None else '自动'}\n"
-        f"入口群：{'是' if entry == int(ctx.target_group_id) else '否'}\n"
         f"自动清理：{'开' if auto else '关'}（{days} 天，等级 ≤ {max_level}）\n"
         f"头衔申请：{'开' if title_requests_enabled else '关'}"
         f"（条件：{title_request_conditions}）\n"
+        f"欢迎语：{welcome}\n"
         f"入群验证：{mode_label}（{int(verification['timeout_seconds']) // 60} 分钟，"
         f"重入{'拒绝' if verification['reject_add_request'] else '允许'}，"
         f"自定义题 {question_count}，待验证 {pending_count}）"
@@ -1910,36 +1931,57 @@ async def handle_join_verification(
     )
 
 
-async def handle_capacity(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    group = await bot.get_group_info(group_id=int(ctx.target_group_id), no_cache=True)
-    threshold = _parse_int(
-        ctx.command.arguments.strip(), name="容量阈值", minimum=1,
-        maximum=int(group.max_member_count), example="@Bot 容量 480",
+async def handle_welcome(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    group_id = int(ctx.target_group_id)
+    value = ctx.command.arguments.strip()
+    local_text, local_enabled, effective_text, effective_enabled = (
+        await _group_welcome_values(group_id)
     )
-    await _start_write(ctx)
-    await store.set_capacity_threshold(int(ctx.target_group_id), threshold)
-    await _finish_write(ctx, outcome="success", detail=f"threshold={threshold}")
-    management_group_id, entry_group_id = await _entry_group_for_target(
-        int(ctx.target_group_id)
-    )
-    if entry_group_id == int(ctx.target_group_id):
-        await monitor_capacity(
-            bot,
-            requested_group_id=int(ctx.target_group_id),
-            management_group_id=management_group_id,
+    if not value:
+        return "本群欢迎语：" + _welcome_summary(
+            local_text,
+            local_enabled,
+            effective_text,
+            effective_enabled,
         )
-    return f"已设置容量阈值为 {threshold} 人"
 
+    if value not in {"开", "关", "继承"} and len(value) > 500:
+        raise InputError("欢迎语正文不能超过 500 字。")
+    if value == "开" and not effective_text:
+        raise InputError("本群和所在分组都尚未保存欢迎语正文。")
 
-async def handle_entry_group(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    if ctx.command.arguments.strip():
-        raise InputError("入口命令不接受参数。")
-    return await _save_draft(
-        ctx,
-        action="entry_group",
-        payload={"command": ctx.command},
-        prompt=f"将群 {ctx.target_group_id} 设为唯一入口群",
-    )
+    await _start_write(ctx)
+    if value == "继承":
+        await store.update_group_welcome(
+            group_id,
+            welcome_text=None,
+            welcome_enabled=None,
+        )
+        result = "本群欢迎语已改为继承分组设置"
+    elif value == "关":
+        await store.update_group_welcome(
+            group_id,
+            welcome_text=local_text,
+            welcome_enabled=False,
+        )
+        result = "已关闭本群欢迎语"
+    elif value == "开":
+        await store.update_group_welcome(
+            group_id,
+            welcome_text=local_text,
+            welcome_enabled=True,
+        )
+        result = "已开启本群欢迎语"
+    else:
+        await store.update_group_welcome(
+            group_id,
+            welcome_text=value,
+            welcome_enabled=True,
+        )
+        result = "已更新并开启本群欢迎语"
+    await policy_cache.safe_refresh(bot)
+    await _finish_write(ctx, outcome="success")
+    return result
 
 
 async def handle_audit(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -2141,54 +2183,6 @@ async def handle_global_welcome(bot: Bot, event: MessageEvent, ctx: CommandConte
     return result
 
 
-async def handle_entry_alert(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    management_group, value = await _split_management_scope(
-        ctx.command.arguments
-    )
-    management_group_id = int(management_group["id"])
-    settings = await store.get_global_settings(management_group_id)
-    entry = await store.get_website_entry_group(management_group_id)
-    if (
-        entry is None
-        and management_group_id == DEFAULT_MANAGEMENT_GROUP_ID
-        and plugin_config.website_entry_group_id
-        in target_group_ids(DEFAULT_MANAGEMENT_GROUP_ID)
-    ):
-        entry = plugin_config.website_entry_group_id
-    if not value:
-        last = None
-        threshold = None
-        if entry is not None:
-            group_setting = await store.get_group_setting(entry)
-            if group_setting:
-                last = group_setting["last_capacity_alert_at"]
-                threshold = group_setting["capacity_alert_threshold"]
-        return (
-            f"入口告警：{'开' if settings['entry_alert_enabled'] else '关'}\n"
-            f"入口群：{entry or '未设置'}\n"
-            f"阈值：{threshold if threshold is not None else '自动'}\n"
-            f"最近告警：{format_timestamp(int(last), plugin_config.timezone) if last else '从未'}"
-        )
-    if value not in {"开", "关"}:
-        raise InputError("入口告警只接受“开”或“关”。")
-    if value == "开" and entry is None:
-        raise InputError("开启入口告警前必须先设置入口群。")
-    await _start_write(ctx)
-    await store.update_global_settings(
-        management_group_id,
-        entry_alert_enabled=value == "开",
-    )
-    await policy_cache.safe_refresh(bot)
-    await _finish_write(ctx, outcome="success", detail=f"enabled={value == '开'}")
-    if value == "开" and entry is not None:
-        await monitor_capacity(
-            bot,
-            requested_group_id=entry,
-            management_group_id=management_group_id,
-        )
-    return f"已{'开启' if value == '开' else '关闭'}分组 {management_group['name']} 的入口群容量告警"
-
-
 async def handle_global_stats(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     management_group, value = await _split_management_scope(
         ctx.command.arguments
@@ -2237,21 +2231,6 @@ async def handle_scan_all(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         else:
             succeeded += 1
     return f"分组 {management_group['name']} 全扫完成：{succeeded}群成功，{len(failed)}群失败" + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
-
-
-async def handle_switch_advice(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    management_group, value = await _split_management_scope(
-        ctx.command.arguments
-    )
-    if value:
-        raise InputError("换群只接受可选分组名。")
-    try:
-        return await build_switch_advice(
-            bot,
-            management_group_id=int(management_group["id"]),
-        )
-    except ValueError as error:
-        raise InputError(str(error)) from error
 
 
 async def handle_management_groups(
@@ -2677,24 +2656,6 @@ async def confirm_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     )
 
 
-async def confirm_entry_group(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    management_group_id = await store.management_group_for_group(
-        int(ctx.target_group_id)
-    )
-    await _start_write(ctx, "entry_group")
-    await store.set_website_entry_group(
-        int(ctx.target_group_id),
-        management_group_id=management_group_id,
-    )
-    await _finish_write(ctx, outcome="success")
-    await monitor_capacity(
-        bot,
-        requested_group_id=int(ctx.target_group_id),
-        management_group_id=management_group_id,
-    )
-    return f"已将群 {ctx.target_group_id} 设为所在管理分组的入口群"
-
-
 async def confirm_auto_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     await _start_write(ctx, "auto_cleanup_enable")
     await store.set_auto_cleanup_setting(
@@ -2894,8 +2855,7 @@ HANDLERS: dict[str, Handler] = {
     "export": handle_export,
     "qa": handle_qa,
     "settings": handle_settings,
-    "capacity": handle_capacity,
-    "entry_group": handle_entry_group,
+    "welcome": handle_welcome,
     "audit": handle_audit,
     "help": handle_help,
     "blacklist_remove": handle_blacklist_remove,
@@ -2905,10 +2865,8 @@ HANDLERS: dict[str, Handler] = {
     "global_lock": handle_global_lock,
     "global_unlock": handle_global_unlock,
     "global_welcome": handle_global_welcome,
-    "entry_alert": handle_entry_alert,
     "global_stats": handle_global_stats,
     "scan_all": handle_scan_all,
-    "switch_advice": handle_switch_advice,
     "groups": handle_groups,
     "management_groups": handle_management_groups,
     "blacklist": handle_blacklist,
@@ -2924,7 +2882,6 @@ CONFIRM_HANDLERS: dict[str, Handler] = {
     "cleanup": confirm_cleanup,
     "set_admin": confirm_set_admin,
     "unset_admin": confirm_unset_admin,
-    "entry_group": confirm_entry_group,
     "auto_cleanup_enable": confirm_auto_cleanup,
     "join_verification_update": confirm_join_verification,
     "group_alias_set": confirm_group_alias_set,
