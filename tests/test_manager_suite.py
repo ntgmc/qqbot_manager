@@ -9,10 +9,12 @@ import time
 import unittest
 import warnings
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import nonebot
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
