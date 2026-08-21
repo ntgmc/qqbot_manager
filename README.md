@@ -85,8 +85,7 @@ qqbot_manager/
 │   ├── manager_suite/             # 多群管理、策略、归档与审计
 │   ├── call_admin/                # 管理召唤转发
 │   ├── prts_difficulty/            # PRTS Plus 难度与干员统计
-│   ├── operator_guess/             # 立绘/技能猜干员与赛季积分
-│   └── ping/                       # 基础连通性插件
+│   └── operator_guess/             # 立绘/技能猜干员与赛季积分
 ├── tests/                          # unittest 测试套件
 └── DEPLOYMENT.md                   # 公开发布与 systemd 部署
 ```
@@ -129,11 +128,10 @@ uv run python bot.py
 
 启动后建议依次检查：
 
-1. 发送 `/ping`，确认 Bot 返回 `pong`；
-2. `@Bot 帮助` 能返回命令分类；
-3. 管理群中的跨群 `状态` 命令能读取目标群；
-4. Bot 的实时群角色满足计划启用的管理功能；
-5. 可选插件只在配置的目标群中响应。
+1. `@Bot 帮助` 能返回命令分类；
+2. 管理群中的跨群 `状态` 命令能读取目标群；
+3. Bot 的实时群角色满足计划启用的管理功能；
+4. 可选插件只在配置的目标群中响应。
 
 ## 配置
 
@@ -390,5 +388,4 @@ git diff --check
 - [管理套件命令与策略](plugins/manager_suite/README.md)
 - [管理召唤插件](plugins/call_admin/README.md)
 - [PRTS Plus 难度插件](plugins/prts_difficulty/README.md)
-- [Ping 连通性插件](plugins/ping/README.md)
 - [公开发布与服务器部署](DEPLOYMENT.md)

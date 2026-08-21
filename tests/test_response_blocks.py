@@ -39,7 +39,6 @@ from plugins.manager_suite.verification import (
     handle_group_verification_answer,
     handle_private_verification_message,
 )
-from plugins.ping import handle_ping
 from plugins.prts_difficulty.commands import prts_command_rule
 
 
@@ -221,6 +220,5 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
             await handle_qa_trigger(bot, event)
             await handle_group_verification_answer(bot, event, {})
             await handle_private_verification_message(bot, event, {})
-            await handle_ping(bot, event)
             self.assertFalse(await prts_command_rule(bot, message_event, {}))
-        self.assertEqual(blocked.await_count, 7)
+        self.assertEqual(blocked.await_count, 6)
