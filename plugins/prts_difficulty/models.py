@@ -6,6 +6,7 @@ from typing import Any
 
 MODE_NORMAL = 1
 MODE_CHALLENGE = 2
+SCORING_VERSION = "threshold-v2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +38,7 @@ class Requirement:
     level: int = 1
     skill_level: int = 1
     module: int = 0
+    module_level: int = 0
     potentiality: int = 1
     sources: set[str] = field(default_factory=set)
     specified_fields: set[str] = field(default_factory=set)
@@ -101,12 +103,19 @@ class HomeworkScore:
     operator_observations: tuple[OperatorObservation, ...] = ()
     training_specified: bool = False
     availability_coverage: float = 0.0
+    scoring_version: str = ""
+    cost_version: str = ""
+    training_cost_ap: float = 0.0
+    difficulty_upper: float = 100.0
+    complete: bool = False
+    solution_hash: str = ""
+    missing_fields: tuple[str, ...] = ()
+    selected_operators: tuple[str, ...] = ()
+    solutions: tuple[dict[str, Any], ...] = ()
 
     @property
     def aggregation_weight(self) -> float:
-        detail_factor = 1.0 if self.detail_enriched else 0.8
-        coverage_factor = 0.5 + 0.5 * self.metadata_coverage
-        return self.confidence / 100 * coverage_factor * detail_factor
+        return 1.0 if self.complete else 0.0
 
 
 @dataclass(slots=True)
@@ -134,6 +143,16 @@ class StageScore:
     computed_at: int = 0
     training_coverage: float = 0.0
     availability_coverage: float = 0.0
+    scoring_version: str = ""
+    cost_version: str = ""
+    provisional: bool = True
+    support_count: int = 0
+    observed_count: int = 0
+    training_cost_ap: float = 0.0
+    representative_homework_id: int = 0
+    threshold_upper: float = 100.0
+    missing_fields: tuple[str, ...] = ()
+    map_context: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)

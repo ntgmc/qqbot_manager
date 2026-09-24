@@ -9,8 +9,6 @@ from pydantic import BaseModel, Field, SecretStr, model_validator
 class Config(BaseModel):
     """Configuration for the operator guessing game."""
 
-    operator_guess_enabled: bool = False
-    operator_guess_group_ids: set[int] = Field(default_factory=set)
     operator_guess_database_path: Path = Path("data/operator_guess.sqlite3")
     operator_guess_cache_directory: Path = Path("data/operator_guess_cache")
 
@@ -49,6 +47,7 @@ class Config(BaseModel):
     operator_guess_request_retries: int = Field(default=2, ge=0, le=6)
     operator_guess_asset_cache_concurrency: int = Field(default=8, ge=1, le=32)
     operator_guess_asset_retry_seconds: int = Field(default=30, ge=5, le=3600)
+    operator_guess_asset_retry_rounds: int = Field(default=3, ge=0, le=20)
     operator_guess_cache_min_free_bytes: int = Field(
         default=1024 * 1024 * 1024,
         ge=0,
@@ -59,6 +58,11 @@ class Config(BaseModel):
         default=15 * 1024 * 1024,
         ge=1024,
         le=50 * 1024 * 1024,
+    )
+    operator_guess_max_image_pixels: int = Field(
+        default=16_000_000,
+        ge=10_000,
+        le=40_000_000,
     )
     operator_guess_season_key: str = ""
     operator_guess_season_name: str = ""
@@ -118,11 +122,6 @@ class Config(BaseModel):
                 self.operator_guess_http_proxy = None
         if self.operator_guess_finish_min > self.operator_guess_questions:
             raise ValueError("OPERATOR_GUESS_FINISH_MIN 不能大于题目数")
-        if self.operator_guess_enabled:
-            if not self.operator_guess_group_ids:
-                raise ValueError("启用猜干员时必须配置目标群")
-            if any(group_id <= 0 for group_id in self.operator_guess_group_ids):
-                raise ValueError("OPERATOR_GUESS_GROUP_IDS 必须是正整数群号")
         self.operator_guess_season_key = self.operator_guess_season_key.strip()
         self.operator_guess_season_name = self.operator_guess_season_name.strip()
         if bool(self.operator_guess_season_name) and not self.operator_guess_season_key:

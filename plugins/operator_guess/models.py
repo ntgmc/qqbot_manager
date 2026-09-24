@@ -7,6 +7,7 @@ from typing import Literal
 GuessMode = Literal[
     "portrait",
     "portrait_hard",
+    "portrait_extreme",
     "portrait_nightmare",
     "portrait_pixel",
     "skill",
@@ -48,6 +49,9 @@ class PlayerScore:
     correct_points: int = 0
     podium_points: int = 0
     max_combo: int = 1
+    correct_answers: int = 0
+    wrong_answers: int = 0
+    fastest_correct_ms: int | None = None
 
     @property
     def total_points(self) -> int:
@@ -69,6 +73,9 @@ class LeaderboardEntry:
     games: int
     wins: int
     max_combo: int
+    correct_answers: int
+    wrong_answers: int
+    fastest_correct_ms: int | None
 
 
 @dataclass(frozen=True, slots=True)

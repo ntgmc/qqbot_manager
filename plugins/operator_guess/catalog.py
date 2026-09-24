@@ -16,6 +16,7 @@ from .config import Config
 from .media import (
     AssetStore,
     ImageCropper,
+    JigsawPortrait,
     MediaError,
     MediaStorageError,
     NightmarePortrait,
@@ -43,6 +44,7 @@ PROFESSION_LABELS = {
 }
 
 GENERIC_SKILL_NAMES = {"α型", "β型", "γ型", "急救"}
+EXCLUDED_OPERATOR_IDS = {"char_617_sharp2"}
 EXCLUDED_OPERATOR_NAME_PARTS = ("预备干员", "盟约")
 QUESTION_CANDIDATE_LIMIT = 20
 QUESTION_PREPARE_CONCURRENCY = 4
@@ -330,7 +332,11 @@ class OperatorCatalog:
 
         operators: list[OperatorInfo] = []
         for operator_id, row in character_table.items():
-            if not isinstance(row, dict) or not str(operator_id).startswith("char_"):
+            if (
+                not isinstance(row, dict)
+                or not str(operator_id).startswith("char_")
+                or str(operator_id) in EXCLUDED_OPERATOR_IDS
+            ):
                 continue
             profession_code = str(row.get("profession", ""))
             if profession_code not in PROFESSION_LABELS:
@@ -491,44 +497,52 @@ class OperatorCatalog:
         set[str],
         set[str],
     ]:
-        semaphore = asyncio.Semaphore(self.config.operator_guess_asset_cache_concurrency)
-
-        async def run_portrait(url: str) -> tuple[str, str, bool, bool]:
-            async with semaphore:
-                cached, retryable = await self._cache_portrait(url)
-                return "portrait", url, cached, retryable
-
-        async def run_skill(url: str) -> tuple[str, str, bool, bool]:
-            async with semaphore:
-                cached, retryable = await self._cache_skill(url)
-                return "skill", url, cached, retryable
-
-        tasks = [
-            asyncio.create_task(run_portrait(url)) for url in portrait_pending
-        ]
-        tasks.extend(asyncio.create_task(run_skill(url)) for url in skill_pending)
+        queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        for url in portrait_pending:
+            queue.put_nowait(("portrait", url))
+        for url in skill_pending:
+            queue.put_nowait(("skill", url))
         cached_portraits: set[str] = set()
         cached_skills: set[str] = set()
         next_portraits: set[str] = set()
         next_skills: set[str] = set()
-        try:
-            for future in asyncio.as_completed(tasks):
-                kind, url, cached, retryable = await future
-                if cached:
-                    self.cache_completed += 1
-                elif not retryable:
-                    self.cache_skipped += 1
-                if cached or not retryable:
-                    self.cache_retrying = max(0, self.cache_retrying - 1)
-                if kind == "portrait":
+
+        async def worker() -> None:
+            while True:
+                try:
+                    kind, url = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                try:
+                    if kind == "portrait":
+                        cached, retryable = await self._cache_portrait(url)
+                    else:
+                        cached, retryable = await self._cache_skill(url)
                     if cached:
-                        cached_portraits.add(url)
+                        self.cache_completed += 1
+                    elif not retryable:
+                        self.cache_skipped += 1
+                    if cached or not retryable:
+                        self.cache_retrying = max(0, self.cache_retrying - 1)
+                    if kind == "portrait":
+                        if cached:
+                            cached_portraits.add(url)
+                        elif retryable:
+                            next_portraits.add(url)
+                    elif cached:
+                        cached_skills.add(url)
                     elif retryable:
-                        next_portraits.add(url)
-                elif cached:
-                    cached_skills.add(url)
-                elif retryable:
-                    next_skills.add(url)
+                        next_skills.add(url)
+                finally:
+                    queue.task_done()
+
+        worker_count = min(
+            queue.qsize(),
+            self.config.operator_guess_asset_cache_concurrency,
+        )
+        tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
+        try:
+            await asyncio.gather(*tasks)
         finally:
             for task in tasks:
                 if not task.done():
@@ -546,8 +560,7 @@ class OperatorCatalog:
         portraits: set[str],
         skills: set[str],
     ) -> dict[str, tuple[str, ...]]:
-        operators: list[OperatorInfo] = []
-        portrait_inventory: dict[str, tuple[str, ...]] = {}
+        operators_by_name: dict[str, OperatorInfo] = {}
         for operator in self.source_operators:
             cached_portraits = tuple(
                 url for url in operator.portrait_urls if url in portraits
@@ -555,20 +568,32 @@ class OperatorCatalog:
             cached_skills = tuple(
                 skill for skill in operator.skills if skill.icon_url in skills
             )
-            if cached_portraits:
-                portrait_inventory[operator.operator_id] = cached_portraits
             if not cached_portraits and not cached_skills:
                 continue
-            operators.append(
-                replace(
-                    operator,
-                    portrait_urls=cached_portraits,
-                    skills=cached_skills,
-                )
+            candidate = replace(
+                operator,
+                portrait_urls=cached_portraits,
+                skills=cached_skills,
             )
-        self.operators = tuple(operators)
+            name_key = normalize_answer(candidate.name)
+            current = operators_by_name.get(name_key)
+            if current is None or (
+                bool(candidate.portrait_urls) + bool(candidate.skills),
+                len(candidate.portrait_urls) + len(candidate.skills),
+                len(candidate.skills),
+            ) > (
+                bool(current.portrait_urls) + bool(current.skills),
+                len(current.portrait_urls) + len(current.skills),
+                len(current.skills),
+            ):
+                operators_by_name[name_key] = candidate
+        self.operators = tuple(operators_by_name.values())
         self._rebuild_answer_map()
-        return portrait_inventory
+        return {
+            operator.operator_id: operator.portrait_urls
+            for operator in self.operators
+            if operator.portrait_urls
+        }
 
     async def preload_assets(self) -> None:
         self.ready = False
@@ -631,6 +656,7 @@ class OperatorCatalog:
         self.cache_completed = len(portraits) + len(cached_skills)
         self.cache_skipped = len(skipped_portraits) + len(skipped_skills)
         self.cache_retrying = len(portrait_pending) + len(skill_pending)
+        retry_round = 0
         try:
             while portrait_pending or skill_pending:
                 current_portraits = portrait_pending
@@ -653,6 +679,13 @@ class OperatorCatalog:
                 skill_pending = next_skills
                 self.cache_retrying = len(portrait_pending) + len(skill_pending)
                 if portrait_pending or skill_pending:
+                    if retry_round >= self.config.operator_guess_asset_retry_rounds:
+                        self.cache_skipped += len(portrait_pending) + len(skill_pending)
+                        portrait_pending = set()
+                        skill_pending = set()
+                        self.cache_retrying = 0
+                        break
+                    retry_round += 1
                     await asyncio.sleep(self.config.operator_guess_asset_retry_seconds)
             portrait_inventory = self._publish_cached_operators(
                 portraits,
@@ -729,6 +762,7 @@ class OperatorCatalog:
         portrait_mode = mode in {
             "portrait",
             "portrait_hard",
+            "portrait_extreme",
             "portrait_nightmare",
             "portrait_pixel",
         }
@@ -749,19 +783,22 @@ class OperatorCatalog:
         self.rng.shuffle(hints)
         return hints
 
-    async def _prepare_candidate(
+    def _build_question(
         self,
         mode: GuessMode,
         operator: OperatorInfo,
+        content: bytes,
+        skill: SkillInfo | None,
+        hints: list[str],
+        rng: random.Random,
     ) -> PreparedQuestion:
         if mode in {
             "portrait",
             "portrait_hard",
+            "portrait_extreme",
             "portrait_nightmare",
             "portrait_pixel",
         }:
-            url = self.rng.choice(operator.portrait_urls)
-            content = await self.assets.get_cached(url)
             if mode == "portrait_pixel":
                 pixelated = PixelatedPortrait(content)
                 return PreparedQuestion(
@@ -769,20 +806,29 @@ class OperatorCatalog:
                     mode=mode,
                     image=pixelated.render(),
                     media_state=pixelated,
-                    hints=self._hints(operator),
+                    hints=hints,
                 )
             if mode == "portrait_nightmare":
-                nightmare = NightmarePortrait(content, rng=self.rng)
+                nightmare = NightmarePortrait(content, rng=rng)
                 return PreparedQuestion(
                     operator=operator,
                     mode=mode,
                     image=nightmare.render(),
                     media_state=nightmare,
-                    hints=self._hints(operator),
+                    hints=hints,
+                )
+            if mode == "portrait_extreme":
+                jigsaw = JigsawPortrait(content, rng=rng)
+                return PreparedQuestion(
+                    operator=operator,
+                    mode=mode,
+                    image=jigsaw.render(),
+                    media_state=jigsaw,
+                    hints=hints,
                 )
             cropper = ImageCropper(
                 content,
-                rng=self.rng,
+                rng=rng,
                 difficulty="hard" if mode == "portrait_hard" else "normal",
             )
             return PreparedQuestion(
@@ -790,15 +836,15 @@ class OperatorCatalog:
                 mode=mode,
                 image=cropper.crop(),
                 media_state=cropper,
-                hints=self._hints(operator),
+                hints=hints,
             )
-        skill = self.rng.choice(operator.skills)
-        content = await self.assets.get_cached(skill.icon_url)
+        if skill is None:
+            raise ValueError("技能题缺少技能资源")
         return PreparedQuestion(
             operator=operator,
             mode=mode,
             image=content,
-            hints=self._hints(operator),
+            hints=hints,
         )
 
     async def prepare_question(
@@ -809,43 +855,72 @@ class OperatorCatalog:
         candidates = self.candidates(mode, excluded_ids)
         self.rng.shuffle(candidates)
         remaining = iter(candidates[:QUESTION_CANDIDATE_LIMIT])
-        active: set[asyncio.Task[PreparedQuestion]] = set()
+        active: dict[
+            asyncio.Task[bytes],
+            tuple[OperatorInfo, SkillInfo | None],
+        ] = {}
         last_error: Exception | None = None
+        portrait_mode = mode in {
+            "portrait",
+            "portrait_hard",
+            "portrait_extreme",
+            "portrait_nightmare",
+            "portrait_pixel",
+        }
 
         def fill_active() -> None:
             while len(active) < QUESTION_PREPARE_CONCURRENCY:
                 operator = next(remaining, None)
                 if operator is None:
                     return
-                active.add(
-                    asyncio.create_task(
-                        self._prepare_candidate(mode, operator),
-                        name=f"operator-guess-asset-{operator.operator_id}",
-                    )
+                skill = None if portrait_mode else self.rng.choice(operator.skills)
+                url = (
+                    self.rng.choice(operator.portrait_urls)
+                    if portrait_mode
+                    else skill.icon_url
                 )
+                task = asyncio.create_task(
+                    self.assets.get_cached(url),
+                    name=f"operator-guess-asset-{operator.operator_id}",
+                )
+                active[task] = (operator, skill)
 
         fill_active()
         try:
             while active:
-                done, active = await asyncio.wait(
+                done, _ = await asyncio.wait(
                     active,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                prepared: PreparedQuestion | None = None
+                loaded: list[tuple[OperatorInfo, SkillInfo | None, bytes]] = []
                 unexpected_error: Exception | None = None
                 for task in done:
+                    operator, skill = active.pop(task)
                     try:
-                        result = task.result()
+                        content = task.result()
                     except MediaError as error:
                         last_error = error
                     except Exception as error:
                         unexpected_error = unexpected_error or error
                     else:
-                        prepared = prepared or result
+                        loaded.append((operator, skill, content))
                 if unexpected_error is not None:
                     raise unexpected_error
-                if prepared is not None:
-                    return prepared
+                for operator, skill, content in loaded:
+                    try:
+                        hints = self._hints(operator)
+                        rng = random.Random(self.rng.randint(0, 2**63 - 1))
+                        return await asyncio.to_thread(
+                            self._build_question,
+                            mode,
+                            operator,
+                            content,
+                            skill,
+                            hints,
+                            rng,
+                        )
+                    except MediaError as error:
+                        last_error = error
                 fill_active()
         finally:
             for task in active:

@@ -5,7 +5,7 @@ from nonebot.plugin import PluginMetadata
 
 __plugin_meta__ = PluginMetadata(
     name="PRTS Plus 关卡难度",
-    description="抓取公开作业并计算关卡典型难度与可信低配难度",
+    description="根据公开解法计算通关门槛、最低已观察门槛和独立支持",
     usage=(
         "@Bot 关卡难度 <关卡> [普通|突袭]；"
         "@Bot 难度排行 [模式] [分类] [页码]；"

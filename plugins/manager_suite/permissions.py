@@ -8,6 +8,7 @@ from nonebot.adapters.milky import Bot
 
 from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .interaction import InputError, PermissionDenied, role_allows, role_is_above
+from .plugin_settings import plugin_settings
 
 
 ROLE_HINT_CACHE_TTL_SECONDS = 30.0
@@ -29,7 +30,10 @@ class PermissionService:
         )
         self._aliases: dict[str, int] = {}
         self._management_group_assignments: dict[int, int] = {}
-        self._hint_cache: dict[tuple[int | None, int], tuple[float, bool]] = {}
+        self._hint_cache: dict[
+            tuple[int | None, int, bool], tuple[float, bool]
+        ] = {}
+        self._primary_management_group_id = DEFAULT_MANAGEMENT_GROUP_ID
         self._refresh_lock = asyncio.Lock()
         self._initialized = False
 
@@ -49,6 +53,9 @@ class PermissionService:
             self._management_group_assignments = (
                 await store.list_management_group_assignments()
             )
+            primary = await store.get_primary_management_group()
+            self._primary_management_group_id = int(primary["id"])
+            self._hint_cache.clear()
             self._initialized = True
 
     async def ensure_initialized(self) -> None:
@@ -70,6 +77,39 @@ class PermissionService:
             DEFAULT_MANAGEMENT_GROUP_ID,
         )
 
+    def is_primary_management_group_target(self, group_id: int) -> bool:
+        return (
+            self.management_group_id_for(group_id)
+            == self._primary_management_group_id
+        )
+
+    async def role_for_management_entry(
+        self,
+        bot: Bot,
+        user_id: int,
+        *,
+        target_group_id: int | None,
+        known_role: str | None = None,
+    ) -> str:
+        role = (
+            known_role
+            if known_role is not None
+            else await self.role_for_group(
+                bot,
+                user_id,
+                int(plugin_config.management_group_id),
+            )
+        )
+        if (
+            role == "member"
+            and (
+                target_group_id is None
+                or self.is_primary_management_group_target(target_group_id)
+            )
+        ):
+            return "admin"
+        return role
+
     async def effective_super_admin_ids(self) -> frozenset[int]:
         await self.ensure_initialized()
         return self._super_admins
@@ -86,6 +126,9 @@ class PermissionService:
         bot: Bot,
         user_id: int,
         group_id: int,
+        *,
+        missing_as_member: bool = False,
+        no_cache: bool = False,
     ) -> str:
         if user_id == int(plugin_config.owner_user_id):
             return "owner"
@@ -95,10 +138,22 @@ class PermissionService:
             member = await bot.get_group_member_info(
                 group_id=group_id,
                 user_id=user_id,
-                no_cache=True,
+                no_cache=no_cache,
             )
         except Exception as error:
-            raise PermissionDenied("无法确认你在目标群的实时角色。") from error
+            try:
+                members = await bot.get_group_member_list(
+                    group_id=group_id,
+                    no_cache=no_cache,
+                )
+            except Exception:
+                raise PermissionDenied("无法确认你在目标群的角色。") from error
+            for member in members:
+                if int(getattr(member, "user_id", -1)) == user_id:
+                    return map_group_role(getattr(member, "role", "member"))
+            if missing_as_member:
+                return "member"
+            raise PermissionDenied("无法确认你在目标群的角色。") from error
         return map_group_role(getattr(member, "role", "member"))
 
     async def role_for_global(self, bot: Bot, user_id: int) -> str:
@@ -118,18 +173,68 @@ class PermissionService:
                 best = role
         return best
 
+    async def roles_for_group(
+        self,
+        bot: Bot,
+        user_ids: tuple[int, ...],
+        group_id: int,
+        *,
+        missing_as_member: bool = False,
+        no_cache: bool = False,
+    ) -> dict[int, str]:
+        roles: dict[int, str] = {}
+        pending: list[int] = []
+        super_admins = await self.effective_super_admin_ids()
+        for user_id in user_ids:
+            if user_id == int(plugin_config.owner_user_id):
+                roles[user_id] = "owner"
+            elif user_id in super_admins:
+                roles[user_id] = "super_admin"
+            else:
+                pending.append(user_id)
+        if not pending:
+            return roles
+        try:
+            members = await bot.get_group_member_list(
+                group_id=group_id,
+                no_cache=no_cache,
+            )
+        except Exception:
+            for user_id in pending:
+                roles[user_id] = await self.role_for_group(
+                    bot,
+                    user_id,
+                    group_id,
+                    missing_as_member=missing_as_member,
+                    no_cache=no_cache,
+                )
+            return roles
+        member_roles = {
+            int(getattr(member, "user_id", -1)): map_group_role(
+                getattr(member, "role", "member")
+            )
+            for member in members
+        }
+        for user_id in pending:
+            if user_id in member_roles:
+                roles[user_id] = member_roles[user_id]
+            elif missing_as_member:
+                roles[user_id] = "member"
+        return roles
+
     async def can_use_help_hint(
         self,
         bot: Bot,
         *,
         user_id: int,
         group_id: int | None,
+        management_entry: bool = False,
     ) -> bool:
         if user_id == int(plugin_config.owner_user_id):
             return True
         if user_id in await self.effective_super_admin_ids():
             return True
-        cache_key = (group_id, user_id)
+        cache_key = (group_id, user_id, management_entry)
         now = time.monotonic()
         cached = self._hint_cache.get(cache_key)
         if cached is not None and now - cached[0] < ROLE_HINT_CACHE_TTL_SECONDS:
@@ -141,6 +246,13 @@ class PermissionService:
                 role = await self.role_for_group(bot, user_id, group_id)
             except PermissionDenied:
                 role = "member"
+            if management_entry and group_id == int(plugin_config.management_group_id):
+                role = await self.role_for_management_entry(
+                    bot,
+                    user_id,
+                    target_group_id=None,
+                    known_role=role,
+                )
         allowed = role in ("admin", "group_owner")
         self._hint_cache[cache_key] = (now, allowed)
         return allowed
@@ -152,18 +264,27 @@ class PermissionService:
         user_id: int,
         minimum_role: str,
         group_id: int | None,
+        known_role: str | None = None,
+        no_cache: bool = False,
     ) -> str:
-        role = (
-            await self.role_for_group(bot, user_id, group_id)
-            if group_id is not None
-            else await self.role_for_global(bot, user_id)
-        )
+        if user_id == int(plugin_config.owner_user_id):
+            role = "owner"
+        elif user_id in await self.effective_super_admin_ids():
+            role = "super_admin"
+        elif known_role is not None:
+            role = known_role
+        elif minimum_role in {"super_admin", "owner"}:
+            role = "member"
+        elif group_id is not None:
+            role = await self.role_for_group(bot, user_id, group_id, no_cache=no_cache)
+        else:
+            role = await self.role_for_global(bot, user_id)
         if not role_allows(role, minimum_role):
             labels = {
                 "admin": "管理",
                 "group_owner": "群主",
                 "super_admin": "超管",
-                "owner": "主人",
+                "owner": "所有者",
             }
             raise PermissionDenied(f"此命令需要{labels[minimum_role]}权限。")
         return role
@@ -176,23 +297,35 @@ class PermissionService:
         actor_role: str,
         target_user_id: int,
         group_id: int,
+        missing_as_member: bool = False,
+        known_role: str | None = None,
     ) -> str:
         if target_user_id == int(bot.self_id):
             raise InputError("不能操作 Bot 自身。")
         if target_user_id == actor_id:
             raise InputError("不能操作自己。")
-        target_role = await self.role_for_group(bot, target_user_id, group_id)
+        try:
+            target_role = (
+                known_role
+                if known_role is not None
+                else await self.role_for_group(
+                    bot,
+                    target_user_id,
+                    group_id,
+                    missing_as_member=missing_as_member,
+                )
+            )
+        except PermissionDenied as error:
+            raise PermissionDenied(
+                f"无法确认目标成员 {target_user_id} 在目标群的角色。"
+            ) from error
         if not role_is_above(actor_role, target_role):
             raise PermissionDenied("只能操作权限低于自己的成员。")
         return target_role
 
 
 def target_group_ids(management_group_id: int | None = None) -> set[int]:
-    group_ids = {
-        int(group_id)
-        for group_id in plugin_config.managed_group_ids
-        if int(group_id) != int(plugin_config.management_group_id)
-    }
+    group_ids = plugin_settings.group_ids("manager_suite")
     if management_group_id is None:
         return group_ids
     return {

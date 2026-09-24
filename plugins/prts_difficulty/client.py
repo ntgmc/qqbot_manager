@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -27,11 +28,15 @@ class PrtsClient:
         url: str,
         *,
         params: dict[str, Any] | None = None,
+        post: bool = False,
     ) -> Any:
         last_error: Exception | None = None
         for attempt in range(self.config.prts_request_retries + 1):
             try:
-                response = await self.client.get(url, params=params)
+                response = (
+                    await self.client.post(url, json={})
+                    if post else await self.client.get(url, params=params)
+                )
                 response.raise_for_status()
                 return response.json()
             except (
@@ -211,3 +216,51 @@ class PrtsClient:
         if not isinstance(payload, dict):
             raise PrtsApiError("一图流干员实装信息格式不正确")
         return payload
+
+    async def fetch_cost_payload(self) -> dict[str, Any]:
+        toolbox, game = await asyncio.gather(
+            self._request_json("https://api.github.com/repos/arkntools/arknights-toolbox-data/commits/main"),
+            self._request_json("https://api.github.com/repos/Kengxxiao/ArknightsGameData/commits/master"),
+        )
+        toolbox_sha, game_sha = toolbox.get("sha", ""), game.get("sha", "")
+        if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (toolbox_sha, game_sha)):
+            raise PrtsApiError("养成数据版本无效")
+        toolbox_base = f"https://raw.githubusercontent.com/arkntools/arknights-toolbox-data/{toolbox_sha}/assets/data"
+        game_base = f"https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/{game_sha}/zh_CN/gamedata"
+        cultivate, levels, modules, values, stages = await asyncio.gather(
+            self._request_json(f"{toolbox_base}/cultivate.json"),
+            self._request_json(f"{toolbox_base}/level.json"),
+            self._request_json(f"{game_base}/excel/uniequip_table.json"),
+            self._request_json("https://backend.yituliu.cn/item/v7/value", post=True),
+            self._request_json(f"{game_base}/excel/stage_table.json"),
+        )
+        return {
+            "cultivate": cultivate, "levels": levels, "modules": modules, "values": values,
+            "stages": stages, "game_sha": game_sha, "toolbox_sha": toolbox_sha,
+        }
+
+    async def fetch_map_context(self, stage_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        stage = payload.get("stages", {}).get("stages", {}).get(stage_id)
+        if not isinstance(stage, dict):
+            return {}
+        level_id = str(stage.get("levelId", "")).lower()
+        sha = str(payload.get("game_sha", ""))
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or not re.fullmatch(r"[a-z0-9_/-]+", level_id):
+            return {}
+        level = await self._request_json(
+            f"https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/{sha}/zh_CN/gamedata/levels/{level_id}.json"
+        )
+        options = level.get("options", {})
+        map_data = level.get("mapData", {})
+        rows, tiles = map_data.get("map", []), map_data.get("tiles", [])
+        buildable = 0
+        for row in rows:
+            for index in row:
+                if isinstance(index, int) and 0 <= index < len(tiles):
+                    buildable += tiles[index].get("buildableType", "NONE") != "NONE"
+        return {
+            "source": sha, "scope": "普通底图，不含突袭额外规则",
+            "deployment_limit": options.get("characterLimit"), "initial_cost": options.get("initialCost"),
+            "cost_interval": options.get("costIncreaseTime"), "buildable_tiles": buildable,
+            "waves": len(level.get("waves", [])),
+        }

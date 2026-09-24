@@ -9,8 +9,6 @@ from pydantic import BaseModel, Field, model_validator
 class Config(BaseModel):
     """Configuration for the PRTS Plus difficulty plugin."""
 
-    prts_difficulty_enabled: bool = False
-    prts_difficulty_group_ids: set[int] = Field(default_factory=set)
     prts_difficulty_database_path: Path = Path("data/prts_difficulty.sqlite3")
     prts_api_base_url: str = "https://prts.maa.plus"
     prts_operator_metadata_url: str = (
@@ -28,7 +26,6 @@ class Config(BaseModel):
     prts_request_timeout_seconds: float = Field(default=15, gt=0, le=120)
     prts_request_retries: int = Field(default=3, ge=0, le=6)
     prts_page_size: int = Field(default=50, ge=1, le=50)
-    prts_detail_samples_per_bucket: int = Field(default=5, ge=1, le=20)
     prts_detail_requests_per_second: float = Field(default=2, gt=0, le=10)
     timezone: str = "Asia/Shanghai"
 
@@ -74,11 +71,6 @@ class Config(BaseModel):
             raise ValueError("PRTS_REFRESH_TIME 必须是有效的 24 小时时间")
         self.prts_refresh_time = f"{hour:02d}:{minute:02d}"
 
-        if self.prts_difficulty_enabled:
-            if not self.prts_difficulty_group_ids:
-                raise ValueError("启用 PRTS 难度插件时必须配置目标群")
-            if any(group_id <= 0 for group_id in self.prts_difficulty_group_ids):
-                raise ValueError("PRTS_DIFFICULTY_GROUP_IDS 必须是正整数群号")
         return self
 
     @property

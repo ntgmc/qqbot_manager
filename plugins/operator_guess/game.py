@@ -16,7 +16,12 @@ from nonebot.adapters.milky import Bot, Message, MessageSegment
 from .catalog import CatalogError, OperatorCatalog, normalize_answer
 from .config import Config
 from .database import GuessDatabase
-from .media import ImageCropper, NightmarePortrait, PixelatedPortrait
+from .media import (
+    ImageCropper,
+    JigsawPortrait,
+    NightmarePortrait,
+    PixelatedPortrait,
+)
 from .models import (
     GuessMode,
     OperatorAlias,
@@ -29,13 +34,15 @@ from .models import (
 MODE_LABELS: dict[GuessMode, str] = {
     "portrait": "立绘",
     "portrait_hard": "困难立绘",
+    "portrait_extreme": "极难立绘",
     "portrait_nightmare": "噩梦立绘",
     "portrait_pixel": "像素立绘",
     "skill": "技能",
 }
 MODE_RATES: dict[GuessMode, int] = {
     "portrait": 1,
-    "portrait_hard": 3,
+    "portrait_hard": 2,
+    "portrait_extreme": 3,
     "portrait_nightmare": 4,
     "portrait_pixel": 2,
     "skill": 2,
@@ -46,6 +53,9 @@ MODE_CHOICES: dict[str, GuessMode] = {
     "困难": "portrait_hard",
     "困难立绘": "portrait_hard",
     "立绘困难": "portrait_hard",
+    "极难": "portrait_extreme",
+    "极难立绘": "portrait_extreme",
+    "立绘极难": "portrait_extreme",
     "噩梦": "portrait_nightmare",
     "噩梦立绘": "portrait_nightmare",
     "立绘噩梦": "portrait_nightmare",
@@ -63,6 +73,7 @@ UNAVAILABLE_CHOICES = {"高级", "语音", "资深", "档案"}
 SKIP_WORDS = {"下一题", "放弃", "跳过"}
 HINT_WORDS = {"不知道", "提示"}
 END_WORDS = {"不玩了", "结束"}
+MEMBER_START_COOLDOWN_SECONDS = 30 * 60
 ALIAS_RESERVED_WORDS = {
     *MODE_CHOICES,
     *DISABLED_CHOICES,
@@ -75,6 +86,7 @@ ALIAS_RESERVED_WORDS = {
     "猜干员积分",
     "猜干员状态",
     "猜干员别名",
+    "猜干员成员开始",
     "排行",
     "积分",
     "状态",
@@ -99,6 +111,7 @@ class GameInput:
     text: str
     can_end: bool = False
     round_token: int = -1
+    received_at: float = field(default_factory=time.monotonic)
 
     @property
     def key(self) -> int:
@@ -138,6 +151,8 @@ class GameSession:
     enqueue_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     settled: bool = False
     accepting_answers: bool = False
+    question_started_at: float | None = None
+    hint_pending: bool = False
     prefetch_task: asyncio.Task[PreparedQuestion] | None = None
     prefetch_started_at: float = 0.0
 
@@ -152,7 +167,10 @@ def _message(text: str, image: bytes | None = None) -> Message:
 
 
 def _rank_bands(players: list[PlayerScore]) -> list[list[PlayerScore]]:
-    ordered = sorted(players, key=lambda item: (-item.round_score, item.user_id))
+    ordered = sorted(
+        (player for player in players if player.round_score > 0),
+        key=lambda item: (-item.round_score, item.user_id),
+    )
     return [list(items) for _, items in groupby(ordered, key=lambda item: item.round_score)]
 
 
@@ -199,7 +217,7 @@ class GuessGameService:
     def operator_alias_text(self, operator_text: str) -> str:
         operator = self.catalog.resolve(operator_text)
         if operator is None:
-            return f"未找到干员：{operator_text}。请使用正式干员名查询。"
+            return f"未找到干员：{operator_text}。改用正式干员名查询。"
         builtin_aliases = self.catalog.builtin_aliases_for(operator)
         custom_aliases = self.catalog.custom_aliases_for(operator)
         lines = [f"【{operator.name}的猜干员别名】"]
@@ -252,13 +270,13 @@ class GuessGameService:
         actor_id: int,
     ) -> str:
         if not alias_texts:
-            return "请至少提供一个别名。"
+            return "至少提供一个别名。"
         async with self._alias_lock:
             operator = self.catalog.resolve(operator_text)
             if operator is None:
                 return (
                     f"未找到干员：{operator_text}。"
-                    "请使用正式干员名或已有别名。"
+                    "改用正式干员名或已有别名。"
                 )
             candidates: list[OperatorAlias] = []
             requested_keys: set[str] = set()
@@ -284,7 +302,7 @@ class GuessGameService:
                 ):
                     return (
                         f"{alias} 已是 {existing.operator_name} 的自定义别名，"
-                        "请先删除。"
+                        "先删除原有别名。"
                     )
                 candidates.append(
                     OperatorAlias(
@@ -344,6 +362,25 @@ class GuessGameService:
                 f"{existing.alias}。"
             )
 
+    async def set_member_start_enabled(self, group_id: int, enabled: bool) -> str:
+        await self.database.set_member_start_enabled(group_id, enabled)
+        if enabled:
+            return "已开启本群猜干员成员可开始模式；普通成员每 30 分钟可发起一次。"
+        return "已关闭本群猜干员成员可开始模式。"
+
+    async def claim_member_start(self, group_id: int, started_at: int) -> str | None:
+        enabled, remaining = await self.database.claim_member_start(
+            group_id,
+            started_at,
+            MEMBER_START_COOLDOWN_SECONDS,
+        )
+        if not enabled:
+            return "本群未开启猜干员成员可开始模式。由群管理开启后才能使用。"
+        if remaining:
+            minutes = max(1, (remaining + 59) // 60)
+            return f"普通成员发起猜干员游戏的冷却尚未结束。{minutes} 分钟后再试。"
+        return None
+
     async def begin_selection(self, group_id: int, starter_id: int) -> str:
         async with self._state_lock:
             if group_id in self.active:
@@ -354,12 +391,13 @@ class GuessGameService:
                 + self.config.operator_guess_selection_timeout_seconds,
             )
         return (
-            "博士，请选择难度：\n\n"
+            "选择难度：\n\n"
             "【初级】立绘猜干员\n"
             "【困难】困难立绘猜干员\n"
-            "【噩梦】错色、双色或勾线立绘猜干员\n"
+            "【极难】碎片拼图立绘猜干员\n"
+            "【噩梦】错色、勾线或无轮廓配色立绘猜干员\n"
             "【中级】技能猜干员\n\n"
-            "请回复【难度等级】开始游戏。语音和档案暂未开放。"
+            "回复【难度等级】开始。语音和档案暂未开放。"
         )
 
     async def cancel_pending(self, group_id: int) -> None:
@@ -391,13 +429,13 @@ class GuessGameService:
             return None
         if normalized in DISABLED_CHOICES:
             return (
-                "像素立绘模式已禁用，请选择"
-                "【初级】、【困难】、【噩梦】或【中级】。"
+                "像素立绘模式已禁用。改选"
+                "【初级】、【困难】、【极难】、【噩梦】或【中级】。"
             )
         if normalized in UNAVAILABLE_CHOICES:
             return (
-                "语音和档案模式暂未开放，请选择"
-                "【初级】、【困难】、【噩梦】或【中级】。"
+                "语音和档案模式暂未开放。改选"
+                "【初级】、【困难】、【极难】、【噩梦】或【中级】。"
             )
         mode = MODE_CHOICES.get(normalized)
         if mode is None:
@@ -430,7 +468,7 @@ class GuessGameService:
             async with self._state_lock:
                 if self.active.get(group_id) is session:
                     self.active.pop(group_id, None)
-            return "开局消息发送失败，请稍后再试。"
+            return "开局消息没有送达。稍后再试。"
         session.task = asyncio.create_task(
             self._run_session(bot, session),
             name=f"operator-guess-{group_id}",
@@ -441,6 +479,7 @@ class GuessGameService:
         session = self.active.get(group_id)
         if session is None or not session.accepting_answers:
             return False
+        is_hint = item.text.strip() in HINT_WORDS
         async with session.enqueue_lock:
             if not session.accepting_answers:
                 return False
@@ -450,6 +489,10 @@ class GuessGameService:
             session.seen_order.append(item.key)
             while len(session.seen_order) > 4096:
                 session.seen_keys.discard(session.seen_order.popleft())
+            if is_hint and session.hint_pending:
+                return False
+            if is_hint:
+                session.hint_pending = True
             session.queue.put_nowait(
                 replace(item, round_token=session.completed_questions)
             )
@@ -521,6 +564,7 @@ class GuessGameService:
         session.round_penalty = 0
         session.final_hint_used = False
         session.guessed_answers.clear()
+        session.hint_pending = False
         self._reset_deadline(session)
         return question
 
@@ -566,13 +610,14 @@ class GuessGameService:
         portrait_modes = {
             "portrait",
             "portrait_hard",
+            "portrait_extreme",
             "portrait_nightmare",
             "portrait_pixel",
         }
         title = "立绘" if session.mode in portrait_modes else MODE_LABELS[session.mode]
         return (
             f"第 {session.completed_questions + 1}/{self.config.operator_guess_questions} 题\n"
-            f"博士，这是哪位干员的{title}？请直接发送干员名。"
+            f"这是哪位干员的{title}？直接发送干员名。"
         )
 
     async def _next_question(
@@ -595,6 +640,7 @@ class GuessGameService:
         if prefix:
             text = f"{prefix}\n\n{text}"
         await self._send(bot, session.group_id, text, question.image)
+        session.question_started_at = time.monotonic()
         session.accepting_answers = True
         self._schedule_prefetch(session)
         return True
@@ -667,12 +713,23 @@ class GuessGameService:
 
     def _award_correct(self, session: GameSession, item: GameInput) -> tuple[int, int, str]:
         player = self._player(session, item)
+        player.correct_answers += 1
+        if session.question_started_at is not None:
+            elapsed_ms = max(
+                0,
+                round((item.received_at - session.question_started_at) * 1000),
+            )
+            if (
+                player.fastest_correct_ms is None
+                or elapsed_ms < player.fastest_correct_ms
+            ):
+                player.fastest_correct_ms = elapsed_ms
         round_score = 1
         combo_text = ""
         if session.combo_user_id != item.user_id:
             if session.combo_user_id is not None and session.combo_count >= 3:
                 round_score += 1
-                combo_text = "终结连击！"
+                combo_text = "终结连击。"
             session.combo_user_id = item.user_id
             session.combo_count = 1
         else:
@@ -681,7 +738,7 @@ class GuessGameService:
         if session.combo_count > 1:
             combo_level = session.combo_count // 3
             round_score += combo_level
-            combo_text = f"{session.combo_count} 连击！"
+            combo_text = f"{session.combo_count} 连击。"
         player.round_score += round_score
         modifier = max(50, 100 + session.round_penalty) / 100
         combo_modifier = 1 + (session.combo_count // 3) * 0.1
@@ -707,7 +764,7 @@ class GuessGameService:
         self.catalog.rng.shuffle(options)
         return "TA 是以下干员的其中一位：\n" + "、".join(options)
 
-    def _apply_hint(
+    async def _apply_hint(
         self,
         session: GameSession,
         item: GameInput,
@@ -723,11 +780,16 @@ class GuessGameService:
             session.total_penalty -= 2
             return (
                 f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n图片再放大一些：",
-                cropper.crop(),
+                await asyncio.to_thread(cropper.crop),
                 True,
             )
         if session.mode == "portrait_nightmare":
             nightmare = question.media_state
+            hint_level = (
+                nightmare.hint_level
+                if isinstance(nightmare, NightmarePortrait)
+                else 0
+            )
             if (
                 not isinstance(nightmare, NightmarePortrait)
                 or not nightmare.expand()
@@ -735,16 +797,32 @@ class GuessGameService:
                 return "噩梦立绘已经不能继续放大了。", None, False
             session.round_penalty -= 2
             session.total_penalty -= 2
+            description = "视野扩大"
+            if nightmare.hint_level > hint_level:
+                if nightmare.effect == "color_bands":
+                    description += "，色带分区更细，颜色位置更精确"
             return (
                 f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n"
-                "噩梦立绘的视野扩大了：",
-                nightmare.render(),
+                f"噩梦立绘提示：{description}：",
+                await asyncio.to_thread(nightmare.render),
+                True,
+            )
+        if session.mode == "portrait_extreme":
+            jigsaw = question.media_state
+            if not isinstance(jigsaw, JigsawPortrait) or not jigsaw.reveal():
+                return "极难立绘已经完全恢复了。", None, False
+            session.round_penalty -= 2
+            session.total_penalty -= 2
+            return (
+                f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n"
+                "极难立绘恢复了部分拼图并扩大视野：",
+                await asyncio.to_thread(jigsaw.render),
                 True,
             )
         if session.mode == "portrait_pixel":
             pixelated = question.media_state
             image = (
-                pixelated.refine()
+                await asyncio.to_thread(pixelated.refine)
                 if isinstance(pixelated, PixelatedPortrait)
                 else None
             )
@@ -818,7 +896,7 @@ class GuessGameService:
                 if hint_consumed:
                     continue
                 hint_consumed = True
-                hint_text, image, changed = self._apply_hint(session, item)
+                hint_text, image, changed = await self._apply_hint(session, item)
                 if hint_text:
                     hint_texts.append(hint_text)
                 if image is not None:
@@ -840,11 +918,12 @@ class GuessGameService:
                 session.completed_questions += 1
                 combo_prefix = f"{combo_text}" if combo_text else ""
                 prefix = (
-                    f"{item.nickname} 回答正确！{combo_prefix}"
+                    f"{item.nickname} 回答正确。{combo_prefix}"
                     f"本局分数 +{round_score}，赛季积分 +{season_points}。"
                 )
                 return await self._advance_or_finish(bot, session, prefix)
             session.attempts += 1
+            self._player(session, item).wrong_answers += 1
             wrong_count += 1
             if session.combo_user_id == item.user_id and session.combo_count:
                 session.combo_count = 0
@@ -868,6 +947,8 @@ class GuessGameService:
             )
         if feedback:
             await self._send(bot, session.group_id, "\n".join(feedback), hint_image)
+        if hint_consumed:
+            session.hint_pending = False
         return True
 
     async def _advance_or_finish(
@@ -973,7 +1054,7 @@ class GuessGameService:
                     f"（答题 {player.correct_points}，名次 {player.podium_points}）"
                 )
         if settlement_error:
-            lines.append("积分写入失败，请联系管理员检查数据库后再开新局。")
+            lines.append("积分写入失败。联系管理员检查数据库，再开始新局。")
         async with self._state_lock:
             if self.active.get(session.group_id) is session:
                 self.active.pop(session.group_id, None)
@@ -1002,10 +1083,19 @@ class GuessGameService:
         row = await self.database.player_score(season.key, group_id, user_id)
         if row is None:
             return f"【{season.name}】你还没有赛季积分记录。"
+        answers = row.correct_answers + row.wrong_answers
+        accuracy = f"{row.correct_answers / answers:.1%}" if answers else "暂无"
+        fastest = (
+            f"{row.fastest_correct_ms / 1000:.3f} 秒"
+            if row.fastest_correct_ms is not None
+            else "暂无"
+        )
         return (
             f"【{season.name}】\n{row.nickname}：{row.points} 分｜"
             f"参与 {row.games} 局｜冠军 {row.wins} 次｜"
-            f"最高 {row.max_combo} 连击"
+            f"最高 {row.max_combo} 连击\n"
+            f"答对 {row.correct_answers} 题｜有效作答 {answers} 次｜"
+            f"正确率 {accuracy}｜最快答对 {fastest}"
         )
 
     def status_text(self, group_id: int) -> str:
@@ -1019,6 +1109,25 @@ class GuessGameService:
         if group_id in self.pending:
             return "本群正在等待选择猜干员难度。"
         return self.catalog.status_text()
+
+    async def retain_groups(self, group_ids: set[int]) -> None:
+        async with self._state_lock:
+            sessions = [
+                self.active.pop(group_id)
+                for group_id in set(self.active) - group_ids
+            ]
+            for group_id in set(self.pending) - group_ids:
+                self.pending.pop(group_id, None)
+        for session in sessions:
+            if session.task is not None:
+                session.task.cancel()
+            if session.prefetch_task is not None:
+                session.prefetch_task.cancel()
+        for session in sessions:
+            if session.task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await session.task
+            await self._cancel_prefetch(session)
 
     async def shutdown(self) -> None:
         sessions = list(self.active.values())

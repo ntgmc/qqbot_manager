@@ -231,12 +231,15 @@ def infer_stage_labels_from_titles(
             support = sum(candidate_key in title for title in stage_titles)
             if support < minimum_support:
                 continue
-            ambiguous = any(
-                other_stage_id != stage.stage_id
-                and any(candidate_key in title for title in other_titles)
-                for other_stage_id, other_titles in all_titles.items()
+            other_support = max(
+                (
+                    sum(candidate_key in title for title in other_titles)
+                    for other_stage_id, other_titles in all_titles.items()
+                    if other_stage_id != stage.stage_id
+                ),
+                default=0,
             )
-            if ambiguous:
+            if other_support > support:
                 continue
             ranked.append((support, len(candidate_key), candidate))
         if not ranked:
@@ -485,7 +488,7 @@ def extract_text_requirement(text: str, *, allow_compact: bool) -> dict[str, int
         re.I,
     )
     if module:
-        values["module"] = _digit(module.group(1) or module.group(2))
+        values["module_level"] = _digit(module.group(1) or module.group(2))
     elif re.search(r"无模组|无模|不带模组", normalized):
         values["module"] = 0
 
@@ -531,29 +534,20 @@ def parse_text_requirements(
 def _structured_requirement(raw: Any) -> dict[str, int] | None:
     if not isinstance(raw, dict):
         return None
-    if (
-        all(raw.get(key) in (None, 0) for key in ("elite", "level", "skill_level", "potentiality"))
-        and raw.get("module") in (None, -1, 0)
-    ):
+    if all(key in raw and raw[key] == 0 for key in ("elite", "level", "skill_level", "potentiality")) and raw.get("module") in (0, -1):
         return None
-    defaults = {
-        "elite": 0,
-        "level": 0,
-        "skill_level": 0,
-        "module": -1,
-        "potentiality": 0,
-    }
     values: dict[str, int] = {}
-    meaningful = False
-    for key, default in defaults.items():
+    for key in ("elite", "level", "skill_level", "module", "potentiality"):
+        if key not in raw or raw[key] is None or isinstance(raw[key], bool):
+            continue
         try:
-            value = int(raw.get(key, default))
+            value = int(raw[key])
         except (TypeError, ValueError):
-            value = default
+            continue
+        if value < 0 or (key in {"level", "skill_level", "potentiality"} and value == 0):
+            continue
         values[key] = value
-        if value != default:
-            meaningful = True
-    return values if meaningful else None
+    return values or None
 
 
 def resolve_requirement(
@@ -581,5 +575,8 @@ def resolve_requirement(
                 continue
             setattr(requirement, key, value)
             requirement.specified_fields.add(key)
-        requirement.sources.add("structured")
+            requirement.sources.add("structured")
+            if key == "module" and value == 0:
+                requirement.module_level = 0
+                requirement.specified_fields.discard("module_level")
     return requirement

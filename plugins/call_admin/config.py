@@ -5,7 +5,6 @@ class Config(BaseModel):
     """Configuration for the management-call plugin."""
 
     management_group_id: int
-    managed_group_ids: set[int] = Field(default_factory=set)
     owner_user_id: int
     super_admin_user_ids: set[int] = Field(default_factory=set)
     call_admin_keywords: set[str] = Field(
@@ -17,3 +16,4 @@ class Config(BaseModel):
         }
     )
     call_admin_cooldown_seconds: int = 60
+    timezone: str = "Asia/Shanghai"

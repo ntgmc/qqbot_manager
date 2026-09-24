@@ -39,6 +39,7 @@ from plugins.manager_suite.verification import (
     handle_group_verification_answer,
     handle_private_verification_message,
 )
+from plugins.manager_suite.website_notifications import handle_website_status_command
 from plugins.prts_difficulty.commands import prts_command_rule
 
 
@@ -218,7 +219,8 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
             await manager_commands.handle_admin_command(bot, message_event, {})
             await handle_call_admin(bot, event)
             await handle_qa_trigger(bot, event)
+            await handle_website_status_command(bot, event)
             await handle_group_verification_answer(bot, event, {})
             await handle_private_verification_message(bot, event, {})
             self.assertFalse(await prts_command_rule(bot, message_event, {}))
-        self.assertEqual(blocked.await_count, 6)
+        self.assertEqual(blocked.await_count, 7)

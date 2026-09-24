@@ -24,14 +24,26 @@ TIME_FORMATS = (
 )
 
 _BOT_COMMAND_HANDLED_ATTR = "_bot_command_handled"
+_AI_RESPONSE_SUPPRESSED_ATTR = "_ai_response_suppressed"
 
 
 def mark_bot_command_handled(event: object) -> None:
     setattr(event, _BOT_COMMAND_HANDLED_ATTR, True)
+    mark_ai_response_suppressed(event)
 
 
 def bot_command_handled(event: object) -> bool:
     return bool(getattr(event, _BOT_COMMAND_HANDLED_ATTR, False))
+
+
+def mark_ai_response_suppressed(event: object) -> None:
+    """Prevent late conversational responders from handling this event."""
+
+    setattr(event, _AI_RESPONSE_SUPPRESSED_ATTR, True)
+
+
+def ai_response_suppressed(event: object) -> bool:
+    return bool(getattr(event, _AI_RESPONSE_SUPPRESSED_ATTR, False))
 
 
 def parse_datetime(value: str, timezone: str) -> int:
@@ -46,7 +58,7 @@ def parse_datetime(value: str, timezone: str) -> int:
         return int(parsed.replace(tzinfo=zone).timestamp())
 
     raise ValueError(
-        "时间格式无效，请使用 YYYY-MM-DD HH:MM，"
+        "时间格式无效。使用 YYYY-MM-DD HH:MM，"
         "例如 2026-07-30 12:00"
     )
 
@@ -72,6 +84,11 @@ def parse_group_time_range(arguments: str, timezone: str) -> tuple[int, int, int
 def format_timestamp(timestamp: int, timezone: str) -> str:
     zone = ZoneInfo(timezone)
     return datetime.fromtimestamp(timestamp, tz=zone).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_date(timestamp: int, timezone: str) -> str:
+    zone = ZoneInfo(timezone)
+    return datetime.fromtimestamp(timestamp, tz=zone).strftime("%Y-%m-%d")
 
 
 def serialize_segments(message: Iterable[Any]) -> str:

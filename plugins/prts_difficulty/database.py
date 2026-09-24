@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, TypeVar
 
-from .models import HomeworkScore, OperatorObservation, StageScore, SyncStatus
+from .models import SCORING_VERSION, HomeworkScore, OperatorObservation, StageScore, SyncStatus
 
 
 T = TypeVar("T")
@@ -296,6 +296,8 @@ class DifficultyDatabase:
         homeworks: list[HomeworkScore],
         stages: list[StageScore],
     ) -> None:
+        if any(row.scoring_version != SCORING_VERSION for row in (*homeworks, *stages)):
+            raise ValueError("评分快照模型版本不匹配")
         homework_rows = [
             (
                 snapshot_id,
@@ -383,6 +385,11 @@ class DifficultyDatabase:
                     (snapshot_id,),
                 )
                 connection.execute(
+                    "INSERT INTO meta(key, value) VALUES ('scoring_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (SCORING_VERSION,),
+                )
+                connection.execute(
                     "DELETE FROM stage_scores WHERE snapshot_id != ?",
                     (snapshot_id,),
                 )
@@ -399,6 +406,11 @@ class DifficultyDatabase:
 
     async def active_snapshot_id(self) -> int | None:
         def run(connection: sqlite3.Connection) -> int | None:
+            version = connection.execute(
+                "SELECT value FROM meta WHERE key = 'scoring_version'"
+            ).fetchone()
+            if version is None or version["value"] != SCORING_VERSION:
+                return None
             row = connection.execute(
                 "SELECT value FROM meta WHERE key = 'active_snapshot_id'"
             ).fetchone()
@@ -425,7 +437,12 @@ class DifficultyDatabase:
                     """,
                     (snapshot_id, mode),
                 ).fetchall()
-            return [StageScore(**json.loads(str(row["payload_json"]))) for row in rows]
+            result: list[StageScore] = []
+            for row in rows:
+                payload = json.loads(str(row["payload_json"]))
+                payload["missing_fields"] = tuple(payload.get("missing_fields", ()))
+                result.append(StageScore(**payload))
+            return result
 
         return await self._read(run)
 
@@ -446,6 +463,10 @@ class DifficultyDatabase:
                     if not isinstance(payload, dict):
                         continue
                     raw_observations = payload.pop("operator_observations", [])
+                    for field in ("requirement_sources", "missing_fields", "selected_operators", "solutions"):
+                        payload[field] = tuple(payload.get(field, ()))
+                    for solution in payload["solutions"]:
+                        solution["operators"] = tuple(solution.get("operators", ()))
                     score = HomeworkScore(**payload)
                     score.operator_observations = tuple(
                         OperatorObservation(**item)
@@ -529,6 +550,8 @@ class DifficultyDatabase:
         return await self._read(run)
 
     async def is_stale(self, stale_hours: int) -> bool:
+        if await self.active_snapshot_id() is None:
+            return True
         def run(connection: sqlite3.Connection) -> bool:
             row = connection.execute(
                 """

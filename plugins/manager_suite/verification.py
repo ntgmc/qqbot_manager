@@ -21,6 +21,7 @@ from nonebot.adapters.milky.event import (
     GroupMessageEvent,
     MessageEvent,
 )
+from nonebot.adapters.milky.exception import NetworkError
 from nonebot.adapters.milky.message import MessageSegment
 
 from .database import plugin_config, store
@@ -28,6 +29,7 @@ from .interaction import InputError, ManagementError, new_operation_id
 from .notifications import send_owner_alert
 from .permissions import permissions, target_group_ids
 from .response_blocks import response_blocks
+from .utils import mark_ai_response_suppressed
 
 
 VerificationMode = Literal["off", "group", "private"]
@@ -36,6 +38,7 @@ EASTER_EGG_ROLL_SCALE = 1_000_000
 EASTER_EGG_BASE_THRESHOLD = 32_500
 EASTER_EGG_SPECIAL_MULTIPLIER = 10
 MAX_WRONG_VERIFICATION_ATTEMPTS = 3
+MEMBER_INFO_RETRY_DELAYS = (0.25, 0.75)
 _last_alert_at = 0.0
 
 
@@ -59,25 +62,20 @@ def generate_arithmetic_question() -> VerificationQuestion:
     left = secrets.randbelow(50) + 1
     right = secrets.randbelow(50) + 1
     if secrets.randbelow(2) == 0:
-        prompt = f"请计算：{left} + {right} = ?"
+        prompt = f"计算：{left} + {right} = ?"
         answer = left + right
     else:
         larger, smaller = max(left, right), min(left, right)
-        prompt = f"请计算：{larger} - {smaller} = ?"
+        prompt = f"计算：{larger} - {smaller} = ?"
         answer = larger - smaller
     return VerificationQuestion(prompt, (hash_verification_answer(str(answer)),))
 
 
 def generate_325_easter_egg_question() -> VerificationQuestion:
     prompt = (
-        "所以325是什么意思🤔，难道是出自明日方舟 UP 主魔法ZC目录\n"
-        "2024年3月11日的直播，彼时由龙哥哥今天又鸽了主办的\n"
-        "明日方舟集成战略民间赛事仙术杯第五届正在如火如荼地展开中，\n"
-        "本届仙术杯采取团队赛的形式，ZC 代表冠军厨小队的第二位出战，\n"
-        "使用科学分队焰影苇草开，但由于临场过于紧张、运气 Maybe\n"
-        "和肉鸽基础不够扎实等原因，在第三层关底“利刃所指”暴毙，\n"
-        "局内结算325分吗？\n\n"
-        "请回答：是"
+        "判断题：社群语境中的“325”，可指魔法 ZC 在第五届仙术杯"
+        "某局集成战略录像中结算 325 分的典故。\n"
+        "回答：是"
     )
     answers = ("是", "是的", "对", "没错", "yes", "325")
     return VerificationQuestion(
@@ -439,6 +437,38 @@ async def _fail_initialization(
     )
 
 
+async def _get_group_member_info_with_retry(
+    bot: Bot,
+    *,
+    group_id: int,
+    user_id: int,
+) -> object:
+    attempts = len(MEMBER_INFO_RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            return await bot.get_group_member_info(
+                group_id=group_id,
+                user_id=user_id,
+                no_cache=attempt == 0,
+            )
+        except NetworkError as error:
+            if attempt >= len(MEMBER_INFO_RETRY_DELAYS):
+                raise
+            delay = MEMBER_INFO_RETRY_DELAYS[attempt]
+            logger.warning(
+                "查询群成员信息发生网络错误，准备重试：group_id={};user_id={};"
+                "attempt={}/{};delay={};error={}",
+                group_id,
+                user_id,
+                attempt + 1,
+                attempts,
+                delay,
+                type(error).__name__,
+            )
+            await asyncio.sleep(delay)
+    raise RuntimeError("group member lookup retry loop exited unexpectedly")
+
+
 async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool:
     """Start a challenge and return whether welcome must be deferred."""
 
@@ -457,9 +487,15 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
     mode = str(setting["mode"])
     if mode == "group" and await store.is_group_whole_muted(group_id):
         try:
-            await store.downgrade_group_verification_to_private(
+            changed = await store.downgrade_group_verification_to_private(
                 group_id=group_id,
                 updated_by=int(bot.self_id),
+            )
+            await store.set_group_whole_mute_state(
+                group_id=group_id,
+                is_mute=True,
+                operator_id=int(bot.self_id),
+                verification_mode_before_mute="group" if changed else None,
             )
         except Exception as error:
             logger.exception(
@@ -488,13 +524,17 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
         )
         if user_id == int(bot.self_id) or user_id in trusted:
             return False
-        bot_member = await bot.get_group_member_info(
-            group_id=group_id, user_id=int(bot.self_id), no_cache=True
+        bot_member = await _get_group_member_info_with_retry(
+            bot,
+            group_id=group_id,
+            user_id=int(bot.self_id),
         )
         if str(getattr(bot_member, "role", "member")) not in {"owner", "admin"}:
             raise RuntimeError("bot is not a group administrator")
-        member = await bot.get_group_member_info(
-            group_id=group_id, user_id=user_id, no_cache=True
+        member = await _get_group_member_info_with_retry(
+            bot,
+            group_id=group_id,
+            user_id=user_id,
         )
         if str(getattr(member, "role", "member")) in {"owner", "admin"}:
             return False
@@ -551,13 +591,13 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
                 duration=timeout_seconds,
             )
             instruction = (
-                f"\n入群验证：{question.prompt}\n请在 {timeout_seconds // 60} 分钟内"
-                "主动打开 Bot 好友私聊或群临时会话发送答案；群内答案无效。"
+                f"\n入群验证：{question.prompt}\n在 {timeout_seconds // 60} 分钟内"
+                "主动打开 Bot 好友私聊或群临时会话发送答案。"
             )
         else:
             instruction = (
                 f"\n入群验证：{question.prompt}\n"
-                f"请在 {timeout_seconds // 60} 分钟内通过群内或私聊发送答案。"
+                f"在 {timeout_seconds // 60} 分钟内通过群内或私聊发送答案。"
             )
         response = await bot.send_group_message(
             group_id=group_id,
@@ -670,6 +710,8 @@ async def handle_group_verification_answer(
     if not await response_blocks.allows_response(bot, event):
         return
     group_id = int(event.data.peer_id)
+    if group_id not in target_group_ids():
+        return
     user_id = int(event.data.sender_id)
     challenge = await store.find_verification_challenge(
         bot_id=int(bot.self_id), group_id=group_id, user_id=user_id
@@ -680,6 +722,7 @@ async def handle_group_verification_answer(
         return
     state["verification_answer_handled"] = True
     setattr(event, "_verification_answer_handled", True)
+    mark_ai_response_suppressed(event)
     try:
         await _register_group_attempt(challenge, event)
     except Exception as error:
@@ -722,7 +765,8 @@ async def handle_group_verification_answer(
             message=[
                 MessageSegment.mention(user_id),
                 MessageSegment.text(
-                    f" 回答错误，请重试；剩余机会 {remaining_attempts} 次。"
+                    f" 回答错误。剩余机会 {remaining_attempts} 次。"
+                    "\n只发送答案内容，不要重复题目或添加其他字符。"
                 ),
             ],
         )
@@ -846,7 +890,7 @@ async def _handle_question_command(
         result = str(error)
     except Exception:
         logger.exception("处理私聊验证题命令失败：actor_id={}", actor_id)
-        result = "题库操作失败，请联系维护者。"
+        result = "题库操作失败。联系维护者核查。"
     await bot.send_private_message(user_id=actor_id, message=result)
     return True
 
@@ -868,10 +912,17 @@ async def handle_private_verification_message(
         user_id=user_id,
         states=("pending",),
     )
+    enabled_group_ids = target_group_ids()
+    candidates = [
+        challenge
+        for challenge in candidates
+        if int(challenge["group_id"]) in enabled_group_ids
+    ]
     if not candidates:
         return
     state["verification_answer_handled"] = True
     setattr(event, "_verification_answer_handled", True)
+    mark_ai_response_suppressed(event)
 
     now = int(time.time())
     active_candidates: list[dict[str, object]] = []
@@ -886,54 +937,56 @@ async def handle_private_verification_message(
         if expired:
             await bot.send_private_message(
                 user_id=user_id,
-                message="验证已超时，请重新申请入群。",
+                message="验证已超时。重新申请入群后会生成新验证。",
             )
         return
 
-    matching = [row for row in candidates if _answer_matches(row, text)]
-    if not matching:
-        attempt_results: list[tuple[dict[str, object], int]] = []
-        for challenge in candidates:
-            attempts = await store.increment_verification_attempts(
-                int(challenge["id"])
+    matched = [
+        challenge for challenge in candidates if _answer_matches(challenge, text)
+    ]
+    if matched:
+        passed_group_ids: list[str] = []
+        for challenge in matched:
+            claimed = await store.claim_verification_pass(
+                int(challenge["id"]),
+                now=now,
             )
-            if attempts is not None:
-                attempt_results.append((challenge, attempts))
-        remaining = {
-            max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)
-            for _, attempts in attempt_results
-        }
-        if len(remaining) == 1:
-            message = f"回答错误，请检查题目；剩余机会 {remaining.pop()} 次。"
-        else:
-            details = "、".join(
-                f"群 {challenge['group_id']}："
-                f"{max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)} 次"
-                for challenge, attempts in attempt_results
+            if claimed:
+                await finalize_passing(bot, int(challenge["id"]))
+                passed_group_ids.append(str(challenge["group_id"]))
+        if passed_group_ids:
+            await bot.send_private_message(
+                user_id=user_id,
+                message=f"验证通过：{'、'.join(passed_group_ids)}",
             )
-            message = f"回答错误，请检查题目；各验证剩余机会：{details}。"
-        try:
-            await bot.send_private_message(user_id=user_id, message=message)
-        finally:
-            for challenge, attempts in attempt_results:
-                await _kick_after_wrong_attempt_limit(bot, challenge, attempts)
         return
 
-    passed_groups: list[int] = []
-    for challenge in matching:
-        claimed = await store.claim_verification_pass(
-            int(challenge["id"]),
-            now=now,
+    attempts_by_challenge: list[tuple[dict[str, object], int]] = []
+    for challenge in candidates:
+        attempts = await store.increment_verification_attempts(int(challenge["id"]))
+        if attempts is not None:
+            attempts_by_challenge.append((challenge, attempts))
+    if not attempts_by_challenge:
+        return
+
+    if len(attempts_by_challenge) == 1:
+        message = (
+            "回答错误。检查题目后再答；剩余机会 "
+            f"{max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts_by_challenge[0][1], 0)} 次。"
         )
-        if not claimed:
-            continue
-        await finalize_passing(bot, int(challenge["id"]))
-        passed_groups.append(int(challenge["group_id"]))
-    if passed_groups:
-        await bot.send_private_message(
-            user_id=user_id,
-            message="验证通过：" + "、".join(str(value) for value in passed_groups),
+    else:
+        remaining = "、".join(
+            f"{challenge['group_id']} "
+            f"{max(MAX_WRONG_VERIFICATION_ATTEMPTS - attempts, 0)} 次"
+            for challenge, attempts in attempts_by_challenge
         )
+        message = f"回答错误，所有待验证群均扣除 1 次机会；剩余机会：{remaining}。"
+    message += "\n只发送答案内容，不要重复题目或添加其他字符。"
+    try:
+        await bot.send_private_message(user_id=user_id, message=message)
+    finally:
+        for challenge, attempts in attempts_by_challenge:
+            await _kick_after_wrong_attempt_limit(bot, challenge, attempts)
 
 
 @member_decrease.handle()
@@ -995,7 +1048,16 @@ async def process_verification_challenges(
 ) -> None:
     current_time = int(time.time()) if now is None else now
     challenges = await store.list_verification_challenges(bot_id=int(bot.self_id))
+    enabled_group_ids = target_group_ids()
+    for group_id in {
+        int(challenge["group_id"])
+        for challenge in challenges
+        if int(challenge["group_id"]) not in enabled_group_ids
+    }:
+        await cancel_group_verifications(bot, group_id)
     for challenge in challenges:
+        if int(challenge["group_id"]) not in enabled_group_ids:
+            continue
         challenge_id = int(challenge["id"])
         state = str(challenge["state"])
         if state == "initializing":

@@ -30,6 +30,7 @@ from .models import (
     canonical_event_key,
     normalize_identity,
 )
+from plugins.manager_suite.plugin_settings import plugin_settings
 from .parsing import (
     extract_prts_announcement_title,
     parse_official_article,
@@ -81,7 +82,7 @@ class ReminderService:
 
     @property
     def group_ids(self) -> set[int]:
-        return set(self.config.arknights_reminder_group_ids)
+        return plugin_settings.group_ids("arknights_reminders")
 
     async def initialize(self) -> None:
         migrated_preferences = await self.database.initialize()
@@ -349,16 +350,33 @@ class ReminderService:
             list_html, self.config.arknights_official_news_url
         )
         observations_count = 0
-        for item in items[:12]:
-            if item.published_at < now - 120 * 86_400:
-                continue
-            try:
+        recent_items = [
+            item
+            for item in items[:12]
+            if item.published_at >= now - 120 * 86_400
+        ]
+        semaphore = asyncio.Semaphore(3)
+
+        async def fetch_and_parse(item: OfficialNewsItem):
+            async with semaphore:
                 article_html = await self.official_client.fetch_article(item.url)
-                parsed = parse_official_article(
-                    article_html,
-                    item=item,
-                    timezone_name=self.config.timezone,
-                )
+            return await asyncio.to_thread(
+                parse_official_article,
+                article_html,
+                item=item,
+                timezone_name=self.config.timezone,
+            )
+
+        results = await asyncio.gather(
+            *(fetch_and_parse(item) for item in recent_items),
+            return_exceptions=True,
+        )
+        for item, result in zip(recent_items, results, strict=True):
+            if isinstance(result, BaseException):
+                errors.append(f"{item.article_id}: {type(result).__name__}")
+                continue
+            parsed = result
+            try:
                 revision = parsed[0].revision if parsed else ""
                 revision_source = f"official:parser-{PARSER_REVISION}"
                 previous = await self.database.get_source_revision(
@@ -489,8 +507,16 @@ class ReminderService:
             category: str,
             body: str,
             deadline: datetime,
+            *,
+            refresh_existing: bool = False,
         ) -> None:
-            if await self.database.get_event_by_canonical(key) is not None:
+            existing = await self.database.get_event_by_canonical(key)
+            if existing is not None and (
+                not refresh_existing
+                or existing.source_kind != "recurring"
+                or existing.manual_locked
+                or existing.status != "active"
+            ):
                 return
             event = await self.database.create_manual_event(
                 canonical_key=key,
@@ -502,9 +528,10 @@ class ReminderService:
                 source_kind="recurring",
                 manual_locked=False,
             )
-            await self.rebuild_event_deliveries(
-                event, now=current_timestamp, allow_catchup=False
-            )
+            if existing is None:
+                await self.rebuild_event_deliveries(
+                    event, now=current_timestamp, allow_catchup=False
+                )
 
         weekly = current.replace(hour=4, minute=0, second=0, microsecond=0)
         weekly += timedelta(days=(7 - weekly.weekday()) % 7)
@@ -517,7 +544,7 @@ class ReminderService:
                 key,
                 "明日方舟周常重置",
                 "周常",
-                "请完成每周任务，检查本周剿灭作战进度与报酬，并使用可能过期的周期限理智药剂。",
+                "周常即将重置。检查每周任务、剿灭作战进度与报酬，以及可能过期的周期限理智药剂。",
                 deadline,
             )
 
@@ -531,8 +558,9 @@ class ReminderService:
                     key,
                     "明日方舟月常重置",
                     "月常",
-                    "请检查绿票商店、黄票商店和保全派驻的月度刷新内容。",
+                    "月常即将重置。检查绿票商店、黄票商店和肉鸽月度小队的刷新内容。",
                     candidate,
+                    refresh_existing=True,
                 )
             month += 1
             if month == 13:
@@ -564,7 +592,7 @@ class ReminderService:
                     f"高级凭证区180黄票干员刷新（{display_kind}）",
                     "黄票商店",
                     f"{display_kind}寻访对应的高级凭证区六星干员即将轮换；"
-                    "兑换需要180高级凭证，请按需在刷新前完成兑换。",
+                    "兑换需要180高级凭证，按需在刷新前完成兑换。",
                     deadline,
                 )
 
@@ -764,6 +792,7 @@ class ReminderService:
 
     async def dispatch_due(self, bot: Bot) -> int:
         now = int(time.time())
+        group_ids = self.group_ids
         batches = await self.database.claim_due_deliveries(
             now=now,
             grace_seconds=self.config.arknights_reminder_catchup_grace_minutes * 60,
@@ -772,6 +801,11 @@ class ReminderService:
         final_failures = 0
         member_cache: dict[int, set[int]] = {}
         for batch in batches:
+            if batch.group_id not in group_ids:
+                await self.database.cancel_pending_deliveries(
+                    group_id=batch.group_id
+                )
+                continue
             if batch.group_id not in member_cache:
                 try:
                     members = await bot.get_group_member_list(
@@ -822,6 +856,10 @@ class ReminderService:
                 )
                 if batch.event.source_url:
                     body += f"\n来源：{batch.event.source_url}"
+                body += (
+                    f"\n其他群成员可发送“@Bot 提醒 订阅 {batch.event.category}”"
+                    "订阅同类通知。"
+                )
                 message.append(MessageSegment.text(body))
                 try:
                     await bot.send_group_message(

@@ -25,7 +25,7 @@ ROLE_LABEL = {
     "admin": "管理",
     "group_owner": "群主",
     "super_admin": "超管",
-    "owner": "主人",
+    "owner": "所有者",
 }
 
 
@@ -69,6 +69,8 @@ class CommandSpec:
     usage: str
     description: str
     management_only: bool = False
+    private_only: bool = False
+    direct_management_entry: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,14 +157,24 @@ class ConfirmationStore:
 
 
 COMMAND_SPECS: tuple[CommandSpec, ...] = (
-    CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [QQ号|@成员] <数量>", "撤回回复消息或最近消息"),
-    CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <QQ号|@成员> [分钟]", "禁言或解禁成员"),
-    CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <QQ号|@成员>", "踢出成员"),
-    CommandSpec("拉黑", "group", "super_admin", "qq", True, "blacklist_add", "拉黑 <QQ号|@成员> [原因]", "全局拉黑成员"),
+    CommandSpec("撤回", "group", "admin", "flexible", False, "recall", "撤回 [<QQ号|@成员> [更多目标]] <每人数量>", "按回复或归档消息直接尝试撤回"),
+    CommandSpec("禁言", "group", "admin", "member", False, "mute", "禁言 <QQ号|@成员> [更多目标] [分钟]", "禁言或解禁成员"),
+    CommandSpec("踢", "group", "admin", "member", False, "kick", "踢 <QQ号|@成员> [更多目标]", "踢出成员"),
+    CommandSpec(
+        "拉黑",
+        "group",
+        "super_admin",
+        "qq",
+        True,
+        "blacklist_add",
+        "拉黑 <QQ号|@成员> [原因]",
+        "全局拉黑成员",
+        direct_management_entry=True,
+    ),
     CommandSpec("设管", "group", "group_owner", "member", True, "set_admin", "设管 <QQ号|@成员>", "设置群管理员"),
     CommandSpec("撤管", "group", "group_owner", "member", True, "unset_admin", "撤管 <QQ号|@成员>", "撤销群管理员"),
-    CommandSpec("申请头衔", "group", "member", "none", False, "title_request", "申请头衔 <头衔>", "向群主申请群头衔"),
-    CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <QQ号|@成员> [原因]", "记录一次违规"),
+    CommandSpec("申请头衔", "group", "member", "none", False, "title_request", "申请头衔 <头衔>", "向群主申请群头衔，反馈回显申请内容"),
+    CommandSpec("警告", "group", "admin", "member", False, "warn", "警告 <QQ号|@成员> [更多目标] [原因]", "记录一次或批量违规"),
     CommandSpec("违规", "group", "admin", "member", False, "violations", "违规 <QQ号|@成员>", "查询有效违规"),
     CommandSpec("撤警", "group", "admin", "member", False, "revoke_warning", "撤警 <QQ号|@成员> [次数|全部]", "撤销有权撤销的警告"),
     CommandSpec("违禁词", "group", "group_owner", "none", False, "forbidden_words", "违禁词 [+|- <词>]", "管理本群违禁词"),
@@ -174,12 +186,15 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("入群验证", "group", "group_owner", "none", True, "join_verification", "入群验证 [群聊 [分钟]|私聊 [分钟]|关|重入 允许|拒绝]", "管理新人入群验证"),
     CommandSpec("头衔申请", "group", "group_owner", "none", False, "title_request_settings", "头衔申请 [开 [等级 N] [入群 N] [连续 N]|关]", "管理成员头衔申请"),
     CommandSpec("欢迎", "group", "group_owner", "none", False, "welcome", "欢迎 [文本|开|关|继承]", "管理本群欢迎语"),
+    CommandSpec("风控强度", "group", "group_owner", "none", False, "risk_settings", "风控强度 [宽松|标准|严格|辅助设置]", "管理自动撤回后的处置"),
+    CommandSpec("运行状态", "group", "admin", "none", False, "runtime_status", "运行状态", "查看机器人运行信息"),
     CommandSpec("状态", "group", "admin", "none", False, "status", "状态", "查看群状态"),
     CommandSpec("成员", "group", "admin", "none", False, "members", "成员 [未发言天数]", "查看成员活跃度"),
+    CommandSpec("发言", "group", "admin", "member", False, "recent_speech", "发言 <QQ号|@成员> [数量]", "合并转发成员最近发言"),
     CommandSpec("扫描", "group", "admin", "none", False, "scan", "扫描", "实时扫描本群"),
-    CommandSpec("分析", "group", "admin", "none", False, "analysis", "分析 <时间范围>", "分析归档消息"),
-    CommandSpec("导出", "group", "admin", "none", False, "export", "导出 <时间范围>", "导出归档消息"),
-    CommandSpec("问答", "group", "admin", "none", False, "qa", "问答 [列表|加|改|改问|改答|删|权限 ...]", "管理本群问答"),
+    CommandSpec("分析", "group", "admin", "none", False, "analysis", "分析 <半小时|X分钟|X小时|今|昨|起始时间 至 结束时间>", "按指定时间范围分析归档消息"),
+    CommandSpec("导出", "group", "admin", "none", False, "export", "导出 <半小时|X分钟|X小时|今|昨|起始时间 至 结束时间>", "按指定时间范围导出归档消息"),
+    CommandSpec("问答", "group", "admin", "none", False, "qa", "问答 [列表|加|改|改问|改答|删|权限 ...]", "管理本群问答与触发范围"),
     CommandSpec("设置", "group", "admin", "none", False, "settings", "设置", "查看群设置"),
     CommandSpec("审计", "group", "admin", "none", False, "audit", "审计 [数量|操作编号]", "查看群审计"),
     CommandSpec("帮助", "group", "member", "none", False, "help", "帮助 [分类|命令]", "查看群命令帮助"),
@@ -199,13 +214,29 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("管理分组", "global", "super_admin", "none", False, "management_groups", "管理分组 [主分组 [名称]|新建 <名称>|删除 <名称>|加群 <名称> <群>|移群 <群>]", "管理项目分组及群归属"),
     CommandSpec("超管", "global", "super_admin", "none", True, "super_admins", "超管 [加|删 <QQ号|@成员>]", "管理动态超管"),
     CommandSpec("屏蔽对象", "global", "super_admin", "none", True, "response_blocked_users", "屏蔽对象 [加|删 <QQ号|@成员>]", "管理全局响应屏蔽对象"),
+    CommandSpec("运行状态", "global", "admin", "none", False, "runtime_status", "运行状态", "查看机器人运行信息"),
     CommandSpec("审计", "global", "super_admin", "none", False, "audit", "审计 [数量|操作编号]", "查看全局审计"),
+    CommandSpec("配置", "global", "owner", "none", False, "runtime_config", "配置 [群聊 [群] [开|关]|插件 [群] [插件 开|关]|查看 [模块]|设置 <模块.键> <值>|重置 <模块.键>]", "管理 QQ 运行时配置"),
+    CommandSpec("发言设置", "global", "super_admin", "none", False, "recent_speech_setting", "发言设置 [默认条数]", "查看或设置发言查询默认条数"),
+    CommandSpec("管理后台", "global", "admin", "none", False, "web_admin", "管理后台", "管理及以上权限获取一次性 Web 管理链接"),
+    CommandSpec("更新插件", "global", "owner", "none", False, "update_plugin", "更新插件", "拉取代码、同步依赖并重启 NoneBot 服务"),
+    CommandSpec("重启插件", "global", "owner", "none", False, "restart_plugin", "重启插件", "重启 NoneBot 服务"),
     CommandSpec("帮助", "global", "admin", "none", False, "help", "帮助 [分类|命令]", "查看可用命令"),
 )
 
-# These commands are owned by other plugins. Keep them out of the manager
-# parser while still exposing them through the shared help menu.
+# These commands are handled outside the manager parser while still being
+# exposed through the shared help menu.
 HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
+    CommandSpec(
+        "<管理召唤词>",
+        "group",
+        "member",
+        "none",
+        False,
+        "call_admin",
+        "<管理召唤词> [说明]",
+        "使用本群配置的召唤词联系管理员",
+    ),
     CommandSpec(
         "关卡难度",
         "group",
@@ -214,7 +245,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         False,
         "prts_stage_difficulty",
         "关卡难度 <关卡代号或名称> [综合|普通|突袭]",
-        "查询 PRTS 关卡难度",
+        "查询 PRTS 通关门槛、独立支持和代表解法",
     ),
     CommandSpec(
         "活动难度排行",
@@ -234,7 +265,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         False,
         "prts_stage_ranking",
         "难度排行 [综合|普通|突袭] [分类] [页码]",
-        "查看 PRTS 典型难度排行",
+        "查看 PRTS 独立样本支持的通关门槛排行",
     ),
     CommandSpec(
         "低配排行",
@@ -244,7 +275,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         False,
         "prts_low_ranking",
         "低配排行 [综合|普通|突袭] [分类] [页码]",
-        "查看 PRTS 可信低配排行",
+        "查看 PRTS 正式关卡的最低已观察门槛排行",
     ),
     CommandSpec(
         "干员排行",
@@ -287,14 +318,54 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "刷新 PRTS 作业数据",
     ),
     CommandSpec(
+        "MAA版本",
+        "group",
+        "member",
+        "none",
+        False,
+        "maa_version",
+        "MAA版本 [稳定|公测|内测]",
+        "查看 MAA 最新版本信息；内测版需群管理员以上权限",
+    ),
+    CommandSpec(
+        "MAA下载",
+        "group",
+        "member",
+        "none",
+        False,
+        "maa_download",
+        "MAA下载 [稳定|公测|内测] [平台]",
+        "获取 MAA 最新版本的 GitHub 镜像下载链接；内测版需群管理员以上权限",
+    ),
+    CommandSpec(
+        "MAA镜像状态",
+        "group",
+        "member",
+        "none",
+        False,
+        "maa_mirror_status",
+        "MAA镜像状态",
+        "实时检测 MAA 下载镜像",
+    ),
+    CommandSpec(
         "猜干员",
+        "group",
+        "member",
+        "none",
+        False,
+        "operator_guess_start",
+        "猜干员 [初级|困难|极难|噩梦|中级|立绘|困难立绘|极难立绘|噩梦立绘|技能]",
+        "发起立绘或技能猜干员；普通成员能否发起由本群设置决定",
+    ),
+    CommandSpec(
+        "猜干员成员开始",
         "group",
         "admin",
         "none",
         False,
-        "operator_guess_start",
-        "猜干员 [初级|困难|噩梦|中级|立绘|困难立绘|噩梦立绘|技能]",
-        "发起普通、困难、噩梦立绘或技能猜干员；省略模式时由群内选择",
+        "operator_guess_member_start",
+        "猜干员成员开始 开启|关闭",
+        "设置是否允许普通群成员发起游戏",
     ),
     CommandSpec(
         "猜干员排行",
@@ -314,7 +385,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         False,
         "operator_guess_score",
         "猜干员积分",
-        "查看自己的当前赛季积分",
+        "查看自己的当前赛季积分与答题统计",
     ),
     CommandSpec(
         "猜干员状态",
@@ -383,8 +454,8 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "none",
         False,
         "arknights_reminders",
-        "提醒 订阅 <分类> [7天 3天 1天 12小时 3小时 1小时]",
-        "持续订阅同类事项；档位支持一个或多个，省略时使用默认档位",
+        "提醒 订阅 <分类...|全部> [7天 3天 1天 12小时 3小时 1小时]",
+        "同时订阅一个或多个分类；填写全部可订阅所有分类；档位可多选或省略",
     ),
     CommandSpec(
         "提醒",
@@ -393,8 +464,8 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "none",
         False,
         "arknights_reminders",
-        "提醒 取消订阅 <分类>",
-        "取消分类订阅",
+        "提醒 取消订阅 <分类...|全部>",
+        "同时取消一个或多个分类；填写全部可取消所有分类",
     ),
     CommandSpec(
         "提醒",
@@ -407,17 +478,17 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "查看我的分类订阅",
     ),
     CommandSpec(
-        "提醒",
+        "提醒管理",
         "global",
         "super_admin",
         "none",
         False,
         "arknights_reminder_admin",
-        "提醒管理 候选 [页码|ID]｜发布|驳回 <候选ID>",
+        "提醒管理 候选 [页码|#候选ID]｜发布|驳回 <候选ID>",
         "审核来源候选",
     ),
     CommandSpec(
-        "提醒",
+        "提醒管理",
         "global",
         "super_admin",
         "none",
@@ -427,7 +498,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "新建截止事项",
     ),
     CommandSpec(
-        "提醒",
+        "提醒管理",
         "global",
         "super_admin",
         "none",
@@ -437,7 +508,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "修改截止事项",
     ),
     CommandSpec(
-        "提醒",
+        "提醒管理",
         "global",
         "super_admin",
         "none",
@@ -447,7 +518,7 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "管理截止事项状态",
     ),
     CommandSpec(
-        "提醒",
+        "提醒管理",
         "global",
         "super_admin",
         "none",
@@ -456,10 +527,54 @@ HELP_ONLY_SPECS: tuple[CommandSpec, ...] = (
         "提醒管理 刷新 [全部|PRTS|官网]｜状态｜确认",
         "刷新来源或查看服务状态",
     ),
+    CommandSpec(
+        "请求管理",
+        "global",
+        "owner",
+        "none",
+        False,
+        "request_manager",
+        "请求管理 [好友|入群|待审|同意|拒绝 ...]",
+        "管理好友请求与 Bot 入群邀请的处理和通知规则",
+    ),
+    CommandSpec(
+        "网站状态",
+        "group",
+        "member",
+        "none",
+        False,
+        "website_status",
+        "网站状态",
+        "在网站通知群查看官网服务状态",
+    ),
+    CommandSpec(
+        "服务状态",
+        "group",
+        "member",
+        "none",
+        False,
+        "website_status",
+        "服务状态",
+        "在网站通知群查看官网服务状态（网站状态的别名）",
+    ),
+    CommandSpec(
+        "内测注册",
+        "global",
+        "member",
+        "none",
+        False,
+        "website_registration",
+        "内测注册",
+        "私聊获取网站内测注册邀请码",
+        private_only=True,
+    ),
 )
 
 GROUP_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "group"}
 GLOBAL_SPECS = {spec.word: spec for spec in COMMAND_SPECS if spec.scope == "global"}
+DIRECT_MANAGEMENT_SPECS = {
+    spec.word: spec for spec in COMMAND_SPECS if spec.direct_management_entry
+}
 CANONICAL_WORDS = frozenset({spec.word for spec in COMMAND_SPECS} | {"确认"})
 
 HELP_CATEGORIES: tuple[str, ...] = (
@@ -470,6 +585,7 @@ HELP_CATEGORIES: tuple[str, ...] = (
     "查询分析",
     "问答管理",
     "PRTS作业",
+    "MAA下载",
     "猜干员游戏",
     "截止提醒",
     "全局管理",
@@ -477,7 +593,9 @@ HELP_CATEGORIES: tuple[str, ...] = (
 )
 
 HELP_CATEGORY_BY_WORD: dict[str, str] = {
+    "<管理召唤词>": "群管理",
     "撤回": "群管理",
+    "发言": "群管理",
     "禁言": "群管理",
     "踢": "群管理",
     "设管": "群管理",
@@ -501,6 +619,7 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "申请头衔": "群设置",
     "头衔申请": "群设置",
     "欢迎": "群设置",
+    "风控强度": "群设置",
     "全局锁群": "群设置",
     "全局解锁": "群设置",
     "全局欢迎": "群设置",
@@ -522,40 +641,97 @@ HELP_CATEGORY_BY_WORD: dict[str, str] = {
     "干员统计": "PRTS作业",
     "作业数据状态": "PRTS作业",
     "刷新作业数据": "PRTS作业",
+    "MAA版本": "MAA下载",
+    "MAA下载": "MAA下载",
+    "MAA镜像状态": "MAA下载",
     "猜干员": "猜干员游戏",
+    "猜干员成员开始": "猜干员游戏",
     "猜干员排行": "猜干员游戏",
     "猜干员积分": "猜干员游戏",
     "猜干员状态": "猜干员游戏",
     "猜干员别名": "猜干员游戏",
     "提醒": "截止提醒",
+    "提醒管理": "截止提醒",
     "问答": "问答管理",
     "全局问答": "问答管理",
     "群别名": "全局管理",
     "管理分组": "全局管理",
     "超管": "全局管理",
     "屏蔽对象": "全局管理",
+    "请求管理": "全局管理",
+    "运行状态": "系统",
+    "网站状态": "系统",
+    "服务状态": "系统",
+    "配置": "系统",
+    "发言设置": "系统",
+    "管理后台": "系统",
+    "内测注册": "系统",
+    "更新插件": "系统",
+    "重启插件": "系统",
     "帮助": "系统",
+}
+
+HELP_PLUGIN_BY_WORD: dict[str, str] = {
+    "<管理召唤词>": "call_admin",
+    "关卡难度": "prts_difficulty",
+    "活动难度排行": "prts_difficulty",
+    "难度排行": "prts_difficulty",
+    "低配排行": "prts_difficulty",
+    "干员排行": "prts_difficulty",
+    "干员统计": "prts_difficulty",
+    "作业数据状态": "prts_difficulty",
+    "刷新作业数据": "prts_difficulty",
+    "MAA版本": "maa_download",
+    "MAA下载": "maa_download",
+    "MAA镜像状态": "maa_download",
+    "猜干员": "operator_guess",
+    "猜干员成员开始": "operator_guess",
+    "猜干员排行": "operator_guess",
+    "猜干员积分": "operator_guess",
+    "猜干员状态": "operator_guess",
+    "猜干员别名": "operator_guess",
+    "提醒": "arknights_reminders",
+    "提醒管理": "arknights_reminders",
 }
 
 HELP_DETAILS_BY_TOPIC: dict[str, tuple[str, ...]] = {
     "猜干员": (
         "",
         "游戏规则：",
-        "- 当前开放普通立绘、困难立绘、噩梦立绘和技能模式；像素立绘已禁用，语音和档案暂未开放。",
         "- 开局后所有成员直接发送干员名答题，无需 @Bot。",
         "- 发送 提示 或 不知道 获取提示；普通提示使本题和整局结算倍率 -2%，终极提示 -10%。",
         "- 发送 下一题、放弃 或 跳过会揭晓答案，整局结算倍率 -5%。",
-        "- 发起和结束游戏需要管理及以上权限；默认等级为 管理 < 群主 < 超管 < 主人。",
+        "- 普通群成员能否发起游戏由本群管理设置；群管理可结束游戏和维护全局自定义别名。",
         "- 默认每局 30 题；完成至少 15 题才发放名次积分，已获得的答题积分始终计入赛季。",
-        "- 困难立绘优先展示角色外缘的小视野，积分倍率为 3 倍。",
-        "- 噩梦立绘在外缘裁剪上增加伪彩错色、双色转色或黑白勾线，积分倍率为 4 倍；技能为 2 倍。",
+        "- 困难立绘优先展示角色外缘的小视野，积分倍率为 2 倍。",
+        "- 极难立绘将小视野切成 4×4 碎片并打乱，提示会恢复部分拼图并扩大视野，积分倍率为 3 倍。",
+        "- 噩梦立绘在外缘裁剪上增加错色、勾线或保留大致颜色位置的无轮廓色带与色块，积分倍率为 4 倍；技能为 2 倍。",
         "- 同批答案只结算第一条有效正确答案；未知、重复答案和重复消息不消耗机会。",
-        "- 每位干员可有多个别名；管理及以上权限可添加或删除全局自定义别名。",
+    ),
+    "问答管理": (
+        "",
+        "子命令说明：",
+        "- 不带参数或“列表”：查看规则、ID、匹配模式和答案摘要。",
+        "- “加”：进入会话式新增；也可用 => 在一条命令中直接新增。",
+        "- “改”：替换问题、匹配模式和答案；“改问”或“改答”只修改对应部分。",
+        "- “删”：按 ID 删除规则；“权限”：将本群问答设为全员、仅管理或关闭，默认全员可触发。",
+        "- 会话新增时，后续答案消息无需再次 @Bot，可分开发送文字和图片并按顺序混排；发送“完成”保存、“取消”放弃。",
+        "- 单群规则优先于分组全局规则；同一作用域按精确、正则、模糊顺序匹配。",
     ),
 }
 HELP_DETAILS_BY_TOPIC["猜干员游戏"] = HELP_DETAILS_BY_TOPIC["猜干员"]
 
 HELP_USAGES_BY_WORD: dict[str, tuple[str, ...]] = {
+    "请求管理": (
+        "请求管理",
+        "请求管理 好友 <不处理|同意|审核|拒绝>",
+        "请求管理 好友 通知 <开|关>",
+        "请求管理 入群 <不处理|同意|审核|拒绝>",
+        "请求管理 入群 通知 <开|关>",
+        "请求管理 待审 [数量]",
+        "请求管理 同意 <编号>",
+        "请求管理 拒绝 <编号> [理由]",
+    ),
     "入群验证": (
         "入群验证",
         "入群验证 群聊 [1–60分钟]",
@@ -569,6 +745,45 @@ HELP_USAGES_BY_WORD: dict[str, tuple[str, ...]] = {
         "欢迎 开",
         "欢迎 关",
         "欢迎 继承",
+    ),
+    "风控强度": (
+        "风控强度",
+        "风控强度 宽松|标准|严格",
+        "风控强度 禁言分钟 <1–43200>",
+        "风控强度 处置分数 <7–100>",
+        "风控强度 违禁词处置 <开|关>",
+        "风控强度 踢出拒绝再加 <开|关>",
+        "风控强度 重置",
+    ),
+    "问答": (
+        "问答",
+        "问答 列表",
+        "问答 加 [精确|模糊|正则]",
+        "问答 加 <精确|模糊|正则> <问题> => <答案>",
+        "问答 改 <ID> <精确|模糊|正则> <问题> => <答案>",
+        "问答 改问 <ID> [精确|模糊|正则] <新问题>",
+        "问答 改答 <ID> <新答案>",
+        "问答 删 <ID>",
+        "问答 权限 <全员|仅管理|关闭> [仅管理拦截提示]",
+    ),
+    "全局问答": (
+        "全局问答 [分组]",
+        "全局问答 [分组] 列表",
+        "全局问答 [分组] 加 [精确|模糊|正则]",
+        "全局问答 [分组] 加 <精确|模糊|正则> <问题> => <答案>",
+        "全局问答 [分组] 改 <ID> <精确|模糊|正则> <问题> => <答案>",
+        "全局问答 [分组] 改问 <ID> [精确|模糊|正则] <新问题>",
+        "全局问答 [分组] 改答 <ID> <新答案>",
+        "全局问答 [分组] 删 <ID>",
+    ),
+    "配置": (
+        "配置 群聊 [群号或别名]",
+        "配置 群聊 <群号或别名> <开|关>",
+        "配置 插件 [群号或别名]",
+        "配置 插件 <群号或别名> <插件> <开|关>",
+        "配置 查看 [模块]",
+        "配置 设置 <模块.键> <值>",
+        "配置 重置 <模块.键>",
     ),
 }
 
@@ -593,6 +808,15 @@ def _match_command(
     head, arguments = _split_head(value)
     spec = specs.get(head)
     if spec is not None:
+        if (
+            spec.word == "配置"
+            and arguments
+            and arguments.split(maxsplit=1)[0]
+            not in {"群聊", "插件", "查看", "设置", "重置"}
+        ):
+            return None, ""
+        if arguments and spec.usage == spec.word:
+            return None, ""
         return spec, arguments
 
     candidates = [
@@ -601,6 +825,42 @@ def _match_command(
         if candidate.usage != candidate.word
         and value.startswith(word)
         and value[len(word) :]
+        and (
+            not candidate.direct_management_entry
+            or candidate.target_type not in {"member", "qq"}
+            or value[len(word)].isdecimal()
+        )
+        and (
+            candidate.word != "配置"
+            or any(
+                value[len(word) :] == action
+                or value[len(word) :].startswith(f"{action} ")
+                for action in ("群聊", "插件", "查看", "设置", "重置")
+            )
+        )
+        and (
+            candidate.word != "发言"
+            or value[len(word) :][:1].isdecimal()
+            or value[len(word) :].startswith("@")
+        )
+        and (candidate.word != "发言设置" or value[len(word) :].isdecimal())
+        and (
+            candidate.word != "风控强度"
+            or any(
+                value[len(word) :] == action
+                or value[len(word) :].startswith(f"{action} ")
+                for action in (
+                    "宽松",
+                    "标准",
+                    "严格",
+                    "禁言分钟",
+                    "处置分数",
+                    "违禁词处置",
+                    "踢出拒绝再加",
+                    "重置",
+                )
+            )
+        )
     ]
     if not candidates:
         return None, ""
@@ -642,6 +902,12 @@ def parse_flat_command(
         global_spec, global_arguments = _match_command(value, GLOBAL_SPECS)
         if global_spec is not None:
             return ParsedCommand(global_spec, global_arguments, None, None, True)
+        direct_spec, direct_arguments = _match_command(
+            value,
+            DIRECT_MANAGEMENT_SPECS,
+        )
+        if direct_spec is not None:
+            return ParsedCommand(direct_spec, direct_arguments, None, None, True)
 
         group_token = head
         spec, remainder = _match_command(arguments, GROUP_SPECS)
@@ -663,6 +929,18 @@ def parse_flat_command(
 
     if chat_group_id not in managed_group_ids:
         return None
+    web_admin_spec, web_admin_arguments = _match_command(
+        value,
+        {"管理后台": GLOBAL_SPECS["管理后台"]},
+    )
+    if web_admin_spec is not None:
+        return ParsedCommand(
+            web_admin_spec,
+            web_admin_arguments,
+            None,
+            None,
+            False,
+        )
     natural_title = _match_natural_title_request(value)
     if natural_title is not None:
         return ParsedCommand(
@@ -696,17 +974,26 @@ def build_help_text(
     management_entry: bool,
     private_chat: bool = False,
     topic: str = "",
+    enabled_plugins: set[str] | None = None,
+    unavailable_words: set[str] | None = None,
 ) -> str:
+    def plugin_is_available(spec: CommandSpec) -> bool:
+        plugin = HELP_PLUGIN_BY_WORD.get(spec.word)
+        return enabled_plugins is None or plugin is None or plugin in enabled_plugins
+
     help_specs = tuple(
         spec
         for spec in COMMAND_SPECS + HELP_ONLY_SPECS
         if spec.handler != "help"
+        and spec.word not in (unavailable_words or ())
+        and (private_chat or not spec.private_only)
+        and plugin_is_available(spec)
     )
     specs = [
         spec
         for spec in help_specs
         if role_allows(role, spec.minimum_role)
-        and (management_entry or spec.scope == "group")
+        and (private_chat or management_entry or spec.scope == "group")
     ]
     if not specs:
         return "没有匹配且当前角色可执行的规范命令。"
@@ -719,6 +1006,7 @@ def build_help_text(
         if (
             management_entry
             and spec.scope == "group"
+            and not spec.direct_management_entry
             and spec not in HELP_ONLY_SPECS
         ):
             prefix += "<群> "
@@ -752,12 +1040,24 @@ def build_help_text(
         for spec in unique.values()
         if HELP_CATEGORY_BY_WORD.get(spec.word, "其他") == topic
     ]
-    word_specs = [spec for spec in unique.values() if spec.word == topic]
+    topic_words = {topic}
+    if topic == "提醒":
+        topic_words.add("提醒管理")
+    word_specs = [spec for spec in unique.values() if spec.word in topic_words]
     if category_specs:
         command_specs: dict[tuple[str, str], CommandSpec] = {}
         for spec in category_specs:
             command_specs.setdefault((spec.scope, spec.word), spec)
         lines = [f"{topic}："]
+        if topic == "问答管理":
+            for spec in command_specs.values():
+                lines.extend(
+                    f"{command_prefix(spec)}{usage}"
+                    for usage in HELP_USAGES_BY_WORD[spec.word]
+                )
+                lines.append(f"说明：{spec.description}")
+            lines.extend(HELP_DETAILS_BY_TOPIC[topic])
+            return "\n".join(lines)
         lines.extend(
             f"{command_prefix(spec)}{spec.word} — {spec.description}"
             for spec in command_specs.values()
@@ -779,10 +1079,12 @@ def build_help_text(
             f"{command_prefix(spec)}{usage}"
             for usage in detailed_usages
         )
+        descriptions = list(dict.fromkeys(spec.description for spec in word_specs))
+        lines.extend(f"说明：{description}" for description in descriptions)
     else:
-        lines.extend(command_line(spec) for spec in word_specs)
-    descriptions = list(dict.fromkeys(spec.description for spec in word_specs))
-    lines.extend(f"说明：{description}" for description in descriptions)
+        for spec in word_specs:
+            lines.append(command_line(spec))
+            lines.append(f"说明：{spec.description}")
     lines.extend(HELP_DETAILS_BY_TOPIC.get(topic, ()))
     return "\n".join(lines)
 
@@ -808,10 +1110,17 @@ def parse_time_range(
 ) -> tuple[int, int, str]:
     text = normalize_spacing(value)
     if not text:
-        raise InputError("缺少时间范围。", example="@Bot 分析 6时")
+        raise InputError("缺少时间范围。", example="@Bot 分析 30分钟")
     zone = ZoneInfo(timezone_name)
     current = datetime.fromtimestamp(now or int(time.time()), zone)
-    duration_match = re.fullmatch(r"(\d+)(?:时|h)", text, re.IGNORECASE)
+    minute_match = re.fullmatch(r"(\d+)(?:分钟|分|min|m)", text, re.IGNORECASE)
+    if text == "半小时" or minute_match:
+        minutes = 30 if text == "半小时" else int(minute_match.group(1))
+        if minutes < 1:
+            raise InputError("分钟数必须大于 0。")
+        end = int(current.timestamp())
+        return end - minutes * 60, end, f"最近 {minutes} 分钟"
+    duration_match = re.fullmatch(r"(\d+)(?:小时|时|h)", text, re.IGNORECASE)
     if duration_match:
         hours = int(duration_match.group(1))
         if hours < 1:
@@ -829,7 +1138,10 @@ def parse_time_range(
     if not match:
         raise InputError(
             "时间范围格式无效。",
-            example="@Bot 分析 6时 或 @Bot 分析 2026-08-01 10:00 至 2026-08-01 12:00",
+            example=(
+                "@Bot 分析 半小时、@Bot 分析 30分钟、@Bot 分析 6小时，"
+                "或 @Bot 分析 2026-08-01 10:00 至 2026-08-01 12:00"
+            ),
         )
     try:
         start = parse_datetime(match.group(1), timezone_name)

@@ -74,14 +74,37 @@ class GuessDatabase:
                     games INTEGER NOT NULL DEFAULT 0,
                     wins INTEGER NOT NULL DEFAULT 0,
                     max_combo INTEGER NOT NULL DEFAULT 1,
+                    correct_answers INTEGER NOT NULL DEFAULT 0,
+                    wrong_answers INTEGER NOT NULL DEFAULT 0,
+                    fastest_correct_ms INTEGER,
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY(season_key, group_id, user_id),
                     FOREIGN KEY(season_key) REFERENCES guess_seasons(season_key)
                 );
                 CREATE INDEX IF NOT EXISTS idx_guess_scores_rank
                 ON guess_season_scores(season_key, group_id, points DESC, updated_at);
+                CREATE TABLE IF NOT EXISTS guess_group_settings (
+                    group_id INTEGER PRIMARY KEY,
+                    member_start_enabled INTEGER NOT NULL DEFAULT 0,
+                    last_member_start_at INTEGER
+                );
                 """
             )
+            score_columns = {
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(guess_season_scores)"
+                ).fetchall()
+            }
+            for name, definition in (
+                ("correct_answers", "INTEGER NOT NULL DEFAULT 0"),
+                ("wrong_answers", "INTEGER NOT NULL DEFAULT 0"),
+                ("fastest_correct_ms", "INTEGER"),
+            ):
+                if name not in score_columns:
+                    connection.execute(
+                        f"ALTER TABLE guess_season_scores ADD COLUMN {name} {definition}"
+                    )
             alias_columns = {
                 str(row["name"])
                 for row in connection.execute(
@@ -148,6 +171,85 @@ class GuessDatabase:
             )
 
         await self._write(create)
+
+    async def set_member_start_enabled(self, group_id: int, enabled: bool) -> None:
+        def write(connection: sqlite3.Connection) -> None:
+            connection.execute(
+                """
+                INSERT INTO guess_group_settings(group_id, member_start_enabled)
+                VALUES (?, ?)
+                ON CONFLICT(group_id) DO UPDATE SET
+                    member_start_enabled = excluded.member_start_enabled
+                """,
+                (group_id, int(enabled)),
+            )
+
+        await self._write(write)
+
+    async def list_group_settings(self) -> list[dict[str, int | bool | None]]:
+        def read(connection: sqlite3.Connection) -> list[dict[str, int | bool | None]]:
+            rows = connection.execute(
+                """
+                SELECT group_id, member_start_enabled, last_member_start_at
+                FROM guess_group_settings ORDER BY group_id
+                """
+            ).fetchall()
+            return [
+                {
+                    "group_id": int(row["group_id"]),
+                    "member_start_enabled": bool(row["member_start_enabled"]),
+                    "last_member_start_at": (
+                        None
+                        if row["last_member_start_at"] is None
+                        else int(row["last_member_start_at"])
+                    ),
+                }
+                for row in rows
+            ]
+
+        return await self._read(read)
+
+    async def claim_member_start(
+        self,
+        group_id: int,
+        started_at: int,
+        cooldown_seconds: int,
+    ) -> tuple[bool, int]:
+        def write(connection: sqlite3.Connection) -> tuple[bool, int]:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT member_start_enabled, last_member_start_at
+                FROM guess_group_settings
+                WHERE group_id = ?
+                """,
+                (group_id,),
+            ).fetchone()
+            enabled = bool(row["member_start_enabled"]) if row is not None else False
+            last_started_at = (
+                int(row["last_member_start_at"])
+                if row is not None and row["last_member_start_at"] is not None
+                else None
+            )
+            remaining = (
+                max(0, last_started_at + cooldown_seconds - started_at)
+                if last_started_at is not None
+                else 0
+            )
+            if remaining == 0:
+                connection.execute(
+                    """
+                    INSERT INTO guess_group_settings(
+                        group_id, member_start_enabled, last_member_start_at
+                    ) VALUES (?, ?, ?)
+                    ON CONFLICT(group_id) DO UPDATE SET
+                        last_member_start_at = excluded.last_member_start_at
+                    """,
+                    (group_id, int(enabled), started_at),
+                )
+            return enabled, remaining
+
+        return await self._write(write)
 
     async def list_operator_aliases(self) -> list[OperatorAlias]:
         def read(connection: sqlite3.Connection) -> list[OperatorAlias]:
@@ -291,14 +393,29 @@ class GuessDatabase:
                     """
                     INSERT INTO guess_season_scores(
                         season_key, group_id, user_id, nickname,
-                        points, games, wins, max_combo, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
+                        points, games, wins, max_combo, correct_answers,
+                        wrong_answers, fastest_correct_ms, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(season_key, group_id, user_id) DO UPDATE SET
                         nickname = excluded.nickname,
                         points = guess_season_scores.points + excluded.points,
                         games = guess_season_scores.games + 1,
                         wins = guess_season_scores.wins + excluded.wins,
                         max_combo = MAX(guess_season_scores.max_combo, excluded.max_combo),
+                        correct_answers = guess_season_scores.correct_answers
+                            + excluded.correct_answers,
+                        wrong_answers = guess_season_scores.wrong_answers
+                            + excluded.wrong_answers,
+                        fastest_correct_ms = CASE
+                            WHEN excluded.fastest_correct_ms IS NULL
+                                THEN guess_season_scores.fastest_correct_ms
+                            WHEN guess_season_scores.fastest_correct_ms IS NULL
+                                THEN excluded.fastest_correct_ms
+                            ELSE MIN(
+                                guess_season_scores.fastest_correct_ms,
+                                excluded.fastest_correct_ms
+                            )
+                        END,
                         updated_at = excluded.updated_at
                     """,
                     (
@@ -309,6 +426,9 @@ class GuessDatabase:
                         player.total_points,
                         int(player.user_id in winner_ids),
                         player.max_combo,
+                        player.correct_answers,
+                        player.wrong_answers,
+                        player.fastest_correct_ms,
                         now,
                     ),
                 )
@@ -326,7 +446,8 @@ class GuessDatabase:
         def read(connection: sqlite3.Connection) -> list[LeaderboardEntry]:
             rows = connection.execute(
                 """
-                SELECT user_id, nickname, points, games, wins, max_combo
+                SELECT user_id, nickname, points, games, wins, max_combo,
+                       correct_answers, wrong_answers, fastest_correct_ms
                 FROM guess_season_scores
                 WHERE season_key = ? AND group_id = ?
                 ORDER BY points DESC, wins DESC, updated_at, user_id
@@ -342,6 +463,13 @@ class GuessDatabase:
                     games=int(row["games"]),
                     wins=int(row["wins"]),
                     max_combo=int(row["max_combo"]),
+                    correct_answers=int(row["correct_answers"]),
+                    wrong_answers=int(row["wrong_answers"]),
+                    fastest_correct_ms=(
+                        int(row["fastest_correct_ms"])
+                        if row["fastest_correct_ms"] is not None
+                        else None
+                    ),
                 )
                 for row in rows
             ]
@@ -357,7 +485,8 @@ class GuessDatabase:
         def read(connection: sqlite3.Connection) -> LeaderboardEntry | None:
             row = connection.execute(
                 """
-                SELECT user_id, nickname, points, games, wins, max_combo
+                SELECT user_id, nickname, points, games, wins, max_combo,
+                       correct_answers, wrong_answers, fastest_correct_ms
                 FROM guess_season_scores
                 WHERE season_key = ? AND group_id = ? AND user_id = ?
                 """,
@@ -372,6 +501,13 @@ class GuessDatabase:
                 games=int(row["games"]),
                 wins=int(row["wins"]),
                 max_combo=int(row["max_combo"]),
+                correct_answers=int(row["correct_answers"]),
+                wrong_answers=int(row["wrong_answers"]),
+                fastest_correct_ms=(
+                    int(row["fastest_correct_ms"])
+                    if row["fastest_correct_ms"] is not None
+                    else None
+                ),
             )
 
         return await self._read(read)

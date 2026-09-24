@@ -1,34 +1,39 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import time
-import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 from nonebot import get_driver, logger, on_type
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import (
     GroupInvitedJoinRequestEvent,
     GroupJoinRequestEvent,
+    GroupMemberDecreaseEvent,
     GroupMemberIncreaseEvent,
     GroupMessageEvent,
 )
-from nonebot.adapters.milky.message import MessageSegment
+from nonebot.adapters.milky.message import Message, MessageSegment
 
 from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
+from .detection import (
+    AdRiskMatch,
+    BehaviorRiskTracker,
+    ScopedWordMatcher,
+    assess_member_risk,
+    detect_ad_risk,
+    extract_domains,
+    normalize_forbidden_text,
+)
 from .interaction import new_operation_id
 from .permissions import permissions, target_group_ids
+from .utils import mark_ai_response_suppressed
 
-
-ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff]")
-SEPARATORS = re.compile(r"[\s\-_.·•,，。!！?？:：;；/\\|、]+")
-
-
-def normalize_forbidden_text(value: str) -> str:
-    normalized = unicodedata.normalize("NFKC", value).lower()
-    normalized = ZERO_WIDTH.sub("", normalized)
-    return SEPARATORS.sub("", normalized)
+MAX_FORWARD_DEPTH = 2
+MAX_FORWARD_NODES = 100
+MAX_FORWARD_TEXT_CHARS = 20_000
+FORWARD_FETCH_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +50,15 @@ class GroupWelcomePolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class GroupRiskPolicy:
+    strength: str = "loose"
+    mute_minutes: int = 10
+    action_min_score: int = 7
+    punish_forbidden_words: bool = True
+    kick_reject_add_request: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class PolicySnapshot:
     blacklists: dict[int, frozenset[int]]
     words: tuple[tuple[int, int, int | None, str], ...]
@@ -52,12 +66,20 @@ class PolicySnapshot:
     settings: dict[int, ManagementGroupPolicy]
     assignments: dict[int, int]
     welcome_overrides: dict[int, GroupWelcomePolicy]
+    risk_settings: dict[int, GroupRiskPolicy] = field(default_factory=dict)
+    word_matcher: ScopedWordMatcher = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "word_matcher", ScopedWordMatcher(self.words))
 
     def management_group_id_for(self, group_id: int) -> int:
         return self.assignments.get(group_id, DEFAULT_MANAGEMENT_GROUP_ID)
 
     def blacklist_for(self, group_id: int) -> frozenset[int]:
         return self.blacklists.get(self.management_group_id_for(group_id), frozenset())
+
+    def risk_policy_for(self, group_id: int) -> GroupRiskPolicy:
+        return self.risk_settings.get(group_id, GroupRiskPolicy())
 
     def settings_for(self, group_id: int) -> ManagementGroupPolicy:
         settings = self.settings.get(
@@ -99,6 +121,7 @@ class PolicyCache:
                 settings,
                 assignments,
                 welcome_overrides,
+                risk_settings,
             ) = await asyncio.gather(
                 store.list_blacklist_ids_by_management_group(),
                 store.list_forbidden_words(),
@@ -106,6 +129,7 @@ class PolicyCache:
                 store.list_global_settings(),
                 store.list_management_group_assignments(),
                 store.list_group_welcome_settings(),
+                store.list_risk_moderation_settings(),
             )
             self.snapshot = PolicySnapshot(
                 blacklists=blacklists,
@@ -147,6 +171,29 @@ class PolicyCache:
                     )
                     for group_id, value in welcome_overrides.items()
                 },
+                risk_settings={
+                    group_id: GroupRiskPolicy(
+                        strength=(
+                            str(value["risk_strength"])
+                            if value["risk_strength"]
+                            in {"loose", "standard", "strict"}
+                            else "loose"
+                        ),
+                        mute_minutes=max(
+                            1, min(43_200, int(value["risk_mute_minutes"]))
+                        ),
+                        action_min_score=max(
+                            7, min(100, int(value["risk_action_min_score"]))
+                        ),
+                        punish_forbidden_words=bool(
+                            value["risk_punish_forbidden_words"]
+                        ),
+                        kick_reject_add_request=bool(
+                            value["risk_kick_reject_add_request"]
+                        ),
+                    )
+                    for group_id, value in risk_settings.items()
+                },
             )
             self._initialized = True
 
@@ -167,22 +214,15 @@ class PolicyCache:
         if not normalized:
             return []
         management_group_id = self.snapshot.management_group_id_for(group_id)
-        return [
-            rule_id
-            for rule_id, scope, rule_management_group_id, word in self.snapshot.words
-            if (
-                scope == group_id
-                or (
-                    scope == 0
-                    and rule_management_group_id == management_group_id
-                )
-            )
-            and word
-            and word in normalized
-        ]
+        return self.snapshot.word_matcher.match(
+            normalized,
+            group_id=group_id,
+            management_group_id=management_group_id,
+        )
 
 
 policy_cache = PolicyCache()
+behavior_risk_tracker = BehaviorRiskTracker()
 _last_storage_alert_at = 0.0
 driver = get_driver()
 forbidden_detector = on_type(GroupMessageEvent, priority=2, block=False)
@@ -191,6 +231,7 @@ invited_request_guard = on_type(
     GroupInvitedJoinRequestEvent, priority=2, block=False
 )
 member_increase = on_type(GroupMemberIncreaseEvent, priority=2, block=False)
+member_decrease_risk = on_type(GroupMemberDecreaseEvent, priority=2, block=False)
 
 
 @driver.on_startup
@@ -227,12 +268,106 @@ async def _safe_auto_audit(bot: Bot, **values: object) -> None:
         await _alert_storage_failure(bot)
 
 
+@dataclass(slots=True)
+class _ForwardTextCollector:
+    bot: Bot
+    parts: list[str] = field(default_factory=list)
+    char_count: int = 0
+    node_count: int = 0
+    found: bool = False
+    seen_ids: set[str] = field(default_factory=set)
+
+    def append(self, value: Any) -> None:
+        if (
+            not isinstance(value, str)
+            or not value
+            or self.char_count >= MAX_FORWARD_TEXT_CHARS
+        ):
+            return
+        value = value[: MAX_FORWARD_TEXT_CHARS - self.char_count]
+        self.parts.append(value)
+        self.char_count += len(value)
+
+    async def collect(self, message: Message, depth: int = 0) -> None:
+        for segment in message:
+            if self.char_count >= MAX_FORWARD_TEXT_CHARS:
+                return
+            if segment.is_text():
+                self.append(segment.data.get("text"))
+                continue
+            if segment.type != "forward":
+                continue
+
+            self.found = True
+            data = segment.data
+            self.append(data.get("title"))
+            for preview in data.get("preview", []):
+                self.append(preview)
+            self.append(data.get("summary"))
+
+            forward_id = data.get("forward_id")
+            if (
+                not isinstance(forward_id, str)
+                or not forward_id
+                or forward_id in self.seen_ids
+                or depth >= MAX_FORWARD_DEPTH
+                or self.node_count >= MAX_FORWARD_NODES
+            ):
+                continue
+            self.seen_ids.add(forward_id)
+            try:
+                nodes = await asyncio.wait_for(
+                    self.bot.get_forwarded_messages(forward_id=forward_id),
+                    timeout=FORWARD_FETCH_TIMEOUT_SECONDS,
+                )
+            except Exception as error:
+                logger.warning(
+                    "读取合并转发消息失败：forward_id={}, error={}",
+                    forward_id,
+                    type(error).__name__,
+                )
+                continue
+            for node in nodes:
+                if self.node_count >= MAX_FORWARD_NODES:
+                    return
+                self.node_count += 1
+                try:
+                    node_message = node.message
+                except Exception as error:
+                    logger.warning(
+                        "解析合并转发节点失败：forward_id={}, error={}",
+                        forward_id,
+                        type(error).__name__,
+                    )
+                    continue
+                await self.collect(node_message, depth + 1)
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.parts)
+
+
+async def _forward_text(bot: Bot, event: GroupMessageEvent) -> str | None:
+    message = getattr(event, "original_message", None)
+    if message is None:
+        get_message = getattr(event, "get_message", None)
+        message = get_message() if callable(get_message) else None
+    if message is None:
+        return None
+    collector = _ForwardTextCollector(bot)
+    await collector.collect(message)
+    return collector.text if collector.found else None
+
+
 @forbidden_detector.handle()
 async def handle_forbidden_message(bot: Bot, event: GroupMessageEvent) -> None:
     group_id = int(event.data.peer_id)
     sender_id = int(event.data.sender_id)
     if group_id not in target_group_ids() or sender_id == int(bot.self_id):
         return
+    first_message, rejoined = behavior_risk_tracker.consume_first_message(
+        group_id, sender_id
+    )
     await policy_cache.ensure_initialized()
     if sender_id == int(plugin_config.owner_user_id):
         return
@@ -243,12 +378,53 @@ async def handle_forbidden_message(bot: Bot, event: GroupMessageEvent) -> None:
         return
     if (group_id, sender_id) in policy_cache.snapshot.whitelist:
         return
-    matched_ids = policy_cache.matching_rule_ids(group_id, event.get_plaintext())
-    if not matched_ids:
+
+    plaintext = event.get_plaintext()
+    matched_ids = policy_cache.matching_rule_ids(group_id, plaintext)
+    forwarded_text = await _forward_text(bot, event)
+    ad_match: AdRiskMatch | None = None
+    if forwarded_text is not None:
+        for rule_id in policy_cache.matching_rule_ids(group_id, forwarded_text):
+            if rule_id not in matched_ids:
+                matched_ids.append(rule_id)
+    candidate_text = forwarded_text if forwarded_text is not None else plaintext
+    if forwarded_text is not None or extract_domains(candidate_text):
+        member_risk = assess_member_risk(member)
+        history = behavior_risk_tracker.observe(
+            group_id,
+            sender_id,
+            candidate_text,
+            new_member=first_message
+            or any(
+                signal.startswith("new_member_") for signal in member_risk.signals
+            ),
+            first_message=first_message,
+            rejoined=rejoined,
+        )
+        ad_match = detect_ad_risk(
+            candidate_text,
+            history,
+            member_risk,
+            forwarded=forwarded_text is not None,
+        )
+    if not matched_ids and ad_match is None:
         return
+
+    mark_ai_response_suppressed(event)
 
     operation_id = new_operation_id()
     outcome = "success"
+    detail_parts = [
+        f"rule_ids={matched_ids[:10]}",
+        f"message_seq={event.data.message_seq}",
+    ]
+    if ad_match is not None:
+        detail_parts.extend(
+            (
+                f"ad_risk_score={ad_match.score}",
+                f"signals={','.join(ad_match.signals)}",
+            )
+        )
     try:
         await bot.recall_group_message(
             group_id=group_id,
@@ -261,9 +437,9 @@ async def handle_forbidden_message(bot: Bot, event: GroupMessageEvent) -> None:
             group_id,
             event.data.message_seq,
         )
-        detail = f"rule_ids={matched_ids[:10]};message_seq={event.data.message_seq};error={type(error).__name__}"
+        detail_parts.append(f"error={type(error).__name__}")
     else:
-        detail = f"rule_ids={matched_ids[:10]};message_seq={event.data.message_seq}"
+        behavior_risk_tracker.mark_recalled(group_id, sender_id)
         try:
             await store.mark_recalled(
                 group_id=group_id,
@@ -277,16 +453,68 @@ async def handle_forbidden_message(bot: Bot, event: GroupMessageEvent) -> None:
                 event.data.message_seq,
             )
             await _alert_storage_failure(bot)
+        risk_policy = policy_cache.snapshot.risk_policy_for(group_id)
+        should_punish = risk_policy.strength != "loose" and (
+            (ad_match is not None and ad_match.score >= risk_policy.action_min_score)
+            or (bool(matched_ids) and risk_policy.punish_forbidden_words)
+        )
+        if should_punish:
+            detail_parts.append(f"risk_strength={risk_policy.strength}")
+            if risk_policy.strength == "standard":
+                detail_parts.extend(
+                    (
+                        "moderation_action=mute",
+                        f"mute_minutes={risk_policy.mute_minutes}",
+                    )
+                )
+            else:
+                detail_parts.extend(
+                    (
+                        "moderation_action=kick",
+                        "reject_add_request="
+                        f"{str(risk_policy.kick_reject_add_request).lower()}",
+                    )
+                )
+            try:
+                if risk_policy.strength == "standard":
+                    await bot.set_group_member_mute(
+                        group_id=group_id,
+                        user_id=sender_id,
+                        duration=risk_policy.mute_minutes * 60,
+                    )
+                else:
+                    await bot.kick_group_member(
+                        group_id=group_id,
+                        user_id=sender_id,
+                        reject_add_request=risk_policy.kick_reject_add_request,
+                    )
+            except Exception as error:
+                outcome = "platform_failure"
+                detail_parts.append(f"moderation_error={type(error).__name__}")
+                logger.exception(
+                    "自动追加处罚失败：group_id={}, user_id={}, strength={}",
+                    group_id,
+                    sender_id,
+                    risk_policy.strength,
+                )
     await _safe_auto_audit(
         bot,
         operation_id=operation_id,
         actor_id=int(bot.self_id),
         actor_role="bot",
-        action="forbidden_word_recall",
+        action=(
+            "forbidden_word_recall"
+            if matched_ids
+            else (
+                "forward_ad_recall"
+                if forwarded_text is not None
+                else "behavior_ad_recall"
+            )
+        ),
         target_group_id=group_id,
         target_user_id=sender_id,
         outcome=outcome,
-        detail=detail,
+        detail=";".join(detail_parts),
     )
 
 
@@ -383,6 +611,7 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
     user_id = int(event.data.user_id)
     if group_id not in target_group_ids():
         return
+    behavior_risk_tracker.mark_joined(group_id, user_id)
     await policy_cache.ensure_initialized()
     if user_id in policy_cache.snapshot.blacklist_for(group_id):
         try:
@@ -415,3 +644,10 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
     verification_started = await start_join_verification(bot, group_id, user_id)
     if not verification_started:
         await send_welcome(bot, group_id, user_id)
+
+
+@member_decrease_risk.handle()
+async def handle_member_decrease_risk(event: GroupMemberDecreaseEvent) -> None:
+    group_id = int(event.data.group_id)
+    if group_id in target_group_ids():
+        behavior_risk_tracker.mark_left(group_id, int(event.data.user_id))

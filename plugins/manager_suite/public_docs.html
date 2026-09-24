@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>QQ Bot Manager | 使用文档</title>
+  <link rel="stylesheet" href="/tokens.css">
+  <style>
+    /* Hallmark · pre-emit critique: P4 H4 E4 S4 R5 V4 */
+    *{box-sizing:border-box;letter-spacing:0}
+    html{scroll-padding-top:20px}
+    body{margin:0;background:var(--color-paper,#fff);color:var(--color-ink,#202124);font:16px/1.75 system-ui,sans-serif}
+    a{color:var(--color-accent,#185adb);text-underline-offset:3px}
+    :focus-visible{outline:2px solid var(--color-accent,#185adb);outline-offset:4px}
+    header{border-bottom:1px solid var(--color-rule,#ddd);padding:20px 28px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px}
+    .brand{font-weight:700;font-size:20px;color:inherit;text-decoration:none}
+    header nav{display:flex;gap:20px}
+    .layout{max-width:1380px;margin:auto;display:grid;grid-template-columns:230px minmax(0,900px);gap:48px;padding:32px 28px}
+    aside{position:sticky;top:20px;align-self:start;max-height:calc(100vh - 40px);overflow:auto;font-size:14px}
+    summary{cursor:pointer;font-weight:700}
+    aside nav{display:grid;margin-top:12px;gap:6px}
+    aside a{text-decoration:none;color:var(--color-ink-2,#52545a)}
+    aside a:hover{color:var(--color-accent,#185adb)}
+    main,article,section{min-width:0;overflow-wrap:anywhere}
+    h1,h2,h3,h4{line-height:1.4;font-style:normal}
+    h1{font-size:30px;margin-top:0}
+    h2{font-size:24px;margin-top:36px}
+    h3{font-size:19px}
+    p{margin:12px 0}
+    code{font:0.9em/1.6 ui-monospace,monospace;background:var(--color-paper-2,#f4f5f7);padding:2px 4px;border-radius:3px}
+    pre{max-width:100%;overflow:auto;padding:16px;background:var(--color-paper-2,#f4f5f7);border-left:3px solid var(--color-accent,#185adb)}
+    pre code{padding:0;white-space:pre}
+    table{display:block;width:100%;overflow:auto;border-collapse:collapse;font-size:14px}
+    th,td{border:1px solid var(--color-rule,#ddd);padding:9px 12px;text-align:left;min-width:100px}
+    th{background:var(--color-paper-2,#f4f5f7)}
+    blockquote{border-left:3px solid #15936a;margin:20px 0;padding:1px 18px;color:var(--color-ink-2,#52545a)}
+    .filters{display:grid;grid-template-columns:2fr repeat(3,minmax(100px,1fr));gap:12px;margin:20px 0}
+    label{display:grid;gap:4px;font-size:13px;font-weight:600}
+    input,select{width:100%;min-width:0;font:inherit;font-weight:400;padding:10px;border:1px solid var(--color-rule,#ccc);border-radius:6px;background:var(--color-paper,#fff);color:inherit}
+    .command{border-top:1px solid var(--color-rule,#ddd);padding:12px 0 24px}
+    .manual{border-top:2px solid var(--color-rule,#ddd);padding-top:36px;margin-top:48px}
+    .status{color:var(--color-ink-2,#52545a);font-size:14px}
+    [hidden]{display:none!important}
+    footer{padding:24px 28px;border-top:1px solid var(--color-rule,#ddd);font-size:14px}
+    footer:empty{display:none}
+    footer img{vertical-align:middle;margin-right:6px}
+    @media(max-width:850px){.layout{gap:24px;grid-template-columns:190px minmax(0,1fr)}.filters{grid-template-columns:1fr 1fr}}
+    @media(max-width:600px){header{padding:16px}.layout{display:block;padding:20px 16px}aside{position:static;max-height:none;border-bottom:1px solid var(--color-rule,#ddd);padding-bottom:16px;margin-bottom:24px}h1{font-size:26px}h2{font-size:22px}.filters{grid-template-columns:1fr 1fr}.filters label:first-child{grid-column:1/-1}footer a{display:block}}
+    @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto}}
+  </style>
+</head>
+<body>
+  <header><a class="brand" href="/docs">QQ Bot Manager</a><nav aria-label="站点导航"><a href="/docs/raw">Markdown 原文</a><a href="/">管理后台</a></nav></header>
+  <div class="layout">
+    <aside><details id="contents" open><summary>文档目录</summary><nav aria-label="文档目录"><a href="#command-reference">命令完整参考</a>{{navigation}}</nav></details></aside>
+    <main>
+      <article id="guide">{{guide}}</article>
+      <section id="command-reference">
+        <h2>命令完整参考</h2>
+        <div class="filters">
+          <label>搜索命令<input type="search" id="search" autocomplete="off"></label>
+          <label>功能分类<select id="category"><option value="">全部分类</option>{{categories}}</select></label>
+          <label>最低权限<select id="role"><option value="">全部权限</option>{{roles}}</select></label>
+          <label>作用域<select id="scope"><option value="">全部作用域</option><option value="group">群命令</option><option value="global">全局命令</option></select></label>
+        </div>
+        <p id="result-count" class="status" role="status" aria-live="polite"></p>
+        <p id="empty" hidden>没有匹配的命令。</p>
+        <div id="commands">{{commands}}</div>
+      </section>
+      {{manuals}}
+    </main>
+  </div>
+  <footer aria-label="网站备案信息"><!-- PUBLIC_FILING_LINKS --></footer>
+  <script>
+    const fields = ["search", "category", "role", "scope"].map(id => document.getElementById(id));
+    const commands = [...document.querySelectorAll(".command")];
+    function filterCommands() {
+      const [query, category, role, scope] = fields.map(field => field.value.trim());
+      let count = 0;
+      for (const command of commands) {
+        const matches = (!query || command.textContent.toLowerCase().includes(query.toLowerCase()))
+          && (!category || command.dataset.category === category)
+          && (!role || command.dataset.minimum_role === role)
+          && (!scope || command.dataset.scope === scope);
+        command.hidden = !matches;
+        count += Number(matches);
+      }
+      document.getElementById("result-count").textContent = `${count} 条命令用法`;
+      document.getElementById("empty").hidden = count !== 0;
+    }
+    fields.forEach(field => field.addEventListener("input", filterCommands));
+    function revealHash() {
+      let id;
+      try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
+      const target = document.getElementById(id);
+      if (target?.closest(".command")) {
+        fields.forEach(field => { field.value = ""; });
+        filterCommands();
+        target.scrollIntoView();
+      }
+    }
+    const contents = document.getElementById("contents");
+    if (matchMedia("(max-width:600px)").matches) contents.open = false;
+    window.addEventListener("hashchange", revealHash);
+    filterCommands();
+    revealHash();
+  </script>
+</body>
+</html>

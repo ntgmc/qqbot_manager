@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import closing
 import json
 import sqlite3
 import tempfile
@@ -23,7 +24,6 @@ nonebot.init(
     owner_user_id=2_000,
     super_admin_user_ids={2_001},
     managed_group_ids={2_101, 2_102},
-    prts_difficulty_enabled=False,
 )
 
 from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
@@ -46,6 +46,7 @@ from plugins.prts_difficulty.database import DifficultyDatabase
 from plugins.prts_difficulty.models import (
     MODE_CHALLENGE,
     MODE_NORMAL,
+    SCORING_VERSION,
     EventRankingPage,
     EventScore,
     HomeworkScore,
@@ -78,7 +79,6 @@ from plugins.prts_difficulty.scoring import (
     difficulty_label,
     execution_cost,
     extract_operator_observations,
-    rarity_cost,
     score_homework,
     training_cost,
     weighted_quantile,
@@ -87,7 +87,6 @@ from plugins.prts_difficulty.service import (
     DifficultyService,
     aggregate_event_scores,
     combine_stage_scores,
-    confidence_adjusted_rank_score,
     confidence_adjusted_relation_score,
 )
 
@@ -133,7 +132,7 @@ def make_homework_score(
         stage_id=stage_id,
         mode_mask=mode_mask,
         upload_time="2026-08-15T10:00:00",
-        uploader="tester",
+        uploader=f"author-{homework_id}",
         views=100,
         likes=10,
         dislikes=0,
@@ -155,6 +154,10 @@ def make_homework_score(
         operator_observations=operator_observations,
         training_specified=True,
         availability_coverage=1,
+        complete=data_quality >= 0.8 and enriched,
+        scoring_version=SCORING_VERSION,
+        solution_hash=f"strategy-{homework_id}",
+        difficulty_upper=difficulty if data_quality >= 0.8 and enriched else 100,
     )
 
 
@@ -189,18 +192,20 @@ def make_stage_score(
         computed_at=1_786_787_200,
         training_coverage=1,
         availability_coverage=1,
+        provisional=False,
+        support_count=3,
+        scoring_version=SCORING_VERSION,
+        threshold_upper=score,
     )
 
 
 class ConfigTests(unittest.TestCase):
-    def test_enabled_plugin_requires_groups(self) -> None:
-        with self.assertRaisesRegex(ValueError, "目标群"):
-            Config(prts_difficulty_enabled=True)
+    def test_plugin_scope_is_not_environment_configurable(self) -> None:
+        self.assertNotIn("prts_difficulty_enabled", Config.model_fields)
+        self.assertNotIn("prts_difficulty_group_ids", Config.model_fields)
 
     def test_refresh_time_and_local_http_validation(self) -> None:
         config = Config(
-            prts_difficulty_enabled=True,
-            prts_difficulty_group_ids={123},
             prts_api_base_url="http://localhost:8080/",
             prts_refresh_time="4:05",
         )
@@ -349,6 +354,66 @@ class ParsingTests(unittest.TestCase):
 
         self.assertEqual(inferred[0], stage)
 
+    def test_stage_label_inference_prefers_dominant_cross_stage_title(self) -> None:
+        target = StageInfo(
+            "level_crisis_v2_01-01",
+            "level_crisis_v2_01-01",
+            "危机合约",
+            "浊燃作战",
+            "level_crisis_v2_01-01",
+        )
+        other = StageInfo(
+            "level_crisis_v2_01-02",
+            "level_crisis_v2_01-02",
+            "危机合约",
+            "浊燃作战",
+            "level_crisis_v2_01-02",
+        )
+        inferred = infer_stage_labels_from_titles(
+            [target, other],
+            {
+                target.stage_id: [
+                    "危机合约 灰烬泽地 620 看简介",
+                    "危机合约 浊燃作战 灰烬泽地 镀层刻章",
+                    "危机合约 灰烬泽地 干员替换",
+                ],
+                other.stage_id: ["灰烬泽地相关说明"],
+            },
+        )
+
+        self.assertEqual(inferred[0].cat_three, "灰烬泽地")
+
+    def test_stage_label_inference_keeps_tied_stage_specific_title(self) -> None:
+        target = StageInfo(
+            "level_crisis_v2_01-01",
+            "level_crisis_v2_01-01",
+            "危机合约",
+            "浊燃作战",
+            "level_crisis_v2_01-01",
+        )
+        other = StageInfo(
+            "level_crisis_v2_01-02",
+            "level_crisis_v2_01-02",
+            "危机合约",
+            "浊燃作战",
+            "level_crisis_v2_01-02",
+        )
+        inferred = infer_stage_labels_from_titles(
+            [target, other],
+            {
+                target.stage_id: [
+                    "灰烬泽地 620",
+                    "灰烬泽地 干员替换",
+                ],
+                other.stage_id: [
+                    "灰烬泽地 旧作业",
+                    "灰烬泽地 复盘",
+                ],
+            },
+        )
+
+        self.assertEqual(inferred[0].cat_three, "灰烬泽地")
+
     def test_compact_and_module_text(self) -> None:
         values = extract_text_requirement(
             "自测全员练度2803一级模组",
@@ -360,7 +425,7 @@ class ParsingTests(unittest.TestCase):
                 "elite": 2,
                 "level": 80,
                 "skill_level": 10,
-                "module": 1,
+            "module_level": 1,
             },
         )
 
@@ -515,13 +580,11 @@ class ScoringTests(unittest.TestCase):
             with self.subTest(score=score):
                 self.assertEqual(difficulty_label(score), expected)
 
-    def test_rarity_cost_compresses_common_low_rarities(self) -> None:
-        self.assertEqual([rarity_cost(rarity) for rarity in range(1, 4)], [0, 0, 0])
-        self.assertAlmostEqual(rarity_cost(4) * 100, 100 / 9)
-        self.assertAlmostEqual(rarity_cost(5) * 100, 400 / 9)
-        self.assertEqual(rarity_cost(6), 1)
+    def test_missing_ownership_does_not_fall_back_to_rarity(self) -> None:
+        for rarity in range(1, 7):
+            self.assertIsNone(acquisition_cost(OperatorInfo("测试干员", rarity)))
 
-    def test_acquisition_cost_distinguishes_channel_and_recency(self) -> None:
+    def test_acquisition_cost_does_not_double_count_channel_and_recency(self) -> None:
         regular_old = OperatorInfo(
             name="老常驻",
             rarity=6,
@@ -544,16 +607,16 @@ class ScoringTests(unittest.TestCase):
             release_date="2026-08-01",
         )
         scored_on = date(2026, 8, 18)
-        self.assertGreater(
+        self.assertEqual(
             acquisition_cost(limited_old, scored_on=scored_on),
             acquisition_cost(regular_old, scored_on=scored_on),
         )
-        self.assertGreater(
+        self.assertEqual(
             acquisition_cost(regular_new, scored_on=scored_on),
             acquisition_cost(regular_old, scored_on=scored_on),
         )
 
-    def test_training_cost_uses_empirical_milestone_rates(self) -> None:
+    def test_training_cost_requires_resource_data_instead_of_survey_proxies(self) -> None:
         common_training = OperatorInfo(
             name="常见练度",
             rarity=6,
@@ -577,9 +640,8 @@ class ScoringTests(unittest.TestCase):
         )
         common_cost = training_cost(common_training, requirement, skill_index=1)
         rare_cost = training_cost(rare_training, requirement, skill_index=1)
-        self.assertIsNotNone(common_cost)
-        self.assertIsNotNone(rare_cost)
-        self.assertGreater(rare_cost, common_cost)
+        self.assertIsNone(common_cost)
+        self.assertIsNone(rare_cost)
 
     def test_unspecified_training_is_excluded_instead_of_defaulted(self) -> None:
         summary = make_summary(
@@ -615,10 +677,10 @@ class ScoringTests(unittest.TestCase):
         complex_score = execution_cost(complex_actions)
         self.assertIsNotNone(complex_score)
         self.assertGreater(complex_score, simple)
-        self.assertGreater(complex_score, 0.25)
+        self.assertAlmostEqual(complex_score, 0.25)
         self.assertIsNone(execution_cost(None))
 
-    def test_high_rarity_roster_and_training_raise_difficulty(self) -> None:
+    def test_missing_cost_data_remains_provisional_despite_explicit_training(self) -> None:
         low = make_summary(
             1,
             {
@@ -660,12 +722,13 @@ class ScoringTests(unittest.TestCase):
             p95_views=1_000,
             p95_votes=100,
         )
-        self.assertGreater(high_score.roster_score, low_score.roster_score)
-        self.assertGreater(high_score.rarity_score, low_score.rarity_score)
-        self.assertGreater(high_score.training_score, low_score.training_score)
+        self.assertFalse(high_score.complete)
+        self.assertFalse(low_score.complete)
+        self.assertIn("养成成本数据", high_score.missing_fields)
+        self.assertEqual(high_score.training_score, low_score.training_score)
         self.assertGreater(high_score.difficulty_score, low_score.difficulty_score)
 
-    def test_more_common_six_stars_raise_roster_strength(self) -> None:
+    def test_more_required_operators_accumulate_acquisition_burden(self) -> None:
         catalog = OperatorCatalog(
             OperatorInfo(
                 operator_id=f"six-{index}",
@@ -700,14 +763,12 @@ class ScoringTests(unittest.TestCase):
         one = score_with_count(1)
         three = score_with_count(3)
         six = score_with_count(6)
-        self.assertAlmostEqual(one.rarity_score, three.rarity_score)
-        self.assertAlmostEqual(three.rarity_score, six.rarity_score)
-        self.assertLess(one.roster_score, three.roster_score)
-        self.assertLess(three.roster_score, six.roster_score)
+        self.assertLess(one.rarity_score, three.rarity_score)
+        self.assertLess(three.rarity_score, six.rarity_score)
         self.assertLess(one.difficulty_score, three.difficulty_score)
         self.assertLess(three.difficulty_score, six.difficulty_score)
 
-    def test_group_selects_lowest_cost_candidate(self) -> None:
+    def test_group_without_cost_data_cannot_claim_a_complete_route(self) -> None:
         summary = make_summary(
             3,
             {
@@ -728,7 +789,8 @@ class ScoringTests(unittest.TestCase):
             p95_votes=100,
         )
         self.assertEqual(score.rarity_score, 0)
-        self.assertEqual(score.roster_score, round(100 * 0.15 / 12, 4))
+        self.assertFalse(score.complete)
+        self.assertIn("养成成本数据", score.missing_fields)
 
     def test_operator_observations_deduplicate_and_split_groups(self) -> None:
         content = {
@@ -925,7 +987,7 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(result.low_score_fallback)
         self.assertFalse(result.insufficient_samples)
 
-    def test_zero_engagement_keeps_difficulty_but_zero_confidence(self) -> None:
+    def test_zero_engagement_does_not_invalidate_independent_support(self) -> None:
         result = aggregate_stage_scores(
             [
                 make_homework_score(1, 30, confidence=0),
@@ -934,9 +996,10 @@ class ScoringTests(unittest.TestCase):
             {self.stage.stage_id: self.stage},
             computed_at=123,
         )[0]
-        self.assertEqual(result.typical_score, 30)
-        self.assertEqual(result.confidence, 0)
-        self.assertTrue(result.insufficient_samples)
+        self.assertEqual(result.typical_score, 60)
+        self.assertEqual(result.low_score, 30)
+        self.assertGreater(result.confidence, 0)
+        self.assertFalse(result.insufficient_samples)
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1160,7 +1223,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_sync_progress_and_legacy_schema_migration(self) -> None:
         legacy_path = Path(self.temp.name) / "legacy.sqlite3"
-        with sqlite3.connect(legacy_path) as connection:
+        with closing(sqlite3.connect(legacy_path)) as connection, connection:
             connection.execute(
                 """
                 CREATE TABLE sync_runs (
@@ -1321,7 +1384,6 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         service = DifficultyService(
             Config(
                 prts_difficulty_database_path=self.path,
-                prts_detail_samples_per_bucket=1,
             ),
             self.database,
             SuccessfulClient(),  # type: ignore[arg-type]
@@ -1336,23 +1398,24 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result.status, "success")
         self.assertEqual(result.eligible, 3)
-        self.assertEqual(result.details_fetched, 1)
+        self.assertEqual(result.details_fetched, 3)
         status = await service.get_sync_status()
         self.assertEqual(status.phase, "success")
-        self.assertEqual(status.details_processed, 1)
-        self.assertEqual(status.details_total, 1)
+        self.assertEqual(status.details_processed, 3)
+        self.assertEqual(status.details_total, 3)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].cat_three, "训练关")
         self.assertGreater(rows[0].typical_score, 0)
         self.assertEqual(rows[0].availability_coverage, 1)
-        self.assertEqual(rows[0].training_coverage, 1)
+        self.assertEqual(rows[0].training_coverage, 0)
+        self.assertTrue(rows[0].provisional)
         self.assertTrue(
             (Path(self.temp.name) / "prts_operator_statistics.json").is_file()
         )
         self.assertTrue(
             (Path(self.temp.name) / "prts_operator_releases.json").is_file()
         )
-        self.assertEqual(ranking.items[0].stage_id, "main_01-01")
+        self.assertEqual(ranking.items, ())
         self.assertEqual(operator_ranking.items[0].operator_name, "测试六星")
         self.assertEqual(stage_operators[0].operator_name, "测试六星")
 
@@ -1363,7 +1426,6 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         service = DifficultyService(
             Config(
                 prts_difficulty_database_path=self.path,
-                prts_detail_samples_per_bucket=1,
             ),
             self.database,
             UnusedClient(),  # type: ignore[arg-type]
@@ -1381,9 +1443,9 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                 confidence=80,
             ),
         ]
-        self.assertEqual(service._detail_candidates(scores), [2, 3])
+        self.assertEqual(service._detail_candidates(scores), [2, 3, 1])
 
-    async def test_stage_ranking_shrinks_low_confidence_extremes(self) -> None:
+    async def test_stage_ranking_does_not_shrink_supported_thresholds(self) -> None:
         run_id = await self.database.start_sync()
         await self.database.replace_snapshot(
             run_id,
@@ -1416,12 +1478,9 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [row.stage_id for row in ranking.items],
-            ["internal_reliable", "internal_low_confidence"],
+            ["internal_low_confidence", "internal_reliable"],
         )
-        self.assertGreater(
-            confidence_adjusted_rank_score(85, 97),
-            confidence_adjusted_rank_score(95, 12),
-        )
+        self.assertGreater(ranking.items[0].typical_score, ranking.items[1].typical_score)
 
     async def test_operator_relation_ranking_shrinks_low_confidence_extremes(
         self,
@@ -1505,7 +1564,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         with_challenge = combined["stage_with_challenge"]
         normal_only = combined["normal_only_stage"]
         self.assertEqual(with_challenge.mode, "综合")
-        self.assertAlmostEqual(with_challenge.typical_score, 70, places=4)
+        self.assertAlmostEqual(with_challenge.typical_score, 90, places=4)
         self.assertAlmostEqual(with_challenge.confidence, 100, places=4)
         self.assertAlmostEqual(normal_only.typical_score, 70, places=4)
         self.assertAlmostEqual(normal_only.confidence, 80, places=4)
@@ -1530,7 +1589,7 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             ["stage_with_challenge", "normal_only_stage"],
         )
 
-    async def test_event_ranking_groups_and_weights_activity_stages(self) -> None:
+    async def test_event_ranking_averages_combined_activity_thresholds(self) -> None:
         stages = [
             make_stage_score(
                 80,
@@ -1574,6 +1633,14 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
                 confidence=10,
             ),
             make_stage_score(
+                51,
+                stage_id="no_confidence_event",
+                cat_one="活动关卡",
+                cat_two="无可信活动",
+                cat_three="TEST-2",
+                confidence=0,
+            ),
+            make_stage_score(
                 90,
                 stage_id="main_stage",
                 cat_one="主题曲",
@@ -1584,8 +1651,8 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         ]
         events = aggregate_event_scores(stages)
         lone_trail = next(event for event in events if event.event_name == "孤星")
-        self.assertAlmostEqual(lone_trail.typical_score, 77.7778, places=4)
-        self.assertAlmostEqual(lone_trail.low_score, 72.7778, places=4)
+        self.assertAlmostEqual(lone_trail.typical_score, 86.6667, places=4)
+        self.assertAlmostEqual(lone_trail.low_score, 81.6667, places=4)
         self.assertEqual(lone_trail.stage_count, 3)
         self.assertEqual(lone_trail.challenge_stage_count, 1)
         self.assertFalse(lone_trail.insufficient_stages)
@@ -1604,7 +1671,95 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [event.event_name for event in ranking.items],
-            ["孤星", "低可信活动"],
+            ["孤星", "低可信活动", "无可信活动"],
+        )
+
+    async def test_event_ranking_demotes_low_confidence_events(self) -> None:
+        stages = [
+            make_stage_score(
+                100,
+                stage_id="low_event_1",
+                cat_one="活动关卡",
+                cat_two="高分低可信",
+                cat_three="LOW-1",
+                confidence=50,
+            ),
+            make_stage_score(
+                100,
+                stage_id="low_event_2",
+                cat_one="活动关卡",
+                cat_two="高分低可信",
+                cat_three="LOW-2",
+                confidence=50,
+            ),
+            *[
+                make_stage_score(
+                    60,
+                    stage_id=f"reliable_event_{index}",
+                    cat_one="活动关卡",
+                    cat_two="中分高可信",
+                    cat_three=f"GOOD-{index}",
+                    confidence=100,
+                )
+                for index in range(1, 4)
+            ],
+        ]
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(run_id, [], stages)
+        await self.database.finish_sync(run_id, status="success", stages=len(stages))
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+
+        ranking = await service.rank_events()
+
+        self.assertEqual(
+            [event.event_name for event in ranking.items],
+            ["中分高可信", "高分低可信"],
+        )
+
+    async def test_event_ranking_uses_typical_score_for_reliable_events(self) -> None:
+        run_id = await self.database.start_sync()
+        await self.database.replace_snapshot(run_id, [], [])
+        await self.database.finish_sync(run_id, status="success", stages=0)
+        events = [
+            EventScore(
+                event_name="低难度中置信",
+                typical_score=38.7,
+                low_score=35.7,
+                confidence=58,
+                stage_count=10,
+                challenge_stage_count=8,
+            ),
+            EventScore(
+                event_name="高难度高置信",
+                typical_score=43.1,
+                low_score=37.6,
+                confidence=100,
+                stage_count=27,
+                challenge_stage_count=13,
+            ),
+        ]
+        service = DifficultyService(
+            Config(prts_difficulty_database_path=self.path),
+            self.database,
+            object(),  # type: ignore[arg-type]
+            Path("plugins/prts_difficulty/resources/operators.json"),
+            Path(self.temp.name) / "operators.json",
+        )
+        with patch(
+            "plugins.prts_difficulty.service.aggregate_event_scores",
+            return_value=events,
+        ):
+            ranking = await service.rank_events()
+
+        self.assertEqual(
+            [event.event_name for event in ranking.items],
+            ["高难度高置信", "低难度中置信"],
         )
 
     async def test_service_exposes_live_detail_progress(self) -> None:
@@ -1644,7 +1799,6 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         service = DifficultyService(
             Config(
                 prts_difficulty_database_path=self.path,
-                prts_detail_samples_per_bucket=1,
             ),
             self.database,
             ProgressClient(),  # type: ignore[arg-type]
@@ -1673,9 +1827,9 @@ class CommandAndRuntimeTests(unittest.TestCase):
         score.training_coverage = 0
         score.availability_coverage = 0.75
         output = _format_stage(score)
-        self.assertIn("构成：阵容强度 20.0", output)
-        self.assertIn("获取 30.0（覆盖 75%）", output)
-        self.assertIn("培养 未标注", output)
+        self.assertIn("代表解法：养成 40.0｜获取 30.0｜操作 50.0", output)
+        self.assertIn("养成要求 0%｜持有率 75%", output)
+        self.assertIn("独立支持：3", output)
         self.assertNotIn("星级", output)
 
     @staticmethod
@@ -1740,11 +1894,11 @@ class CommandAndRuntimeTests(unittest.TestCase):
         )
         state: dict[str, object] = {}
         with patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
-            True,
+            "plugins.prts_difficulty.commands.plugin_settings.group_ids",
+            return_value={123},
         ), patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
-            {123},
+            "plugins.prts_difficulty.commands.plugin_settings.is_enabled",
+            return_value=True,
         ):
             self.assertTrue(asyncio.run(prts_command_rule(bot, event, state)))
         self.assertEqual(state["prts_command"], "关卡难度 TO-EX-7")
@@ -1757,11 +1911,11 @@ class CommandAndRuntimeTests(unittest.TestCase):
         )
         state: dict[str, object] = {}
         with patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
-            True,
+            "plugins.prts_difficulty.commands.plugin_settings.group_ids",
+            return_value={123},
         ), patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
-            {123},
+            "plugins.prts_difficulty.commands.plugin_settings.is_enabled",
+            return_value=True,
         ):
             self.assertTrue(asyncio.run(prts_command_rule(bot, event, state)))
         self.assertEqual(state["prts_command"], "关卡难度TO-S-1")
@@ -1771,11 +1925,8 @@ class CommandAndRuntimeTests(unittest.TestCase):
         owner_state: dict[str, object] = {}
         outsider_state: dict[str, object] = {}
         with patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_enabled",
-            True,
-        ), patch(
-            "plugins.prts_difficulty.commands.plugin_config.prts_difficulty_group_ids",
-            set(),
+            "plugins.prts_difficulty.commands.plugin_settings.group_ids",
+            return_value={123},
         ):
             self.assertTrue(
                 asyncio.run(
@@ -1797,6 +1948,23 @@ class CommandAndRuntimeTests(unittest.TestCase):
             )
         self.assertEqual(owner_state["prts_command"], "关卡难度 TO-EX-7")
         self.assertEqual(outsider_state, {})
+
+    def test_disabled_group_rejects_command(self) -> None:
+        bot = type("BotStub", (), {"self_id": "9999"})()
+        event = self._group_event(
+            MessageSegment.mention(9_999),
+            MessageSegment.text("关卡难度 TO-EX-7"),
+        )
+        with patch(
+            "plugins.prts_difficulty.commands.plugin_settings.group_ids",
+            return_value={2_101},
+        ), patch(
+            "plugins.prts_difficulty.commands.plugin_settings.is_enabled",
+            return_value=False,
+        ):
+            matched = asyncio.run(prts_command_rule(bot, event, {}))
+
+        self.assertFalse(matched)
 
     def test_command_recognition_and_ranking_arguments(self) -> None:
         self.assertEqual(_recognized_command("关卡难度 1-7 普通"), "关卡难度 1-7 普通")
@@ -1911,8 +2079,8 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
             ranking = await _handle_operator_ranking("干员排行")
             query = await _handle_operator_query("干员统计 史尔特尔")
 
-        self.assertIn("干员统计暂时不可用", ranking)
-        self.assertIn("干员统计暂时不可用", query)
+        self.assertIn("干员统计暂不可用", ranking)
+        self.assertIn("干员统计暂不可用", query)
 
     async def test_event_ranking_output(self) -> None:
         class Service:
@@ -1943,8 +2111,9 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(service.request, 1)
         self.assertIn("【PRTS 活动难度排行】", output)
-        self.assertIn("孤星｜典型 72.5 很困难｜低配 61.2", output)
+        self.assertIn("孤星｜门槛 72.5 很困难｜低配 61.2", output)
         self.assertIn("置信 93｜关卡 18｜含突袭 8", output)
+        self.assertIn("按正式关卡的综合门槛取平均", output)
 
     async def test_event_ranking_rejects_mode_argument(self) -> None:
         with patch(
@@ -2005,7 +2174,7 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("【PRTS 干员统计】测试六星｜普通", query)
         self.assertIn("替代候选率：12.5%", query)
         self.assertIn("完整度 0.90", query)
-        self.assertIn("平均门槛：阵容强度 25.0", query)
+        self.assertIn("平均门槛：获取", query)
 
 
 class BundledOperatorTests(unittest.TestCase):

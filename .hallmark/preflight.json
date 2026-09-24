@@ -1,0 +1,15 @@
+{
+  "date": "2026-08-29",
+  "framework": "aiohttp with inline HTML, CSS, and JavaScript",
+  "font_stack": "Local system fonts; no external font requests",
+  "palette": "Existing HSL light and dark tokens in plugins/manager_suite/web_admin.py",
+  "motion": "Native CSS only; no motion library",
+  "spacing": "No shared spacing scale before this run",
+  "preserved": [
+    "aiohttp delivery",
+    "one-time link exchange",
+    "HttpOnly session cookie",
+    "existing admin APIs",
+    "light and dark theme support"
+  ]
+}

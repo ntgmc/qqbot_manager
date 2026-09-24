@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import time
@@ -11,6 +12,8 @@ from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import nonebot
+from nonebot.adapters.milky import MessageSegment
+from nonebot.adapters.milky.event import GroupMessageEvent
 
 
 nonebot.init(
@@ -19,13 +22,19 @@ nonebot.init(
     owner_user_id=2_000,
     super_admin_user_ids={2_001},
     managed_group_ids={2_101, 2_102},
-    arknights_reminders_enabled=False,
 )
 
 from plugins.arknights_reminders.config import Config
-from plugins.arknights_reminders.commands import _handle_member_command, _recognized_command
+from plugins.arknights_reminders import runtime as reminder_runtime
+from plugins.arknights_reminders.commands import (
+    _handle_admin_command,
+    _handle_member_command,
+    _recognized_command,
+    reminder_command_rule,
+)
 from plugins.arknights_reminders.database import ReminderDatabase
 from plugins.arknights_reminders.models import (
+    CATEGORIES,
     DEFAULT_LEAD_SECONDS,
     Delivery,
     OfficialNewsItem,
@@ -73,14 +82,12 @@ YELLOW_SHOP_POOL_WIKITEXT = """
 
 
 class ConfigTests(unittest.TestCase):
-    def test_enabled_plugin_requires_groups(self) -> None:
-        with self.assertRaisesRegex(ValueError, "目标群"):
-            Config(arknights_reminders_enabled=True)
+    def test_plugin_scope_is_not_environment_configurable(self) -> None:
+        self.assertNotIn("arknights_reminders_enabled", Config.model_fields)
+        self.assertNotIn("arknights_reminder_group_ids", Config.model_fields)
 
     def test_local_http_and_limits_are_validated(self) -> None:
         config = Config(
-            arknights_reminders_enabled=True,
-            arknights_reminder_group_ids={123},
             arknights_prts_api_url="http://localhost:8080/api.php/",
             arknights_reminder_max_mentions_per_message=2,
         )
@@ -88,7 +95,81 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.arknights_reminder_max_mentions_per_message, 2)
 
 
+class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disabling_last_group_cancels_pending_deliveries(self) -> None:
+        service = SimpleNamespace(cancel_refresh=AsyncMock())
+        with (
+            patch.object(reminder_runtime, "reminder_service", service),
+            patch.object(reminder_runtime, "http_client", None),
+            patch.object(reminder_runtime, "refresh_loop_task", None),
+            patch.object(reminder_runtime, "dispatch_loop_task", None),
+            patch.object(
+                reminder_runtime.plugin_settings,
+                "group_ids",
+                return_value=set(),
+            ),
+            patch.object(
+                reminder_runtime.plugin_settings,
+                "allowed_group_ids",
+                return_value={2_101},
+            ),
+            patch.object(
+                reminder_runtime.database,
+                "cancel_pending_deliveries",
+                AsyncMock(),
+            ) as cancel_deliveries,
+        ):
+            await reminder_runtime.sync_arknights_reminders()
+
+            cancel_deliveries.assert_awaited_once_with(group_id=2_101)
+            service.cancel_refresh.assert_awaited_once()
+            self.assertIsNone(reminder_runtime.reminder_service)
+
+
 class ParsingTests(unittest.TestCase):
+    def test_disabled_group_does_not_match_reminder_command(self) -> None:
+        event = GroupMessageEvent.model_validate(
+            {
+                "type": "message_receive",
+                "self_id": 9_999,
+                "time": 1,
+                "data": {
+                    "message_scene": "group",
+                    "peer_id": 2_101,
+                    "message_seq": 1,
+                    "sender_id": 30,
+                    "time": 1,
+                    "segments": [
+                        MessageSegment.mention(9_999).dump(),
+                        MessageSegment.text("提醒 列表").dump(),
+                    ],
+                },
+            }
+        )
+        with (
+            patch(
+                "plugins.arknights_reminders.commands.response_blocks.allows_response",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "plugins.arknights_reminders.commands.plugin_settings.group_ids",
+                return_value={2_102},
+            ),
+            patch(
+                "plugins.arknights_reminders.commands.plugin_settings.is_enabled",
+                return_value=False,
+            ),
+        ):
+            matched = asyncio.run(
+                reminder_command_rule(
+                    SimpleNamespace(self_id="9999"),
+                    event,
+                    {},
+                )
+            )
+
+        self.assertFalse(matched)
+
     def test_prts_ask_creates_activity_and_exchange_deadlines(self) -> None:
         payload = {
             "query": {
@@ -262,6 +343,58 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self) -> None:
         self.temporary.cleanup()
+
+    async def test_admin_lists_all_event_states_and_subscriptions(self) -> None:
+        now = int(time.time())
+        active = await self.database.create_manual_event(
+            canonical_key="active-event",
+            title="进行中",
+            category="活动商店",
+            body="测试",
+            deadline_at=now + 10_000,
+            scope_group_id=None,
+        )
+        paused = await self.database.create_manual_event(
+            canonical_key="paused-event",
+            title="已暂停",
+            category="活动关卡",
+            body="测试",
+            deadline_at=now + 20_000,
+            scope_group_id=2_101,
+        )
+        expired = await self.database.create_manual_event(
+            canonical_key="expired-event",
+            title="已过期",
+            category="自定义",
+            body="测试",
+            deadline_at=now - 1,
+            scope_group_id=None,
+        )
+        await self.database.set_event_status(paused.id, "paused")
+        await self.database.set_event_status(expired.id, "expired")
+        await self.database.set_category_subscription(
+            2_101, 10, "活动商店", (86_400, 3_600)
+        )
+
+        events = await self.database.list_admin_events()
+        subscriptions = await self.database.list_subscriptions()
+
+        self.assertEqual(
+            {item.id: item.status for item in events},
+            {active.id: "active", paused.id: "paused", expired.id: "expired"},
+        )
+        self.assertEqual(
+            subscriptions,
+            [
+                {
+                    "group_id": 2_101,
+                    "user_id": 10,
+                    "category": "活动商店",
+                    "lead_times": (3_600, 86_400),
+                    "updated_at": subscriptions[0]["updated_at"],
+                }
+            ],
+        )
 
     async def test_event_preferences_migrate_to_category_subscriptions(self) -> None:
         now = int(time.time())
@@ -472,10 +605,13 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
 class ServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
+        self.plugin_groups = patch(
+            "plugins.arknights_reminders.service.plugin_settings.group_ids",
+            return_value={2_101},
+        )
+        self.plugin_groups.start()
         self.database = ReminderDatabase(Path(self.temporary.name) / "service.sqlite3")
         self.config = Config(
-            arknights_reminders_enabled=True,
-            arknights_reminder_group_ids={2_101},
             arknights_reminder_database_path=Path(self.temporary.name) / "service.sqlite3",
             arknights_reminder_max_mentions_per_message=2,
         )
@@ -488,6 +624,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.initialize()
 
     async def asyncTearDown(self) -> None:
+        self.plugin_groups.stop()
         self.temporary.cleanup()
 
     async def test_conflicting_observations_create_candidate(self) -> None:
@@ -597,6 +734,48 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         sent = await self.service.dispatch_due(bot)  # type: ignore[arg-type]
         self.assertEqual(sent, 4)
         self.assertEqual(bot.send_group_message.await_count, 2)
+        for call in bot.send_group_message.await_args_list:
+            text = call.kwargs["message"][-1].dump()["data"]["text"]
+            self.assertIn(
+                "其他群成员可发送“@Bot 提醒 订阅 自定义”订阅同类通知。",
+                text,
+            )
+
+    async def test_dispatch_cancels_deliveries_for_disabled_group(self) -> None:
+        now = int(time.time())
+        event = await self.database.create_manual_event(
+            canonical_key="disabled-group-dispatch",
+            title="停用群提醒测试",
+            category="自定义",
+            body="请处理事项",
+            deadline_at=now + 600,
+            scope_group_id=None,
+        )
+        await self.database.insert_deliveries(
+            event.id,
+            [(2_101, 10, 601, now - 1)],
+        )
+        bot = SimpleNamespace(
+            get_group_member_list=AsyncMock(),
+            send_group_message=AsyncMock(),
+        )
+
+        with patch(
+            "plugins.arknights_reminders.service.plugin_settings.group_ids",
+            return_value=set(),
+        ):
+            sent = await self.service.dispatch_due(bot)  # type: ignore[arg-type]
+
+        def read_status(connection):
+            return connection.execute(
+                "SELECT status FROM deliveries WHERE event_id = ?",
+                (event.id,),
+            ).fetchone()["status"]
+
+        self.assertEqual(sent, 0)
+        self.assertEqual(await self.database._read(read_status), "cancelled")
+        bot.get_group_member_list.assert_not_awaited()
+        bot.send_group_message.assert_not_awaited()
 
     async def test_initialize_rebuilds_deliveries_after_preference_migration(self) -> None:
         now = int(time.time())
@@ -667,7 +846,22 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("剿灭", weekly[0].body)
         self.assertIn("绿票商店", monthly[0].body)
         self.assertIn("黄票商店", monthly[0].body)
-        self.assertIn("保全派驻", monthly[0].body)
+        self.assertIn("肉鸽月度小队", monthly[0].body)
+        await self.database.create_manual_event(
+            canonical_key=monthly[0].canonical_key,
+            title=monthly[0].title,
+            category=monthly[0].category,
+            body="旧月常提示",
+            deadline_at=monthly[0].deadline_at,
+            scope_group_id=None,
+            source_kind="recurring",
+            manual_locked=False,
+        )
+        await self.service.ensure_recurring_events(now)
+        refreshed_monthly = await self.database.get_event(monthly[0].id)
+        self.assertIsNotNone(refreshed_monthly)
+        assert refreshed_monthly is not None
+        self.assertIn("肉鸽月度小队", refreshed_monthly.body)
         standard_rotations = sorted(
             datetime.fromtimestamp(item.deadline_at, ZoneInfo("Asia/Shanghai"))
             for item in yellow_shop
@@ -734,12 +928,13 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
             key=lambda item: item.deadline_at,
         )
         changed_deadline = weekly.deadline_at + 3_600
-        await self.service.modify_event(
-            actor_id=2_000,
-            event_id=weekly.id,
-            field="deadline_at",
-            value=changed_deadline,
-        )
+        with patch("plugins.arknights_reminders.service.time.time", return_value=now):
+            await self.service.modify_event(
+                actor_id=2_000,
+                event_id=weekly.id,
+                field="deadline_at",
+                value=changed_deadline,
+            )
 
         await self.service.ensure_recurring_events(now)
 
@@ -761,33 +956,122 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             _recognized_command("提醒取消订阅 活动商店"),
             "提醒取消订阅 活动商店",
         )
+        self.assertEqual(
+            _recognized_command("提醒订阅活动商店 活动关卡"),
+            "提醒订阅活动商店 活动关卡",
+        )
+        self.assertEqual(
+            _recognized_command("提醒取消订阅活动商店 活动关卡"),
+            "提醒取消订阅活动商店 活动关卡",
+        )
         self.assertEqual(_recognized_command("提醒管理状态"), "提醒管理状态")
         self.assertEqual(_recognized_command("提醒管理发布 12"), "提醒管理发布 12")
         self.assertIsNone(_recognized_command("提醒一下"))
+        self.assertIsNone(_recognized_command("提醒订阅排行榜"))
+        self.assertIsNone(_recognized_command("提醒取消订阅排行榜"))
 
     async def test_shared_help_lists_reminder_commands_by_role(self) -> None:
         help_text = build_help_text(
             "member", management_entry=False, topic="提醒"
         )
         self.assertIn("提醒 列表", help_text)
-        self.assertIn("提醒 订阅 <分类>", help_text)
-        self.assertIn("提醒 取消订阅 <分类>", help_text)
-        self.assertIn("一个或多个", help_text)
+        self.assertIn("提醒 订阅 <分类...|全部>", help_text)
+        self.assertIn("提醒 取消订阅 <分类...|全部>", help_text)
+        self.assertIn("所有分类", help_text)
         self.assertNotIn("提醒 订阅分类", help_text)
         self.assertNotIn("提醒 取消分类", help_text)
         self.assertNotIn("提醒 订阅事项", help_text)
         self.assertNotIn("提醒 忽略", help_text)
         self.assertNotIn("提醒管理", help_text)
+        member_lines = help_text.splitlines()
+        self.assertEqual(
+            member_lines[1:5],
+            [
+                "@Bot 提醒 列表 [分类] [页码]",
+                "说明：查看未截止事项",
+                "@Bot 提醒 分类",
+                "说明：查看可订阅分类",
+            ],
+        )
+        subscription_index = member_lines.index(
+            "@Bot 提醒 订阅 <分类...|全部> [7天 3天 1天 12小时 3小时 1小时]"
+        )
+        self.assertEqual(
+            member_lines[subscription_index + 1],
+            "说明：同时订阅一个或多个分类；填写全部可订阅所有分类；档位可多选或省略",
+        )
 
         owner_help = build_help_text(
             "owner", management_entry=True, topic="提醒"
         )
-        self.assertIn("提醒 订阅 <分类>", owner_help)
-        self.assertIn("提醒 取消订阅 <分类>", owner_help)
+        self.assertIn("提醒 订阅 <分类...|全部>", owner_help)
+        self.assertIn("提醒 取消订阅 <分类...|全部>", owner_help)
         self.assertIn("提醒管理 候选", owner_help)
         self.assertIn("提醒管理 刷新", owner_help)
+        owner_lines = owner_help.splitlines()
+        candidate_index = next(
+            index
+            for index, line in enumerate(owner_lines)
+            if "提醒管理 候选" in line
+        )
+        self.assertEqual(owner_lines[candidate_index + 1], "说明：审核来源候选")
 
-    async def test_category_subscription_accepts_one_multiple_or_default_leads(
+        owner_category = build_help_text(
+            "owner", management_entry=True, topic="截止提醒"
+        )
+        self.assertIn("@Bot 提醒 — 查看未截止事项", owner_category)
+        self.assertIn("@Bot 提醒管理 — 审核来源候选", owner_category)
+        admin_help = build_help_text(
+            "owner", management_entry=True, topic="提醒管理"
+        )
+        self.assertIn("提醒管理 候选", admin_help)
+        self.assertNotIn("@Bot 提醒 列表", admin_help)
+
+    async def test_candidate_detail_requires_hash_prefix(self) -> None:
+        database = SimpleNamespace(
+            get_candidate=AsyncMock(
+                return_value={
+                    "id": 3,
+                    "reason": "source_conflict",
+                    "payload_json": json.dumps(
+                        {
+                            "observation": {
+                                "category": "活动关卡",
+                                "title": "测试活动",
+                                "deadline_at": 1_800_000_000,
+                                "excerpt": "测试原文",
+                            }
+                        }
+                    ),
+                }
+            ),
+            list_candidates=AsyncMock(return_value=[]),
+        )
+        service = SimpleNamespace(database=database)
+        event = SimpleNamespace(
+            data=SimpleNamespace(peer_id=1_000),
+            get_user_id=lambda: "2_000",
+        )
+        bot = SimpleNamespace(self_id="99")
+        with (
+            patch(
+                "plugins.arknights_reminders.commands._is_super_admin",
+                AsyncMock(return_value=True),
+            ),
+            patch(
+                "plugins.arknights_reminders.commands.get_service",
+                return_value=service,
+            ),
+        ):
+            detail = await _handle_admin_command(bot, event, "提醒管理 候选 #3")
+            page = await _handle_admin_command(bot, event, "提醒管理 候选 3")
+
+        self.assertIn("【候选 #3】", detail)
+        self.assertEqual(page, "当前没有待审候选。")
+        database.get_candidate.assert_awaited_once_with(3)
+        database.list_candidates.assert_awaited_once()
+
+    async def test_category_subscription_accepts_multiple_categories_and_all(
         self,
     ) -> None:
         event = SimpleNamespace(
@@ -796,7 +1080,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         )
         service = SimpleNamespace(
             subscribe_category=AsyncMock(),
-            unsubscribe_category=AsyncMock(return_value=True),
+            unsubscribe_category=AsyncMock(
+                side_effect=[True, True, False, *([True] * len(CATEGORIES))]
+            ),
         )
         with patch(
             "plugins.arknights_reminders.commands.get_service",
@@ -806,32 +1092,61 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(), event, "提醒 订阅 活动商店 1天"
             )
             multiple = await _handle_member_command(
-                SimpleNamespace(), event, "提醒 订阅 活动商店 3天 1天 12小时"
+                SimpleNamespace(), event, "提醒订阅活动商店 活动关卡 3天 1天"
             )
-            default = await _handle_member_command(
-                SimpleNamespace(), event, "提醒 订阅 活动商店"
+            all_categories = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 订阅 全部"
             )
-            cancelled = await _handle_member_command(
+            cancelled_one = await _handle_member_command(
                 SimpleNamespace(), event, "提醒 取消订阅 活动商店"
             )
+            partially_cancelled = await _handle_member_command(
+                SimpleNamespace(), event, "提醒 取消订阅 活动商店 活动关卡"
+            )
+            cancelled_all = await _handle_member_command(
+                SimpleNamespace(), event, "提醒取消订阅全部"
+            )
+            with self.assertRaisesRegex(ValueError, "不能与具体分类同时使用"):
+                await _handle_member_command(
+                    SimpleNamespace(), event, "提醒 订阅 全部 活动商店"
+                )
 
         calls = service.subscribe_category.await_args_list
         self.assertEqual(calls[0].args, (2_101, 10, "活动商店", (86_400,)))
         self.assertEqual(
             calls[1].args,
-            (2_101, 10, "活动商店", (259_200, 86_400, 43_200)),
+            (2_101, 10, "活动商店", (259_200, 86_400)),
         )
         self.assertEqual(
             calls[2].args,
-            (2_101, 10, "活动商店", DEFAULT_LEAD_SECONDS),
+            (2_101, 10, "活动关卡", (259_200, 86_400)),
         )
-        service.unsubscribe_category.assert_awaited_once_with(
-            2_101, 10, "活动商店"
+        self.assertEqual(
+            [call.args for call in calls[3:]],
+            [(2_101, 10, category, DEFAULT_LEAD_SECONDS) for category in CATEGORIES],
+        )
+        cancel_calls = service.unsubscribe_category.await_args_list
+        self.assertEqual(cancel_calls[0].args, (2_101, 10, "活动商店"))
+        self.assertEqual(
+            [call.args for call in cancel_calls[1:3]],
+            [(2_101, 10, "活动商店"), (2_101, 10, "活动关卡")],
+        )
+        self.assertEqual(
+            [call.args for call in cancel_calls[3:]],
+            [(2_101, 10, category) for category in CATEGORIES],
         )
         self.assertIn("1天", one)
-        self.assertIn("3天/1天/12小时", multiple)
-        self.assertIn("3天/1天/12小时", default)
-        self.assertEqual(cancelled, "已取消分类订阅。")
+        self.assertIn("活动商店、活动关卡", multiple)
+        self.assertIn(f"全部 {len(CATEGORIES)} 个分类", all_categories)
+        self.assertEqual(cancelled_one, "已取消分类订阅。")
+        self.assertEqual(
+            partially_cancelled,
+            "已取消 1 个分类订阅；另有 1 个分类原本未订阅。",
+        )
+        self.assertEqual(
+            cancelled_all,
+            f"已取消全部 {len(CATEGORIES)} 个分类订阅。",
+        )
 
     async def test_legacy_commands_explain_category_subscription(self) -> None:
         event = SimpleNamespace(
@@ -861,12 +1176,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 SimpleNamespace(), event, "提醒 取消分类 活动商店"
             )
         self.assertIn("不支持单次事项订阅", subscribe)
-        self.assertIn("提醒 订阅 <分类>", subscribe)
-        self.assertIn("提醒 取消订阅 <分类>", mute)
-        self.assertIn("提醒 订阅 <分类>", restore)
+        self.assertIn("提醒 订阅 <分类...|全部>", subscribe)
+        self.assertIn("提醒 取消订阅 <分类...|全部>", mute)
+        self.assertIn("提醒 订阅 <分类...|全部>", restore)
         self.assertIn("帮助 提醒", legacy_help)
-        self.assertIn("提醒 订阅 <分类>", renamed_subscribe)
-        self.assertIn("提醒 取消订阅 <分类>", renamed_cancel)
+        self.assertIn("提醒 订阅 <分类...|全部>", renamed_subscribe)
+        self.assertIn("提醒 取消订阅 <分类...|全部>", renamed_cancel)
 
 
 if __name__ == "__main__":

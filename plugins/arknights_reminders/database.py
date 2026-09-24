@@ -618,6 +618,18 @@ class ReminderDatabase:
 
         return await self._read(run)
 
+    async def list_admin_events(self) -> list[ReminderEvent]:
+        def run(connection: sqlite3.Connection) -> list[ReminderEvent]:
+            rows = connection.execute(
+                """
+                SELECT * FROM events
+                ORDER BY deadline_at, id
+                """
+            ).fetchall()
+            return [self._event(row) for row in rows]
+
+        return await self._read(run)
+
     async def set_event_status(self, event_id: int, status: str) -> bool:
         now = int(time.time())
 
@@ -797,6 +809,27 @@ class ReminderDatabase:
                     """,
                     (group_id, user_id),
                 )
+            ]
+
+        return await self._read(run)
+
+    async def list_subscriptions(self) -> list[dict[str, Any]]:
+        def run(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = connection.execute(
+                """
+                SELECT * FROM category_subscriptions
+                ORDER BY group_id, user_id, category
+                """
+            ).fetchall()
+            return [
+                {
+                    "group_id": int(row["group_id"]),
+                    "user_id": int(row["user_id"]),
+                    "category": str(row["category"]),
+                    "lead_times": self._decode_leads(str(row["lead_times_json"])),
+                    "updated_at": int(row["updated_at"]),
+                }
+                for row in rows
             ]
 
         return await self._read(run)

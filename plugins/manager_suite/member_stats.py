@@ -367,7 +367,7 @@ async def run_automatic_cleanups(bot: Bot) -> None:
     for setting in settings:
         group_id = int(setting["group_id"])
         if (
-            group_id not in plugin_config.managed_group_ids
+            group_id not in target_group_ids()
             or group_id == plugin_config.management_group_id
         ):
             logger.warning(
@@ -395,6 +395,7 @@ async def run_automatic_cleanups(bot: Bot) -> None:
             else plugin_config.cleanup_max_level_default
         )
 
+        completed = False
         try:
             result = await scan_group(bot, group_id)
             execution = await execute_member_cleanup(
@@ -425,25 +426,28 @@ async def run_automatic_cleanups(bot: Bot) -> None:
             )
             if execution.selected or execution.failures:
                 try:
-                    send_alert = (
-                        send_owner_alert if execution.failures else send_admin_alert
+                    message = format_cleanup_execution(
+                        result,
+                        execution,
+                        inactive_days=inactive_days,
+                        max_level=max_level,
+                        mode="自动",
+                        reference=operation_id,
                     )
-                    await send_alert(
-                        bot,
-                        format_cleanup_execution(
-                            result,
-                            execution,
-                            inactive_days=inactive_days,
-                            max_level=max_level,
-                            mode="自动",
-                            reference=operation_id,
-                        ),
-                    )
+                    if execution.failures:
+                        await send_owner_alert(bot, message)
+                    else:
+                        await send_admin_alert(
+                            bot,
+                            message,
+                            mention_admins=False,
+                        )
                 except Exception:
                     logger.exception(
                         "发送自动清理结果失败：group_id={}",
                         group_id,
                     )
+            completed = not execution.failures
         except Exception as error:
             logger.exception("自动清理执行失败：group_id={}", group_id)
             await store.record_audit(
@@ -466,15 +470,17 @@ async def run_automatic_cleanups(bot: Bot) -> None:
                     group_id,
                 )
         finally:
-            await store.mark_auto_cleanup_run(
-                group_id=group_id,
-                run_at=now,
-            )
+            if completed:
+                await store.mark_auto_cleanup_run(
+                    group_id=group_id,
+                    run_at=now,
+                )
             await asyncio.sleep(1)
 
 
-async def member_monitor_loop() -> None:
-    await asyncio.sleep(plugin_config.member_scan_initial_delay_seconds)
+async def member_monitor_loop(*, initial_delay: bool = True) -> None:
+    if initial_delay:
+        await asyncio.sleep(plugin_config.member_scan_initial_delay_seconds)
 
     while True:
         bots = [bot for bot in get_bots().values() if isinstance(bot, Bot)]
@@ -498,6 +504,20 @@ async def start_member_monitor() -> None:
 
     monitor_task = asyncio.create_task(
         member_monitor_loop(),
+        name="qqbot-member-monitor",
+    )
+
+
+async def restart_member_monitor() -> None:
+    global monitor_task
+
+    if monitor_task is None:
+        return
+    monitor_task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await monitor_task
+    monitor_task = asyncio.create_task(
+        member_monitor_loop(initial_delay=False),
         name="qqbot-member-monitor",
     )
 

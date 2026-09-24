@@ -40,6 +40,7 @@ async def lock_group(
             group_id=group_id,
             is_mute=True,
             operator_id=actor_id,
+            verification_mode_before_mute="group" if changed else None,
         )
         await bot.set_group_whole_mute(group_id=group_id, is_mute=True)
     except Exception:
@@ -72,11 +73,20 @@ async def lock_group(
 async def unlock_group(bot: Bot, *, group_id: int) -> None:
     await bot.set_group_whole_mute(group_id=group_id, is_mute=False)
     await store.delete_group_lock(group_id)
+    restored = await store.restore_group_verification_from_whole_mute(
+        group_id=group_id,
+        updated_by=int(bot.self_id),
+    )
     await store.set_group_whole_mute_state(
         group_id=group_id,
         is_mute=False,
         operator_id=int(bot.self_id),
     )
+    if restored:
+        logger.info(
+            "全群禁言结束，自动恢复群聊模式入群验证：group_id={}",
+            group_id,
+        )
 
 
 whole_mute_events = on_type(GroupWholeMuteEvent, priority=2, block=False)
@@ -92,17 +102,32 @@ async def handle_group_whole_mute_event(
         return
     operator_id = int(event.data.operator_id)
     is_mute = bool(event.data.is_mute)
-    await store.set_group_whole_mute_state(
-        group_id=group_id,
-        is_mute=is_mute,
-        operator_id=operator_id,
-    )
     if not is_mute:
         await store.delete_group_lock(group_id)
+        restored = await store.restore_group_verification_from_whole_mute(
+            group_id=group_id,
+            updated_by=operator_id,
+        )
+        await store.set_group_whole_mute_state(
+            group_id=group_id,
+            is_mute=False,
+            operator_id=operator_id,
+        )
+        if restored:
+            logger.info(
+                "全群禁言结束，自动恢复群聊模式入群验证：group_id={}",
+                group_id,
+            )
         return
     changed = await store.downgrade_group_verification_to_private(
         group_id=group_id,
         updated_by=operator_id,
+    )
+    await store.set_group_whole_mute_state(
+        group_id=group_id,
+        is_mute=True,
+        operator_id=operator_id,
+        verification_mode_before_mute="group" if changed else None,
     )
     if changed:
         logger.info(

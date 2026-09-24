@@ -9,8 +9,6 @@ from pydantic import BaseModel, Field, model_validator
 class Config(BaseModel):
     """Configuration for the Arknights deadline reminder plugin."""
 
-    arknights_reminders_enabled: bool = False
-    arknights_reminder_group_ids: set[int] = Field(default_factory=set)
     arknights_reminder_database_path: Path = Path(
         "data/arknights_reminders.sqlite3"
     )
@@ -58,9 +56,4 @@ class Config(BaseModel):
             self.arknights_official_news_url,
             "ARKNIGHTS_OFFICIAL_NEWS_URL",
         )
-        if self.arknights_reminders_enabled:
-            if not self.arknights_reminder_group_ids:
-                raise ValueError("启用明日方舟提醒时必须配置目标群")
-            if any(group_id <= 0 for group_id in self.arknights_reminder_group_ids):
-                raise ValueError("ARKNIGHTS_REMINDER_GROUP_IDS 必须是正整数群号")
         return self

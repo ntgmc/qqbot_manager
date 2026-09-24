@@ -17,8 +17,14 @@ from .interaction import (
     new_operation_id,
     parse_flat_command,
 )
-from .management import confirmations, execute_command, execute_confirmation
-from .permissions import permissions
+from .management import (
+    confirmations,
+    consume_qa_conversation,
+    execute_command,
+    execute_confirmation,
+)
+from .permissions import map_group_role, permissions, target_group_ids
+from .plugin_settings import plugin_settings
 from .response_blocks import response_blocks
 from .utils import build_group_user_reply, mark_bot_command_handled
 
@@ -125,23 +131,28 @@ async def handle_admin_command(
     chat_scope_id = _chat_scope_id(event)
     chat_group_id = int(event.data.peer_id)
     if not is_private:
-        allowed_groups = {
-            int(group_id) for group_id in plugin_config.managed_group_ids
-        } | {int(plugin_config.management_group_id)}
+        allowed_groups = plugin_settings.allowed_group_ids() | {
+            int(plugin_config.management_group_id)
+        }
         if chat_group_id not in allowed_groups:
+            return
+        if (
+            chat_group_id != int(plugin_config.management_group_id)
+            and not plugin_settings.is_enabled("manager_suite", chat_group_id)
+        ):
             return
 
     mentions = _message_mentions(event)
     bot_mentioned = int(bot.self_id) in mentions
     replying_to_bot = _reply_sender_id(event) == int(bot.self_id)
-    if not is_private and not bot_mentioned and not replying_to_bot:
-        return
     target_mentions = tuple(
         user_id for user_id in mentions if user_id != int(bot.self_id)
     )
     actor_id = int(event.get_user_id())
     operation_id = new_operation_id()
-    if getattr(event, "_verification_answer_handled", False):
+    if getattr(event, "_verification_answer_handled", False) or getattr(
+        event, "_website_status_handled", False
+    ) or getattr(event, "_website_registration_handled", False):
         return
     parsed: ParsedCommand | None = None
     ctx: CommandContext | None = None
@@ -153,14 +164,31 @@ async def handle_admin_command(
             event.get_plaintext(),
             chat_group_id=chat_group_id,
             management_group_id=int(plugin_config.management_group_id),
-            managed_group_ids={
-                int(value) for value in plugin_config.managed_group_ids
-            },
+            managed_group_ids=target_group_ids(),
             aliases=aliases,
             is_private=is_private,
         )
 
     try:
+        conversation_reply = await consume_qa_conversation(
+            bot,
+            event,
+            chat_group_id=chat_scope_id,
+            actor_id=actor_id,
+        )
+        if conversation_reply is not None:
+            mark_bot_command_handled(event)
+            await _send_command_reply(
+                bot,
+                event,
+                user_id=actor_id,
+                message=conversation_reply,
+            )
+            return
+        if is_private and not event.get_plaintext().strip():
+            return
+        if not is_private and not bot_mentioned and not replying_to_bot:
+            return
         if is_private:
             try:
                 parsed_value = parse_with_aliases({})
@@ -173,17 +201,42 @@ async def handle_admin_command(
         else:
             parsed_value = parse_with_aliases(await permissions.alias_map())
         if parsed_value is None:
+            if isinstance(event, GroupMessageEvent):
+                from .qa import qa_trigger_will_respond
+
+                if await qa_trigger_will_respond(bot, event):
+                    return
+                from plugins.maibot_bridge import maibot_group_state
+
+                maibot_configured, maibot_ready = maibot_group_state(
+                    chat_group_id
+                )
+                if maibot_ready:
+                    return
+                if maibot_configured:
+                    mark_bot_command_handled(event)
+                    await _send_command_reply(
+                        bot,
+                        event,
+                        user_id=actor_id,
+                        message="MaiBot 群聊服务暂时不可用，请稍后再试。",
+                    )
+                    return
             if not await permissions.can_use_help_hint(
                 bot,
                 user_id=actor_id,
                 group_id=None if is_private else chat_group_id,
+                management_entry=(
+                    not is_private
+                    and chat_group_id == int(plugin_config.management_group_id)
+                ),
             ):
                 return
             await _send_command_reply(
                 bot,
                 event,
                 user_id=actor_id,
-                message="命令未识别。示例：@Bot 帮助",
+                message="没有识别到命令。用“@Bot 帮助”查看可用命令。",
             )
             return
         if parsed_value == "confirm":
@@ -204,7 +257,7 @@ async def handle_admin_command(
                     bot,
                     event,
                     user_id=actor_id,
-                    message="没有可确认的操作，或确认已超过 120 秒",
+                    message="没有可确认的操作，或确认已超过 120 秒。",
                 )
                 return
             result = await execute_confirmation(bot, event, draft)
@@ -226,12 +279,44 @@ async def handle_admin_command(
             is_private,
         )
         confirmations.clear(int(bot.self_id), chat_scope_id, actor_id)
-        actor_role = await permissions.require_role(
-            bot,
-            user_id=actor_id,
-            minimum_role=parsed.spec.minimum_role,
-            group_id=parsed.target_group_id,
+        management_entry = (
+            isinstance(event, GroupMessageEvent)
+            and chat_group_id == int(plugin_config.management_group_id)
+            and parsed.is_management_entry
         )
+        permission_group_id = (
+            chat_group_id if management_entry else parsed.target_group_id
+        )
+        known_role = None
+        group_member = getattr(event.data, "group_member", None)
+        if (
+            isinstance(event, GroupMessageEvent)
+            and permission_group_id == chat_group_id
+            and group_member is not None
+            and int(group_member.user_id) == actor_id
+        ):
+            known_role = map_group_role(group_member.role)
+            if management_entry:
+                known_role = await permissions.role_for_management_entry(
+                    bot,
+                    actor_id,
+                    target_group_id=parsed.target_group_id,
+                    known_role=known_role,
+                )
+        elif management_entry and hasattr(bot, "get_group_member_info"):
+            known_role = await permissions.role_for_management_entry(
+                bot,
+                actor_id,
+                target_group_id=parsed.target_group_id,
+            )
+        role_kwargs = {
+            "user_id": actor_id,
+            "minimum_role": parsed.spec.minimum_role,
+            "group_id": permission_group_id,
+        }
+        if known_role is not None:
+            role_kwargs["known_role"] = known_role
+        actor_role = await permissions.require_role(bot, **role_kwargs)
         ctx = CommandContext(
             bot_id=int(bot.self_id),
             chat_group_id=chat_scope_id,
@@ -261,6 +346,7 @@ async def handle_admin_command(
             ctx.command.action,
         )
     except ManagementError as error:
+        mark_bot_command_handled(event)
         actor_role = ctx.actor_role if ctx is not None else None
         await _audit_error(
             operation_id=operation_id,
@@ -279,6 +365,7 @@ async def handle_admin_command(
             message=f"{error}{suffix}",
         )
     except Exception:
+        mark_bot_command_handled(event)
         logger.exception(
             "V3 管理命令执行失败：actor_id={}, operation_id={}",
             actor_id,
@@ -286,7 +373,7 @@ async def handle_admin_command(
         )
         from .interaction import PlatformFailure
 
-        error = PlatformFailure("系统处理失败，请根据操作编号联系维护者。")
+        error = PlatformFailure("系统处理失败。将操作编号交给维护者核查。")
         await _audit_error(
             operation_id=operation_id,
             actor_id=actor_id,
@@ -300,5 +387,5 @@ async def handle_admin_command(
             bot,
             event,
             user_id=actor_id,
-            message=f"系统处理失败；操作编号 {operation_id}",
+            message=f"系统处理失败。操作编号：{operation_id}",
         )

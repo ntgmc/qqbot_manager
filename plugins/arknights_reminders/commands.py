@@ -20,6 +20,7 @@ from nonebot.typing import T_State
 
 from plugins.manager_suite.database import plugin_config as manager_config
 from plugins.manager_suite.permissions import permissions
+from plugins.manager_suite.plugin_settings import plugin_settings
 from plugins.manager_suite.response_blocks import response_blocks
 from plugins.manager_suite.utils import build_group_user_reply, parse_datetime
 
@@ -113,8 +114,23 @@ def _recognized_command(text: str) -> str | None:
         if normalized == command or normalized.startswith(f"{command} "):
             return normalized
         remainder = normalized[len(command) :] if normalized.startswith(command) else ""
-        if remainder.startswith(COMPACT_ARGUMENT_PREFIXES[command]):
-            return normalized
+        prefix = next(
+            (
+                candidate
+                for candidate in COMPACT_ARGUMENT_PREFIXES[command]
+                if remainder.startswith(candidate)
+            ),
+            None,
+        )
+        if prefix is None:
+            continue
+        if command == "提醒" and prefix in {"订阅", "取消订阅"}:
+            compact_value = remainder[len(prefix) :]
+            if compact_value and not compact_value.startswith(
+                (" ", "全部", *CATEGORIES)
+            ):
+                continue
+        return normalized
     return None
 
 
@@ -134,7 +150,7 @@ async def reminder_command_rule(
     if not await response_blocks.allows_response(bot, event):
         return False
     command = _recognized_command(event.get_plaintext())
-    if command is None or not plugin_config.arknights_reminders_enabled:
+    if command is None or not plugin_settings.group_ids("arknights_reminders"):
         return False
     actor_id = int(event.get_user_id())
     if isinstance(event, FriendMessageEvent):
@@ -147,7 +163,7 @@ async def reminder_command_rule(
         if command.startswith("提醒管理"):
             if group_id != int(manager_config.management_group_id):
                 return False
-        elif group_id not in plugin_config.arknights_reminder_group_ids:
+        elif not plugin_settings.is_enabled("arknights_reminders", group_id):
             return False
     state["arknights_reminder_command"] = command
     return True
@@ -197,6 +213,38 @@ def _parse_leads(values: list[str]) -> tuple[int, ...]:
     return tuple(sorted({LEAD_PRESETS[value] for value in values}, reverse=True))
 
 
+def _parse_categories(values: list[str]) -> tuple[str, ...]:
+    if not values:
+        raise ValueError("至少指定一个分类，或使用“全部”。")
+    if "全部" in values:
+        if len(values) != 1:
+            raise ValueError("“全部”不能与具体分类同时使用")
+        return tuple(CATEGORIES)
+    unknown = [value for value in values if value not in CATEGORIES]
+    if unknown:
+        raise ValueError("未知事项分类：" + "、".join(unknown))
+    return tuple(dict.fromkeys(values))
+
+
+def _operation_arguments(value: str, operation: str) -> str | None:
+    if value == operation:
+        return ""
+    if value.startswith(f"{operation} "):
+        return value[len(operation) :].strip()
+    compact = value[len(operation) :] if value.startswith(operation) else ""
+    if compact.startswith(("全部", *CATEGORIES)):
+        return compact
+    return None
+
+
+def _format_category_selection(categories: tuple[str, ...]) -> str:
+    if len(categories) == 1:
+        return f"分类“{categories[0]}”"
+    if categories == tuple(CATEGORIES):
+        return f"全部 {len(categories)} 个分类"
+    return f"{len(categories)} 个分类（{'、'.join(categories)}）"
+
+
 def _format_leads(values: list[int] | tuple[int, ...]) -> str:
     return "/".join(LEAD_LABELS.get(int(value), str(value)) for value in values)
 
@@ -212,12 +260,12 @@ async def _handle_member_command(
 ) -> str:
     service = get_service()
     if service is None:
-        return "提醒服务正在启动，请稍后再试。"
+        return "提醒服务仍在启动。稍后再试。"
     group_id = int(event.data.peer_id)
     user_id = int(event.get_user_id())
     arguments = command[len("提醒") :].strip()
     if not arguments or arguments == "帮助":
-        return "请发送“帮助 提醒”查看提醒命令。"
+        return "发送“帮助 提醒”查看提醒命令。"
     if arguments == "分类":
         return "可订阅分类：\n" + "\n".join(
             f"{index}. {category}" for index, category in enumerate(CATEGORIES, 1)
@@ -247,44 +295,66 @@ async def _handle_member_command(
                 f"#{item.id}｜{item.category}｜{item.title}\n"
                 f"截止：{_format_deadline(item.deadline_at)}"
             )
-        lines.append("发送“提醒 订阅 <分类> [档位...]”持续订阅同类事项。")
+        lines.append("发送“提醒 订阅 <分类...|全部> [档位...]”持续订阅同类事项。")
         return "\n".join(lines)
     if arguments == "订阅事项" or arguments.startswith("订阅事项 "):
         return (
-            "已不支持单次事项订阅。请使用“提醒 订阅 <分类> [档位...]”；"
-            "订阅后会持续提醒同类事项，直到发送“提醒 取消订阅 <分类>”。"
+            "已不支持单次事项订阅。改用“提醒 订阅 <分类...|全部> [档位...]”；"
+            "订阅后会持续提醒同类事项，直到发送“提醒 取消订阅 <分类...|全部>”。"
         )
-    if arguments == "订阅" or arguments.startswith("订阅 "):
-        parts = arguments[len("订阅") :].split()
-        if not parts or parts[0] not in CATEGORIES:
-            raise ValueError(
-                "格式：提醒 订阅 <分类> [档位...]；"
-                "档位支持填写一个或多个，也可以省略使用默认值"
-            )
-        category = parts[0]
-        leads = _parse_leads(parts[1:])
-        await service.subscribe_category(group_id, user_id, category, leads)
-        return f"已订阅分类“{category}”：{_format_leads(leads)}。"
-    if arguments.startswith("取消订阅 "):
-        category = arguments[len("取消订阅 ") :].strip()
-        if category not in CATEGORIES:
-            raise ValueError("未知事项分类")
-        removed = await service.unsubscribe_category(group_id, user_id, category)
-        return "已取消分类订阅。" if removed else "你尚未订阅该分类。"
+    subscribe_arguments = _operation_arguments(arguments, "订阅")
+    if subscribe_arguments is not None:
+        parts = subscribe_arguments.split()
+        unknown = [
+            value
+            for value in parts
+            if value != "全部"
+            and value not in CATEGORIES
+            and value not in LEAD_PRESETS
+        ]
+        if unknown:
+            raise ValueError("未知分类或提醒档位：" + "、".join(unknown))
+        categories = _parse_categories(
+            [value for value in parts if value == "全部" or value in CATEGORIES]
+        )
+        leads = _parse_leads([value for value in parts if value in LEAD_PRESETS])
+        for category in categories:
+            await service.subscribe_category(group_id, user_id, category, leads)
+        return (
+            f"已订阅{_format_category_selection(categories)}："
+            f"{_format_leads(leads)}。"
+        )
+    unsubscribe_arguments = _operation_arguments(arguments, "取消订阅")
+    if unsubscribe_arguments is not None:
+        categories = _parse_categories(unsubscribe_arguments.split())
+        removed: list[str] = []
+        for category in categories:
+            if await service.unsubscribe_category(group_id, user_id, category):
+                removed.append(category)
+        if len(categories) == 1:
+            return "已取消分类订阅。" if removed else "你尚未订阅该分类。"
+        if not removed:
+            return "这些分类均未订阅。"
+        if len(removed) == len(categories):
+            return f"已取消{_format_category_selection(categories)}订阅。"
+        return (
+            f"已取消 {len(removed)} 个分类订阅；"
+            f"另有 {len(categories) - len(removed)} 个分类原本未订阅。"
+        )
     if arguments == "订阅分类" or arguments.startswith("订阅分类 "):
-        return "命令已更名，请使用“提醒 订阅 <分类> [档位...]”。"
+        return "命令已更名。改用“提醒 订阅 <分类...|全部> [档位...]”。"
     if arguments == "取消分类" or arguments.startswith("取消分类 "):
-        return "命令已更名，请使用“提醒 取消订阅 <分类>”。"
+        return "命令已更名。改用“提醒 取消订阅 <分类...|全部>”。"
     if arguments == "忽略" or arguments.startswith("忽略 "):
-        return "已不支持忽略单个事项；如需停止提醒，请使用“提醒 取消订阅 <分类>”。"
+        return "已不支持忽略单个事项。需要停止提醒时，使用“提醒 取消订阅 <分类...|全部>”。"
     if arguments == "恢复" or arguments.startswith("恢复 "):
-        return "已不支持恢复单个事项；请使用“提醒 订阅 <分类> [档位...]”。"
+        return "已不支持恢复单个事项。改用“提醒 订阅 <分类...|全部> [档位...]”。"
     if arguments == "我的":
         categories = await service.database.list_user_subscriptions(
             group_id, user_id
         )
         if not categories:
-            return "你还没有任何提醒订阅。"
+            return "当前没有提醒订阅。"
         lines = ["【我的提醒】"]
         for row in categories:
             leads = json.loads(str(row["lead_times_json"]))
@@ -305,7 +375,7 @@ async def _resolve_scope(value: str) -> int | None:
         group_id = int(value)
     else:
         group_id = (await permissions.alias_map()).get(value, 0)
-    if group_id not in plugin_config.arknights_reminder_group_ids:
+    if not plugin_settings.is_enabled("arknights_reminders", group_id):
         raise ValueError("范围必须是全部、启用群号或有效群别名")
     return group_id
 
@@ -313,7 +383,7 @@ async def _resolve_scope(value: str) -> int | None:
 async def _execute_pending(actor_id: int, pending: PendingAdminAction) -> str:
     service = get_service()
     if service is None:
-        return "提醒服务正在启动，请稍后再试。"
+        return "提醒服务仍在启动。稍后再试。"
     if pending.action == "delete":
         event_id = int(pending.data[0])
         return "已删除事项。" if await service.delete_event(actor_id=actor_id, event_id=event_id) else "事项不存在。"
@@ -337,7 +407,7 @@ async def _handle_admin_command(
         return "此命令需要超管及以上权限。"
     service = get_service()
     if service is None:
-        return "提醒服务正在启动，请稍后再试。"
+        return "提醒服务仍在启动。稍后再试。"
     arguments = command[len("提醒管理") :].strip()
     key = (int(bot.self_id), _scope_id(event), actor_id)
     if arguments == "确认":
@@ -349,10 +419,10 @@ async def _handle_admin_command(
         return await _execute_pending(actor_id, pending)
     pending_actions.pop(key, None)
     if not arguments or arguments == "帮助":
-        return "请发送“帮助 提醒”查看提醒管理命令。"
+        return "发送“帮助 提醒”查看提醒管理命令。"
     if arguments.startswith("候选"):
         value = arguments[len("候选") :].strip()
-        if value.startswith("#") or value.isdecimal() and int(value or 0) > 20:
+        if value.startswith("#"):
             candidate = await service.database.get_candidate(_parse_event_id(value))
             if candidate is None:
                 return "候选不存在。"
@@ -480,7 +550,7 @@ async def _handle_admin_command(
         lines = [
             "【明日方舟提醒状态】",
             f"刷新：{'运行中' if status['refresh_running'] else '空闲'}",
-            f"目标群：{len(plugin_config.arknights_reminder_group_ids)}",
+            f"目标群：{len(plugin_settings.group_ids('arknights_reminders'))}",
         ]
         last_sync = status["last_sync"]
         if not last_sync:
@@ -510,5 +580,5 @@ async def handle_reminder_command(
         result = str(error)
     except Exception:
         logger.exception("明日方舟提醒命令执行失败：actor={}", event.get_user_id())
-        result = "提醒命令处理失败，请联系维护者查看日志。"
+        result = "提醒命令处理失败。联系维护者查看日志。"
     await _finish(bot, event, result)
