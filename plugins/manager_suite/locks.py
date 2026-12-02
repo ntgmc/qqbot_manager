@@ -10,9 +10,9 @@ from nonebot import get_bots, get_driver, logger, on_type
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import GroupWholeMuteEvent
 
-from .database import store
-from .interaction import new_operation_id
-from .permissions import target_group_ids
+from plugins.bot_core.database import store
+from plugins.bot_core.interaction import new_operation_id
+from plugins.bot_core.permissions import target_group_ids
 
 
 @dataclass(frozen=True, slots=True)

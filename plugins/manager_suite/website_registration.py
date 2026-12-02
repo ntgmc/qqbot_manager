@@ -10,10 +10,10 @@ from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import MessageEvent
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .config import Config
-from .database import plugin_config
-from .response_blocks import response_blocks
-from .utils import format_timestamp, mark_bot_command_handled
+from plugins.bot_core.config import Config
+from plugins.bot_core.database import plugin_config
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import format_timestamp, mark_bot_command_handled
 
 
 WEBSITE_REGISTRATION_COMMAND = "内测注册"
@@ -187,7 +187,7 @@ def format_registration_result(
         f"内测注册邀请码{status_text}。\n"
         f"注册链接（有效期至 {expires_at}）：\n{result.registration_url}\n"
         f"邀请码：{result.invitation_code}\n"
-        "使用该邀请码完成网站注册。成功后，网站会自动绑定 QQ 并发放新人内测道具。"
+        "请使用此邀请码注册网站账号，注册成功后会自动绑定 QQ 并发放新人内测道具。"
     )
 
 
@@ -226,7 +226,7 @@ async def handle_website_registration_command(
     user_id = int(event.get_user_id())
     try:
         if not await service.user_is_test_group_member(bot, user_id):
-            message = "只有当前仍在指定内测群中的成员才能申请内测注册邀请码。"
+            message = "只有指定内测群的当前成员才能申请注册邀请码。"
         else:
             result = await service.issue_invitation(user_id)
             message = format_registration_result(result, plugin_config.timezone)

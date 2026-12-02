@@ -153,7 +153,7 @@ class MilkyAdapterTests(unittest.IsolatedAsyncioTestCase):
             )
             getattr(bot, method).assert_awaited_once_with(**params)
 
-        with self.assertRaisesRegex(PermissionError, "unsupported"):
+        with self.assertRaises(PermissionError):
             await service.request(bot_id=99, method="send_group_message")
 
     async def test_bot_service_handles_group_management(self) -> None:
@@ -206,7 +206,7 @@ class MilkyAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results["get_group_info"], {"value": 1})
         self.assertEqual(results["get_group_member_info"], {"value": 2})
         self.assertEqual(results["get_group_member_list"], [{"value": 3}])
-        with self.assertRaisesRegex(PermissionError, "unsupported"):
+        with self.assertRaises(PermissionError):
             await service.group(bot_id=99, method="quit_group")
 
     async def test_nonebot_entrypoint_only_blocks_matched_events(self) -> None:

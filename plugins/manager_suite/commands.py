@@ -2,14 +2,14 @@ from __future__ import annotations
 
 from nonebot import logger, on_message
 from nonebot.typing import T_State
-from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky import Bot, Message
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
     GroupMessageEvent,
     MessageEvent,
 )
-from .database import plugin_config, store
-from .interaction import (
+from plugins.bot_core.database import plugin_config, store
+from plugins.bot_core.interaction import (
     CommandContext,
     InputError,
     ManagementError,
@@ -23,18 +23,19 @@ from .management import (
     execute_command,
     execute_confirmation,
 )
-from .permissions import map_group_role, permissions, target_group_ids
-from .plugin_settings import plugin_settings
-from .response_blocks import response_blocks
-from .utils import build_group_user_reply, mark_bot_command_handled
+from plugins.bot_core.messages import render_text_panel
+from plugins.bot_core.permissions import map_group_role, permissions, target_group_ids
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import build_group_user_reply, mark_bot_command_handled
 
 
 admin_commands = on_message(priority=8, block=False)
 
 
-def _message_mentions(event: MessageEvent) -> tuple[int, ...]:
+def _message_mentions(message: Message) -> tuple[int, ...]:
     values: list[int] = []
-    for segment in event.original_message:
+    for segment in message:
         if segment.type != "mention":
             continue
         user_id = segment.data.get("user_id")
@@ -45,7 +46,11 @@ def _message_mentions(event: MessageEvent) -> tuple[int, ...]:
 
 def _reply_sender_id(event: MessageEvent) -> int | None:
     reply = getattr(event, "reply", None)
-    if reply is None:
+    if (
+        reply is None
+        or reply.message_scene != event.data.message_scene
+        or reply.peer_id != event.data.peer_id
+    ):
         return None
     return int(reply.sender_id)
 
@@ -66,13 +71,41 @@ def _chat_scope_id(event: MessageEvent) -> int:
     return -peer_id if isinstance(event, FriendMessageEvent) else peer_id
 
 
+def _uses_text_panel(command: ParsedCommand) -> bool:
+    handler = command.spec.handler
+    arguments = command.arguments.strip()
+    if handler in {
+        "help", "status", "runtime_status", "members", "scan", "settings",
+        "violations", "audit", "global_stats", "group_capacity", "groups", "blacklist",
+    }:
+        return True
+    if handler in {
+        "forbidden_words", "risk_settings", "join_verification", "join_review", "management_groups",
+        "group_alias", "super_admins", "qa",
+    }:
+        return not arguments or (handler == "qa" and arguments == "列表")
+    if handler == "global_qa":
+        parts = arguments.split()
+        return not parts or (len(parts) == 1 and parts[0] != "加") or (
+            len(parts) == 2 and parts[1] == "列表"
+        )
+    if handler == "runtime_config":
+        parts = arguments.split()
+        return not parts or parts[0] == "查看" or (
+            parts[0] in {"群聊", "插件"} and len(parts) <= 2
+        )
+    return False
+
+
 async def _send_command_reply(
     bot: Bot,
     event: MessageEvent,
     *,
     user_id: int,
-    message: str,
+    message: str | Message,
 ) -> None:
+    if not plugin_config.message_sending_enabled:
+        return
     if isinstance(event, GroupMessageEvent):
         await bot.send(event, build_group_user_reply(user_id, message))
         return
@@ -142,17 +175,20 @@ async def handle_admin_command(
         ):
             return
 
-    mentions = _message_mentions(event)
+    mentions = _message_mentions(event.original_message)
     bot_mentioned = int(bot.self_id) in mentions
     replying_to_bot = _reply_sender_id(event) == int(bot.self_id)
     target_mentions = tuple(
-        user_id for user_id in mentions if user_id != int(bot.self_id)
+        user_id for user_id in _message_mentions(event.get_message())
+        if user_id != int(bot.self_id)
     )
     actor_id = int(event.get_user_id())
     operation_id = new_operation_id()
     if getattr(event, "_verification_answer_handled", False) or getattr(
         event, "_website_status_handled", False
-    ) or getattr(event, "_website_registration_handled", False):
+    ) or getattr(event, "_website_registration_handled", False) or getattr(
+        event, "_website_schedule_handled", False
+    ) or getattr(event, "_website_rewards_handled", False):
         return
     parsed: ParsedCommand | None = None
     ctx: CommandContext | None = None
@@ -236,7 +272,7 @@ async def handle_admin_command(
                 bot,
                 event,
                 user_id=actor_id,
-                message="没有识别到命令。用“@Bot 帮助”查看可用命令。",
+                message="未识别到命令，请发送“@Bot 帮助”查看可用命令。",
             )
             return
         if parsed_value == "confirm":
@@ -326,14 +362,18 @@ async def handle_admin_command(
             target_group_id=parsed.target_group_id,
             operation_id=operation_id,
             reply_message_seq=_reply_message_seq(event),
+            reply_sender_id=_reply_sender_id(event),
             command_message_seq=int(event.data.message_seq),
             mentions=target_mentions,
             parameters={
                 "bot_mentioned": bot_mentioned,
                 "private_chat": is_private,
+                "reply_present": any(segment.type == "reply" for segment in event.original_message),
             },
         )
         result = await execute_command(bot, event, ctx)
+        if _uses_text_panel(parsed):
+            result = await render_text_panel(result)
         await _send_command_reply(
             bot,
             event,
@@ -362,7 +402,7 @@ async def handle_admin_command(
             bot,
             event,
             user_id=actor_id,
-            message=f"{error}{suffix}",
+            message=f"⚠️ {error}{suffix}",
         )
     except Exception:
         mark_bot_command_handled(event)
@@ -371,9 +411,9 @@ async def handle_admin_command(
             actor_id,
             operation_id,
         )
-        from .interaction import PlatformFailure
+        from plugins.bot_core.interaction import PlatformFailure
 
-        error = PlatformFailure("系统处理失败。将操作编号交给维护者核查。")
+        error = PlatformFailure("处理失败，请将操作编号交给维护者核查。")
         await _audit_error(
             operation_id=operation_id,
             actor_id=actor_id,
@@ -387,5 +427,5 @@ async def handle_admin_command(
             bot,
             event,
             user_id=actor_id,
-            message=f"系统处理失败。操作编号：{operation_id}",
+            message=f"⚠️ 处理失败，请联系维护者核查。操作编号：{operation_id}",
         )

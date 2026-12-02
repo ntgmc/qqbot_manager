@@ -1,0 +1,5 @@
+{
+  "url": "https://admin.example.com/integrations/codex/notify",
+  "token": "REPLACE_WITH_AT_LEAST_32_RANDOM_BYTES",
+  "timeout_seconds": 10
+}

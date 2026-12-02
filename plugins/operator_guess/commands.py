@@ -8,10 +8,11 @@ from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 
-from plugins.manager_suite.interaction import PermissionDenied
-from plugins.manager_suite.permissions import permissions
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.response_blocks import response_blocks
+from plugins.bot_core.interaction import PermissionDenied
+from plugins.bot_core.messages import render_text_panel
+from plugins.bot_core.permissions import permissions
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
 
 from .game import (
     DISABLED_CHOICES,
@@ -321,23 +322,28 @@ async def handle_operator_guess(
         return
 
     command = str(state.get("operator_guess_command") or "")
-    if _parse_alias_command(command) is not None:
-        await operator_guess.finish(
-            await _handle_alias_command(bot, event, group_id, command)
-        )
+    if (alias_command := _parse_alias_command(command)) is not None:
+        result = await _handle_alias_command(bot, event, group_id, command)
+        if alias_command[0] == "查看":
+            result = await render_text_panel(result)
+        await operator_guess.finish(result)
     if command == MEMBER_START_COMMAND or _parse_member_start_command(command) is not None:
         await operator_guess.finish(
             await _handle_member_start_command(bot, event, group_id, command)
         )
 
     if command == "猜干员排行":
-        await operator_guess.finish(await service.leaderboard_text(group_id))
+        await operator_guess.finish(
+            await render_text_panel(await service.leaderboard_text(group_id))
+        )
     if command == "猜干员积分":
         await operator_guess.finish(
-            await service.player_text(group_id, int(event.get_user_id()))
+            await render_text_panel(
+                await service.player_text(group_id, int(event.get_user_id()))
+            )
         )
     if command == "猜干员状态":
-        await operator_guess.finish(service.status_text(group_id))
+        await operator_guess.finish(await render_text_panel(service.status_text(group_id)))
 
     if command:
         permission_error = await _start_permission_error(bot, event, group_id)

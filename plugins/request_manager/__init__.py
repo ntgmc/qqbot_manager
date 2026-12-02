@@ -7,7 +7,7 @@ import re
 import unicodedata
 from typing import Any
 
-from nonebot import get_driver, logger, on_message, on_type
+from nonebot import get_driver, logger, on_message, on_type, require
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
@@ -21,10 +21,13 @@ from nonebot.plugin import PluginMetadata
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 
-from plugins.manager_suite.database import plugin_config, store
-from plugins.manager_suite.interaction import new_operation_id
-from plugins.manager_suite.notifications import send_owner_alert
-from plugins.manager_suite.utils import (
+require("plugins.bot_core")
+
+from plugins.bot_core.database import plugin_config, store
+from plugins.bot_core.interaction import new_operation_id
+from plugins.bot_core.messages import render_text_panel
+from plugins.bot_core.notifications import send_owner_alert
+from plugins.bot_core.utils import (
     build_group_user_reply,
     compact_text,
     format_timestamp,
@@ -34,7 +37,7 @@ from plugins.manager_suite.utils import (
 
 __plugin_meta__ = PluginMetadata(
     name="请求管理",
-    description="按 Bot 所有者的设置处理好友请求与入群邀请",
+    description="按 Bot 所有者的规则处理好友请求和 Bot 入群邀请",
     usage="Bot 所有者发送 请求管理 查看规则，或发送 帮助 请求管理 查看完整用法",
 )
 
@@ -206,21 +209,29 @@ def _request_payload(event: RequestEvent) -> dict[str, Any]:
     raise TypeError(f"unsupported request event: {type(event).__name__}")
 
 
-def _request_text(payload: dict[str, Any], result: str) -> str:
+def _review_commands(request_id: int) -> str:
+    return f"请求管理 同意 {request_id} | 请求管理 拒绝 {request_id}"
+
+
+def _request_text(
+    payload: dict[str, Any], result: str, *, review_id: int | None = None,
+) -> str:
     if payload["kind"] == "friend":
         lines = [
-            "收到好友请求",
+            "📨 收到好友请求",
             f"申请人：{payload['initiator_id']}",
         ]
     elif payload["request_type"] == "group_invitation":
         lines = [
-            "收到 Bot 入群邀请",
+            "📨 收到 Bot 入群邀请",
             f"目标群：{payload['group_id']}",
             f"邀请人：{payload['initiator_id']}",
         ]
     if payload["comment"]:
         lines.append(f"附言：{payload['comment']}")
     lines.append(f"处理：{result}")
+    if review_id is not None:
+        lines.append(_review_commands(review_id))
     return "\n".join(lines)
 
 
@@ -243,6 +254,7 @@ async def process_request_event(bot: Bot, event: RequestEvent) -> None:
     notify = bool(setting["notify"])
     result = ACTION_LABELS.get(action, action)
     audit_action: str | None = None
+    review_id: int | None = None
 
     if action == "review":
         try:
@@ -256,7 +268,8 @@ async def process_request_event(bot: Bot, event: RequestEvent) -> None:
             return
         if not created:
             return
-        result = f"待审核 #{row['id']}"
+        review_id = int(row["id"])
+        result = f"待审核 #{review_id}"
         audit_action = "request_review_queued"
         setattr(event, "_request_handled", True)
     elif action in {"accept", "reject"}:
@@ -264,7 +277,7 @@ async def process_request_event(bot: Bot, event: RequestEvent) -> None:
             if action == "accept":
                 await event.accept()
             else:
-                await event.reject("机器人请求管理规则自动拒绝")
+                await event.reject("根据 Bot 的请求处理规则自动拒绝")
         except Exception as error:
             logger.exception(
                 "自动处理请求失败：kind={}, action={}",
@@ -299,7 +312,7 @@ async def process_request_event(bot: Bot, event: RequestEvent) -> None:
             detail=f"type={payload['request_type']}",
         )
     if notify:
-        await _safe_owner_alert(bot, _request_text(payload, result))
+        await _safe_owner_alert(bot, _request_text(payload, result, review_id=review_id))
 
 
 @friend_requests.handle()
@@ -313,7 +326,7 @@ async def handle_group_invitation(bot: Bot, event: GroupInvitationEvent) -> None
 
 
 def _settings_text(settings: dict[str, dict[str, Any]]) -> str:
-    lines = ["请求管理规则："]
+    lines = ["⚙️ 请求管理规则："]
     for kind in ("friend", "invitation"):
         setting = settings[kind]
         lines.append(
@@ -327,7 +340,7 @@ def _settings_text(settings: dict[str, dict[str, Any]]) -> str:
 def _pending_text(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "没有待审核请求。"
-    lines = ["待审核请求："]
+    lines = ["📋 待审核请求："]
     for row in rows:
         kind = KIND_LABELS[str(row["kind"])]
         if row["request_type"] == "group_invitation":
@@ -338,7 +351,7 @@ def _pending_text(rows: list[dict[str, Any]]) -> str:
         suffix = f" · {comment}" if comment else ""
         created = format_timestamp(int(row["created_at"]), plugin_config.timezone)
         lines.append(f"#{row['id']} {kind} · {subject} · {created}{suffix}")
-    lines.append("使用 请求管理 同意 <编号> 或 请求管理 拒绝 <编号> [理由]。")
+        lines.append(_review_commands(int(row["id"])))
     return "\n".join(lines)
 
 
@@ -395,7 +408,7 @@ async def _apply_review(
                 outcome="platform_failure",
                 detail=f"request_id={request_id};error={type(error).__name__}",
             )
-            return f"处理待审核请求 #{request_id} 失败：平台未接受操作。"
+            return f"未能处理待审核请求 #{request_id}：平台未接受操作。"
 
         status = "accepted" if accept else "rejected"
         try:
@@ -405,7 +418,7 @@ async def _apply_review(
             )
         except Exception:
             logger.exception("保存待审核请求处理结果失败：request_id={}", request_id)
-            return f"平台已{'同意' if accept else '拒绝'}，但状态保存失败。不要重复操作。"
+            return f"平台已{'同意' if accept else '拒绝'}请求，但未能保存处理状态。请勿重复操作。"
         if not saved:
             return f"待审核请求 #{request_id} 已被其他操作处理。"
         await _safe_audit(
@@ -462,7 +475,7 @@ async def execute_request_command(
                 target_user_id=None,
                 detail=f"kind={kind};action={action}",
             )
-            return f"已将{head}请求处理设置为：{arguments[1]}。"
+            return f"{head}请求处理方式已设为：{arguments[1]}。"
         if (
             len(arguments) == 3
             and arguments[1] == "通知"
@@ -482,7 +495,7 @@ async def execute_request_command(
                 target_user_id=None,
                 detail=f"kind={kind};enabled={int(enabled)}",
             )
-            return f"已将{head}请求通知设置为：{arguments[2]}。"
+            return f"{head}请求的私聊通知已设为：{arguments[2]}。"
         return USAGE
 
     if head == "待审":
@@ -541,6 +554,8 @@ async def handle_request_command(
             arguments,
             actor_id=int(event.get_user_id()),
         )
+        if not arguments or arguments[0] == "待审":
+            result = await render_text_panel(result)
     except Exception:
         logger.exception("执行请求管理命令失败")
         result = "请求管理暂不可用。稍后再试。"

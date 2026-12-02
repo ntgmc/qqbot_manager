@@ -37,6 +37,7 @@ from plugins.prts_difficulty.models import (
 from plugins.prts_difficulty.parsing import OperatorCatalog, resolve_requirement
 from plugins.prts_difficulty.scoring import (
     aggregate_stage_scores,
+    confidence_score,
     execution_estimate,
     score_homework,
 )
@@ -116,7 +117,7 @@ class ThresholdTests(unittest.TestCase):
         )
         self.stage = StageInfo("s", "S-1", "主题曲", "章", "S-1")
 
-    def score(self, index: int = 1, *, content: dict | None = None):
+    def score(self, index: int = 1, *, content: dict | None = None, likes: int = 20, dislikes: int = 0, uploader: str | None = None):
         content = content or {
             "opers": [operator()],
             "actions": [
@@ -126,10 +127,10 @@ class ThresholdTests(unittest.TestCase):
         summary = HomeworkSummary(
             index,
             "2026-08-01",
-            f"author-{index}",
+            f"author-{index}" if uploader is None else uploader,
             0,
-            0,
-            0,
+            likes,
+            dislikes,
             0,
             0,
             True,
@@ -231,7 +232,7 @@ class ThresholdTests(unittest.TestCase):
             row.difficulty_score,
             max(row.training_score, row.rarity_score, row.execution_score),
         )
-        self.assertEqual(row.confidence, 0)
+        self.assertGreater(row.confidence, 50)
         self.assertEqual(self.aggregate([row, self.score(2)]).support_count, 2)
 
     def test_fixed_reference_does_not_depend_on_other_homeworks(self):
@@ -284,13 +285,13 @@ class ThresholdTests(unittest.TestCase):
             self.assertTrue(self.aggregate([a, copied]).provisional)
         self.assertFalse(self.aggregate([a, b]).provisional)
 
-    def test_unknown_ownership_is_skipped_with_coverage_preserved(self):
+    def test_unknown_ownership_remains_provisional_with_coverage_preserved(self):
         self.catalog = OperatorCatalog([OperatorInfo("A", 6, "char_a")])
         row = self.score()
-        self.assertTrue(row.complete)
+        self.assertFalse(row.complete)
         self.assertEqual(row.availability_coverage, 0)
         self.assertEqual(row.rarity_score, 0)
-        self.assertFalse(self.aggregate([row, self.score(2)]).provisional)
+        self.assertTrue(self.aggregate([row, self.score(2)]).provisional)
 
     def test_unspecified_module_does_not_add_cost_or_block_support(self):
         raw = operator()
@@ -299,7 +300,7 @@ class ThresholdTests(unittest.TestCase):
         self.assertTrue(row.complete)
         self.assertEqual(row.training_cost_ap, self.score().training_cost_ap)
 
-    def test_missing_ownership_only_skips_unknown_operators(self):
+    def test_missing_ownership_preserves_known_lower_estimate(self):
         self.catalog = OperatorCatalog([
             OperatorInfo("A", 6, "char_a"),
             OperatorInfo("B", 6, "char_b", own_rate=0.8),
@@ -308,9 +309,101 @@ class ThresholdTests(unittest.TestCase):
             "opers": [operator("A"), operator("B")],
             "actions": [{"name": "A"}, {"name": "B"}],
         })
-        self.assertTrue(row.complete)
+        self.assertFalse(row.complete)
         self.assertEqual(row.availability_coverage, 0.5)
         self.assertAlmostEqual(row.rarity_score, 20)
+        self.assertIn("持有率数据", row.missing_fields)
+
+    def test_components_sum_to_cost_and_structured_module_level_is_used(self):
+        raw = operator(elite=2, module=1, module_level=2)
+        req = resolve_requirement(raw, 6, None, {})
+        estimate = self.costs.estimate(self.catalog.get("A")[0], req, 1)
+        self.assertTrue(estimate.complete)
+        parts = dict(estimate.components_ap)
+        self.assertAlmostEqual(sum(parts.values()), estimate.ap)
+        self.assertEqual(parts["module"], 33)
+        self.assertEqual(parts["skill"], 0)
+        mastered = self.costs.estimate(
+            self.catalog.get("A")[0],
+            resolve_requirement(operator(elite=2, skill_level=8), 6, None, {}), 1,
+        )
+        self.assertEqual(dict(mastered.components_ap)["skill"], 80)
+
+    def test_views_and_corpus_percentiles_cannot_create_confidence(self):
+        for views, reference in ((0, 1), (10**9, 100)):
+            self.assertEqual(confidence_score(views=views, likes=0, dislikes=0, p95_views=reference, p95_votes=1), 0)
+        a = confidence_score(views=1, likes=10, dislikes=1, p95_views=1, p95_votes=1)
+        b = confidence_score(views=10**9, likes=10, dislikes=1, p95_views=10**9, p95_votes=10**9)
+        self.assertEqual(a, b)
+
+    def test_fresh_unrated_or_disputed_homeworks_remain_visible_and_provisional(self):
+        for votes in ((0, 0), (1, 0), (2, 20)):
+            rows = [self.score(index, likes=votes[0], dislikes=votes[1]) for index in (1, 2)]
+            result = self.aggregate(rows)
+            self.assertTrue(all(row.complete for row in rows))
+            self.assertTrue(result.provisional)
+            self.assertEqual(result.support_count, 0)
+            self.assertGreater(result.typical_score, 0)
+            self.assertEqual(result.confidence, 0)
+
+    def test_untrusted_cheap_copy_cannot_displace_reliable_evidence_or_lower_ranking(self):
+        a, b = self.score(), self.score(2)
+        bad = replace(a, homework_id=9, difficulty_score=0, confidence=0)
+        result = self.aggregate([bad, a, b])
+        self.assertFalse(result.provisional)
+        self.assertEqual(result.support_count, 2)
+        self.assertEqual(result.low_score, a.difficulty_score)
+        self.assertEqual(result.typical_score, b.difficulty_score)
+
+    def test_confidence_uses_feedback_strength_and_copies_do_not_inflate_it(self):
+        weak = self.aggregate([self.score(likes=4), self.score(2, likes=4)])
+        a, b = self.score(), self.score(2)
+        strong = self.aggregate([a, b])
+        self.assertGreater(strong.confidence, weak.confidence)
+        self.assertLess(strong.confidence, min(a.confidence, b.confidence))
+        copies = [replace(a, homework_id=i, uploader=f"copier-{i}") for i in range(10, 30)]
+        self.assertEqual(self.aggregate([a, b, *copies]).confidence, strong.confidence)
+
+    def test_unknown_author_cannot_supply_independent_support(self):
+        result = self.aggregate([self.score(uploader=""), self.score(2)])
+        self.assertTrue(result.provisional)
+
+    def test_author_identity_survives_nickname_changes(self):
+        a = replace(self.score(), uploader_id="user-1", uploader="原名")
+        b = replace(self.score(2), uploader_id="user-1", uploader="新名")
+        self.assertTrue(self.aggregate([a, b]).provisional)
+        self.assertFalse(self.aggregate([a, replace(b, uploader_id="user-2")]).provisional)
+
+    def test_undeployed_rare_member_does_not_inflate_known_cost_but_blocks_certainty(self):
+        base = self.score()
+        inflated = self.score(content={
+            "opers": [operator(), operator("B", elite=2, level=3, skill_level=10)],
+            "actions": [{"name": "A", "location": [1, 1]}],
+        })
+        self.assertEqual(inflated.training_cost_ap, base.training_cost_ap)
+        self.assertEqual(inflated.difficulty_score, base.difficulty_score)
+        self.assertEqual(inflated.unused_operators, ("B",))
+        self.assertGreater(inflated.solutions[0]["squad_cost_ap"], inflated.training_cost_ap)
+        self.assertFalse(inflated.complete)
+        self.assertIn("未部署成员的编队被动或冗余待核验", inflated.missing_fields)
+
+    def test_variable_conditions_are_not_mixed_or_called_easy(self):
+        for category, stage_id in (("危机合约", "s"), ("活动关卡", "act1bossrush_01"), ("集成战略", "s"), ("保全派驻", "s")):
+            with self.subTest(category=category, stage_id=stage_id):
+                self.stage = StageInfo(stage_id, "地图", category, "赛季", "代号")
+                rows = [self.score(index) for index in (1, 2)]
+                result = aggregate_stage_scores(rows, {stage_id: self.stage}, computed_at=1)[0]
+                self.assertTrue(result.variable_difficulty)
+                self.assertTrue(result.provisional)
+                self.assertEqual(result.support_count, 0)
+                self.assertEqual(result.typical_score, 0)
+
+    def test_combined_confidence_cannot_hide_a_weak_mode(self):
+        normal = self.aggregate([self.score(), self.score(2)])
+        challenge = replace(normal, mode="突袭", confidence=0, provisional=True)
+        combined = combine_stage_scores([normal, challenge])[0]
+        self.assertEqual(combined.confidence, 0)
+        self.assertTrue(combined.provisional)
 
     def test_chinese_actions_output_defaults_and_timing_clusters(self):
         a, gaps = execution_estimate(
@@ -408,6 +501,8 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(self.costs.version, CostCatalog(cost_payload()).version)
         with self.assertRaises(ValueError):
             self.aggregate([self.score(), replace(self.score(2), cost_version="other")])
+        with self.assertRaises(ValueError):
+            self.aggregate([self.score(), replace(self.score(2), scoring_version="old")])
 
 
 class ThresholdPersistenceTests(unittest.IsolatedAsyncioTestCase):
@@ -476,7 +571,7 @@ class ThresholdPersistenceTests(unittest.IsolatedAsyncioTestCase):
                 "2026-08-01",
                 f"author-{index}",
                 0,
-                0,
+                20,
                 0,
                 0,
                 0,
@@ -510,6 +605,10 @@ class ThresholdPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stored[0].selected_operators, ("A",))
         self.assertEqual(stored[0].solutions[0]["operators"], ("A",))
         self.assertIsInstance(stored[0].missing_fields, tuple)
+        self.assertIsInstance(stored[0].unused_operators, tuple)
+        self.assertGreater(stage_score.effective_support, 1)
+        self.assertGreater(stage_score.representative_confidence, 50)
+        self.assertIn("cost_components_ap", stored[0].solutions[0])
         snapshot = await self.db.start_sync()
         await self.db.replace_snapshot(
             snapshot, stored, [replace(stage_score, provisional=True)]
@@ -575,31 +674,18 @@ class ThresholdPersistenceTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-    async def test_map_extraction_is_explanatory(self):
+    async def test_map_extraction_counts_buildable_tiles_and_deployment_limit(self):
         def handler(request):
-            return httpx.Response(
-                200,
-                json={
-                    "options": {
-                        "characterLimit": 8,
-                        "initialCost": 10,
-                        "costIncreaseTime": 1,
-                    },
-                    "mapData": {
-                        "tiles": [
-                            {"buildableType": "NONE"},
-                            {"buildableType": "MELEE"},
-                        ],
-                        "map": [[0, 1, 1]],
-                    },
-                    "waves": [{}, {}],
+            return httpx.Response(200, json={
+                "options": {"characterLimit": 8, "initialCost": 10, "costIncreaseTime": 1},
+                "mapData": {
+                    "tiles": [{"buildableType": "NONE"}, {"buildableType": "MELEE"}],
+                    "map": [[0, 1, 1]],
                 },
-            )
+                "waves": [{}, {}],
+            })
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
-            result = await PrtsClient(Config(), http).fetch_map_context(
-                "s", cost_payload()
-            )
+            result = await PrtsClient(Config(), http).fetch_map_context("s", cost_payload())
         self.assertEqual(result["buildable_tiles"], 2)
         self.assertEqual(result["deployment_limit"], 8)
-        self.assertIn("不含突袭", result["scope"])

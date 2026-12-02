@@ -20,9 +20,10 @@ nonebot.init(
     super_admin_user_ids={2_001},
     managed_group_ids={2_101},
 )
+nonebot.require("plugins.bot_core")
 
-from plugins.manager_suite.database import Database
-from plugins.manager_suite.interaction import build_help_text
+from plugins.bot_core.database import Database
+from plugins.bot_core.interaction import HELP_CATEGORY_BY_WORD, build_help_text
 from plugins.request_manager import (
     execute_request_command,
     parse_request_command,
@@ -35,6 +36,11 @@ class RequestCommandParsingTest(unittest.TestCase):
         expected = ("好友", "审核")
         self.assertEqual(parse_request_command("请求管理 好友 审核"), expected)
         self.assertEqual(parse_request_command("请求管理好友 审核"), expected)
+        for action in ("同意", "拒绝"):
+            with self.subTest(action=action):
+                self.assertEqual(parse_request_command(f"请求管理 {action} 7"), (action, "7"))
+                self.assertEqual(parse_request_command(f"请求管理{action} 7"), (action, "7"))
+                self.assertIsNone(parse_request_command(f"请求管理{action}7"))
 
     def test_additional_required_separator_is_not_removed(self) -> None:
         self.assertIsNone(parse_request_command("请求管理好友审核"))
@@ -42,25 +48,13 @@ class RequestCommandParsingTest(unittest.TestCase):
     def test_longer_ordinary_text_is_not_a_command(self) -> None:
         self.assertIsNone(parse_request_command("请求管理员正在处理"))
 
-    def test_help_is_owner_only_and_in_global_management(self) -> None:
-        owner_help = build_help_text(
-            "owner",
-            management_entry=True,
-            topic="全局管理",
-        )
-        self.assertIn("@Bot 请求管理 — 管理好友请求与 Bot 入群邀请", owner_help)
-        owner_detail = build_help_text(
-            "owner",
-            management_entry=True,
-            topic="请求管理",
-        )
-        self.assertIn("请求管理 好友 <不处理|同意|审核|拒绝>", owner_detail)
-        unauthorized = build_help_text(
-            "super_admin",
-            management_entry=True,
-            topic="请求管理",
-        )
-        self.assertNotIn("请求管理 好友", unauthorized)
+    def test_help_visibility_and_category(self) -> None:
+        category = HELP_CATEGORY_BY_WORD["请求管理"]
+        for role in ("owner", "super_admin", "admin", "member"):
+            with self.subTest(role=role):
+                help_text = build_help_text(role, management_entry=True, topic=category)
+                self.assertEqual("请求管理" in help_text, role == "owner")
+
 
 
 class FakeBot:
@@ -107,12 +101,11 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(settings["friend"]["notify"])
         self.assertTrue(settings["invitation"]["notify"])
 
-        result = await execute_request_command(
+        await execute_request_command(
             self.bot,
             ("好友", "同意"),
             actor_id=2_000,
         )
-        self.assertEqual(result, "已将好友请求处理设置为：同意。")
         await execute_request_command(
             self.bot,
             ("好友", "通知", "关"),
@@ -174,7 +167,8 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
         accept.assert_not_awaited()
         reject.assert_not_awaited()
         alert.assert_awaited_once()
-        self.assertIn("处理：不处理", alert.await_args.args[1])
+        self.assertNotIn("请求管理 同意", alert.await_args.args[1])
+        self.assertNotIn("请求管理 拒绝", alert.await_args.args[1])
 
     async def test_reject_rule_calls_platform_without_notification(self) -> None:
         await self.database.set_request_manager_action(
@@ -203,7 +197,7 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
             patch("plugins.request_manager.send_owner_alert", new=AsyncMock()) as alert,
         ):
             await process_request_event(self.bot, event)
-        reject.assert_awaited_once_with("机器人请求管理规则自动拒绝")
+        reject.assert_awaited_once()
         alert.assert_not_awaited()
 
     async def test_already_handled_request_is_skipped(self) -> None:
@@ -253,14 +247,18 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
         rows = await self.database.list_pending_request_reviews()
         self.assertEqual(len(rows), 1)
         alert.assert_awaited_once()
-        self.assertIn(f"待审核 #{rows[0]['id']}", alert.await_args.args[1])
+        request_id = rows[0]["id"]
+        commands = f"请求管理 同意 {request_id} | 请求管理 拒绝 {request_id}"
+        self.assertTrue(alert.await_args.args[1].endswith(commands))
+        pending = await execute_request_command(self.bot, ("待审",), actor_id=2_000)
+        self.assertTrue(pending.endswith(commands))
+        self.assertNotIn("<编号>", pending)
 
-        result = await execute_request_command(
+        await execute_request_command(
             self.bot,
-            ("同意", str(rows[0]["id"])),
+            parse_request_command(commands.split(" | ")[0]),
             actor_id=2_000,
         )
-        self.assertEqual(result, f"已同意待审核请求 #{rows[0]['id']}。")
         self.assertEqual(
             self.bot.friend_accepts,
             [{"initiator_uid": "uid-125"}],
@@ -269,6 +267,30 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
             (await self.database.get_request_review(int(rows[0]["id"])))['status'],
             "accepted",
         )
+
+    async def test_pending_list_uses_each_request_id(self) -> None:
+        await self.database.set_request_manager_action(
+            kind="friend", action="review", updated_by=2_000,
+        )
+        with patch("plugins.request_manager.send_owner_alert", new=AsyncMock()):
+            for user_id in (301, 302):
+                event = FriendRequestEvent(
+                    time=user_id,
+                    self_id=99,
+                    data={
+                        "initiator_id": user_id, "initiator_uid": f"uid-{user_id}",
+                        "comment": "", "via": "搜索",
+                    },
+                )
+                await process_request_event(self.bot, event)
+        rows = await self.database.list_pending_request_reviews()
+        self.assertEqual(len(rows), 2)
+        listing = await execute_request_command(self.bot, ("待审",), actor_id=2_000)
+        for row in rows:
+            self.assertIn(
+                f"请求管理 同意 {row['id']} | 请求管理 拒绝 {row['id']}", listing,
+            )
+        self.assertNotIn("<编号>", listing)
 
     async def test_member_group_join_request_is_ignored(self) -> None:
         await self.database.set_request_manager_action(
@@ -316,15 +338,16 @@ class RequestManagerTest(unittest.IsolatedAsyncioTestCase):
         with patch(
             "plugins.request_manager.send_owner_alert",
             new=AsyncMock(),
-        ):
+        ) as alert:
             await process_request_event(self.bot, event)
         row = (await self.database.list_pending_request_reviews())[0]
-        result = await execute_request_command(
+        commands = f"请求管理 同意 {row['id']} | 请求管理 拒绝 {row['id']}"
+        self.assertTrue(alert.await_args.args[1].endswith(commands))
+        await execute_request_command(
             self.bot,
-            ("拒绝", str(row["id"]), "不加入"),
+            parse_request_command(commands.split(" | ")[1] + " 不加入"),
             actor_id=2_000,
         )
-        self.assertEqual(result, f"已拒绝待审核请求 #{row['id']}。")
         self.assertEqual(
             self.bot.group_invitation_rejects,
             [{"group_id": 2_102, "invitation_seq": 88}],

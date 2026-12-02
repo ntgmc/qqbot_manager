@@ -13,10 +13,11 @@ from nonebot.adapters.milky.event import (
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 
-from plugins.manager_suite.database import plugin_config as manager_config
-from plugins.manager_suite.permissions import permissions
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.response_blocks import response_blocks
+from plugins.bot_core.database import plugin_config as manager_config
+from plugins.bot_core.messages import render_text_panel
+from plugins.bot_core.permissions import permissions
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
 
 from .models import OperatorScore, StageScore, SyncStatus
 from .runtime import get_service, plugin_config
@@ -190,31 +191,51 @@ prts_commands = on_message(
 
 
 def _format_stage(score: StageScore) -> str:
+    if score.variable_difficulty:
+        return (
+            f"{score.mode}：可变难度，暂不提供统一分数或排行\n"
+            f"作业 {score.sample_count}｜详情 {score.enriched_count}/{score.sample_count}\n"
+            "挑战条件待补充：赛季、词条组合、任务目标。"
+        )
     title = (
-        f"{score.mode}：门槛暂定，未进入正式排行"
+        f"{score.mode}：难度暂定"
         if score.provisional else
-        f"{score.mode}：通关门槛 {score.typical_score:.1f} "
+        f"{score.mode}：难度 {score.typical_score:.1f} "
         f"{difficulty_label(score.typical_score)}（P{score.typical_percentile:.0f}）"
     )
-    low_label = "已知条件下界" if score.low_score_fallback else "最低已观察门槛"
+    low_label = "暂定低配分" if score.low_score_fallback else "低配难度"
     cost_label = "已知养成成本" if score.missing_fields else "养成成本"
     lines = [
         title, f"{low_label}：{score.low_score:.1f}",
-        f"独立支持：{score.support_count}｜作业 {score.sample_count}｜详情 {score.enriched_count}/{score.sample_count}",
+        f"作业 {score.sample_count}｜参考作业 {score.support_count}｜详情 {score.enriched_count}/{score.sample_count}",
+        f"数据参考度 {score.confidence:.1f}/100",
         f"代表作业：{score.representative_homework_id}｜{cost_label} {score.training_cost_ap:.0f} 等效理智",
         f"代表解法：养成 {score.training_score:.1f}｜获取 {score.rarity_score:.1f}｜操作 {score.execution_score:.1f}",
         f"数据覆盖：养成要求 {score.training_coverage * 100:.0f}%｜持有率 {score.availability_coverage * 100:.0f}%",
     ]
+    if score.cost_components_ap:
+        parts = score.cost_components_ap
+        lines.append(
+            f"成本分项（等效理智）：升级 {parts.get('leveling', 0):.0f}｜"
+            f"晋升 {parts.get('promotion', 0):.0f}｜技能 {parts.get('skill', 0):.0f}｜"
+            f"模组 {parts.get('module', 0):.0f}"
+        )
+    if score.unused_operators:
+        lines.append(
+            "未部署成员：" + "、".join(score.unused_operators)
+            + f"｜已知全编队成本 {score.squad_cost_ap:.0f} 等效理智；编队被动待确认"
+        )
     if score.missing_fields:
         lines.append("待确认：" + "、".join(score.missing_fields))
+    if score.support_count < 2:
+        lines.append("参考作业不足，以上结果为暂定。")
     if score.map_context:
         context = score.map_context
         lines.append(
             f"底图：部署上限 {context.get('deployment_limit', '未知')}｜"
             f"初始费用 {context.get('initial_cost', '未知')}｜可部署格 {context.get('buildable_tiles', '未知')}｜"
-            f"波次 {context.get('waves', '未知')}（不含突袭额外规则，不计分）"
+            f"波次 {context.get('waves', '未知')}"
         )
-    lines.append(f"模型：{score.scoring_version}｜成本版本：{score.cost_version or '未取得'}")
     return "\n".join(lines)
 
 
@@ -247,7 +268,7 @@ def _format_status(status: SyncStatus) -> str:
             status.last_status or "未初始化",
         )
     lines = [
-        "【PRTS 作业数据状态】",
+        "📊 【PRTS 作业数据状态】",
         f"状态：{state}",
         f"最近开始：{_format_timestamp(status.last_started_at)}",
         f"最近完成：{_format_timestamp(status.last_finished_at)}",
@@ -313,12 +334,12 @@ async def _handle_stage_query(command: str) -> str:
         mode = tokens.pop()
     query = " ".join(tokens).strip()
     if not query:
-        return "提供关卡代号或名称。"
+        return "请填写关卡代号或名称。"
     try:
         rows = await service.get_stage_scores(query, mode)
     except Exception:
         logger.exception("PRTS 关卡查询失败：query={!r};mode={!r}", query, mode)
-        return "关卡查询暂时失败。稍后再试。"
+        return "暂时无法查询关卡，请稍后再试。"
     if not rows:
         return f"没有找到关卡或该模式暂无可评分作业：{query}"
     stage_ids = {row.stage_id for row in rows}
@@ -326,7 +347,7 @@ async def _handle_stage_query(command: str) -> str:
         candidates: dict[str, StageScore] = {}
         for row in rows:
             candidates.setdefault(row.stage_id, row)
-        lines = ["匹配到多个关卡。改用关卡代号："]
+        lines = ["找到多个匹配的关卡，请改用关卡代号："]
         for row in list(candidates.values())[:5]:
             lines.append(
                 f"- {_format_stage_identity(row)}"
@@ -335,7 +356,7 @@ async def _handle_stage_query(command: str) -> str:
         return "\n".join(lines)
     first = rows[0]
     heading = (
-        f"【PRTS 关卡难度】{_format_stage_identity(first)}\n"
+        f"📊 【PRTS 关卡难度】{_format_stage_identity(first)}\n"
         f"分类：{first.cat_one}/{first.cat_two}"
     )
     try:
@@ -366,7 +387,7 @@ async def _handle_stage_query(command: str) -> str:
             if not operator.low_sample
         ]
         if relation_lines:
-            operator_lines.append("出场关联（仅统计关联）：" + "｜".join(relation_lines))
+            operator_lines.append("出场关联：" + "｜".join(relation_lines))
     sections = [heading]
     if operator_lines:
         sections.append("\n".join(operator_lines))
@@ -387,10 +408,10 @@ async def _handle_ranking(command: str, *, low: bool) -> str:
         page=page,
     )
     if not result.items:
-        return "当前筛选条件没有可用的关卡难度数据。"
-    title = "最低已观察门槛排行" if low else "通关门槛排行"
+        return "没有符合筛选条件的关卡难度数据。"
+    title = "低配排行" if low else "难度排行"
     lines = [
-        f"【PRTS {title}】{mode}"
+        f"🏆 【PRTS {title}】{mode}"
         + (f"｜{category}" if category else ""),
     ]
     offset = (result.page - 1) * 10
@@ -398,11 +419,10 @@ async def _handle_ranking(command: str, *, low: bool) -> str:
         value = row.low_score if low else row.typical_score
         lines.append(
             f"{index}. {_format_stage_identity(row)}｜{value:.1f} "
-            f"{difficulty_label(value)}｜置信 {row.confidence:.0f}"
+            f"{difficulty_label(value)}｜参考度 {row.confidence:.0f}"
         )
     lines.append(
         f"第 {result.page}/{result.page_count} 页，共 {result.total} 个关卡"
-        "｜按置信度校正排序"
     )
     return "\n".join(lines)
 
@@ -446,10 +466,10 @@ async def _handle_operator_ranking(command: str) -> str:
         )
         return "干员统计暂不可用。先刷新作业数据，再重试查询。"
     if not result.items:
-        return "当前筛选条件没有可用的干员统计数据。"
+        return "没有符合筛选条件的干员统计数据。"
     title = "干员关联排行" if metric == "relation" else "干员出场排行"
     lines = [
-        f"【PRTS {title}】{mode}" + (f"｜{category}" if category else ""),
+        f"🏆 【PRTS {title}】{mode}" + (f"｜{category}" if category else ""),
     ]
     offset = (result.page - 1) * 10
     for index, row in enumerate(result.items, start=offset + 1):
@@ -462,24 +482,17 @@ async def _handle_operator_ranking(command: str) -> str:
             )
             lines.append(
                 f"{index}. {row.operator_name}｜难度差 {value}"
-                f"｜出场 {row.appearance_rate:.1f}%｜置信 {row.confidence:.0f}"
+                f"｜出场 {row.appearance_rate:.1f}%｜参考度 {row.confidence:.0f}"
                 f"{unknown}"
             )
         else:
             lines.append(
                 f"{index}. {row.operator_name}｜出场 {row.appearance_rate:.1f}%"
                 f"｜固定 {row.fixed_rate:.1f}%｜关联 {row.difficulty_delta:+.1f}"
-                f"｜置信 {row.confidence:.0f}{unknown}"
+                f"｜参考度 {row.confidence:.0f}{unknown}"
             )
-    correlation = (
-        "样本不足"
-        if result.overall_correlation is None
-        else f"{result.overall_correlation:+.2f}"
-    )
     lines.append(
         f"第 {result.page}/{result.page_count} 页，共 {result.total} 名干员"
-        f"｜出场率-平均难度 Spearman {correlation}"
-        + ("｜按置信度收缩排序" if metric == "relation" else "")
     )
     return "\n".join(lines)
 
@@ -516,18 +529,13 @@ async def _handle_operator_query(command: str) -> str:
     if not rows:
         return f"没有找到干员统计数据：{name}"
     if len(rows) > 1:
-        return "匹配到多个干员。改用更完整的名称：\n" + "\n".join(
+        return "找到多个匹配的干员，请填写更完整的名称：\n" + "\n".join(
             f"- {row.operator_name}" for row in rows[:5]
         )
     row = rows[0]
     relation = "样本不足"
     if not row.low_sample:
-        relation = (
-            f"{row.difficulty_delta:+.1f}"
-            f"（r={row.difficulty_correlation:+.2f}）"
-            if row.difficulty_correlation is not None
-            else f"{row.difficulty_delta:+.1f}（无明显相关）"
-        )
+        relation = f"{row.difficulty_delta:+.1f}"
     unknown = "｜元数据缺失" if row.metadata_coverage < 1 else ""
     training = (
         f"{row.training_score:.1f}（标注 {row.training_coverage * 100:.0f}%）"
@@ -536,17 +544,16 @@ async def _handle_operator_query(command: str) -> str:
     )
     return "\n".join(
         [
-            f"【PRTS 干员统计】{row.operator_name}｜{mode}",
+            f"📊 【PRTS 干员统计】{row.operator_name}｜{mode}",
             f"出场率：{row.appearance_rate:.1f}%｜固定必选率：{row.fixed_rate:.1f}%｜"
             f"替代候选率：{max(0.0, row.appearance_rate - row.fixed_rate):.1f}%",
             f"难度：含 {row.with_difficulty:.1f}｜不含 {row.without_difficulty:.1f}｜"
             f"难度差 {relation}",
             f"样本：加权作业 {row.weighted_homework_count:.1f}｜关卡 {row.stage_count}｜"
-            f"置信 {row.confidence:.1f}｜完整度 {row.data_quality:.2f}{unknown}",
+            f"参考度 {row.confidence:.1f}｜完整度 {row.data_quality:.2f}{unknown}",
             f"平均门槛：获取 {row.rarity_score:.1f}"
             f"（覆盖 {row.availability_coverage * 100:.0f}%）｜培养 {training}｜"
             f"操作 {row.execution_score:.1f}",
-            "以上仅表示统计关联，不代表因果关系。",
         ]
     )
 
@@ -563,19 +570,18 @@ async def _handle_event_ranking(command: str) -> str:
     result = await service.rank_events(page=page)
     if not result.items:
         return "当前没有可用的活动关卡难度数据。"
-    lines = ["【PRTS 活动难度排行】"]
+    lines = ["🏆 【PRTS 活动难度排行】"]
     offset = (result.page - 1) * 10
     for index, event in enumerate(result.items, start=offset + 1):
         note = "｜关卡不足" if event.insufficient_stages else ""
         lines.append(
-            f"{index}. {event.event_name}｜门槛 {event.typical_score:.1f} "
+            f"{index}. {event.event_name}｜难度 {event.typical_score:.1f} "
             f"{difficulty_label(event.typical_score)}｜低配 {event.low_score:.1f}｜"
-            f"置信 {event.confidence:.0f}｜关卡 {event.stage_count}｜"
+            f"参考度 {event.confidence:.0f}｜关卡 {event.stage_count}｜"
             f"含突袭 {event.challenge_stage_count}{note}"
         )
     lines.append(
         f"第 {result.page}/{result.page_count} 页，共 {result.total} 个活动"
-        "｜按正式关卡的综合门槛取平均"
     )
     return "\n".join(lines)
 
@@ -588,23 +594,37 @@ async def handle_prts_command(
 ) -> None:
     command = str(state["prts_command"])
     if command.startswith("关卡难度"):
-        await prts_commands.finish(await _handle_stage_query(command))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_stage_query(command))
+        )
     if command.startswith("活动难度排行"):
-        await prts_commands.finish(await _handle_event_ranking(command))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_event_ranking(command))
+        )
     if command.startswith("难度排行"):
-        await prts_commands.finish(await _handle_ranking(command, low=False))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_ranking(command, low=False))
+        )
     if command.startswith("低配排行"):
-        await prts_commands.finish(await _handle_ranking(command, low=True))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_ranking(command, low=True))
+        )
     if command.startswith("干员排行"):
-        await prts_commands.finish(await _handle_operator_ranking(command))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_operator_ranking(command))
+        )
     if command.startswith("干员统计"):
-        await prts_commands.finish(await _handle_operator_query(command))
+        await prts_commands.finish(
+            await render_text_panel(await _handle_operator_query(command))
+        )
 
     service = get_service()
     if command == "作业数据状态":
         if service is None:
             await prts_commands.finish("PRTS 难度服务仍在启动。稍后再试。")
-        await prts_commands.finish(_format_status(await service.get_sync_status()))
+        await prts_commands.finish(
+            await render_text_panel(_format_status(await service.get_sync_status()))
+        )
 
     if command == "刷新作业数据":
         actor_id = int(event.get_user_id())

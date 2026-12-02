@@ -27,16 +27,31 @@ class PrtsClient:
                 )
                 response.raise_for_status()
                 payload = response.json()
-                if not isinstance(payload, dict) or "error" in payload:
-                    raise ReminderSourceError("PRTS API 返回错误响应")
+                if not isinstance(payload, dict):
+                    raise ReminderSourceError("PRTS API 返回非对象响应")
+                if "error" in payload:
+                    api_error = payload["error"]
+                    code = api_error.get("code") if isinstance(api_error, dict) else None
+                    raise ReminderSourceError(
+                        f"PRTS API 返回错误响应：{code}" if code else "PRTS API 返回错误响应"
+                    )
                 return payload
             except (httpx.HTTPError, ValueError, ReminderSourceError) as error:
                 last_error = error
                 if attempt < self.config.arknights_reminder_request_retries:
-                    await asyncio.sleep(2**attempt)
-        raise ReminderSourceError(
-            f"PRTS API 请求失败：{type(last_error).__name__}"
-        ) from last_error
+                    delay = 2**attempt
+                    if isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 503:
+                        retry_after = error.response.headers.get("Retry-After", "")
+                        if retry_after.isdecimal():
+                            delay = max(delay, min(int(retry_after), 60))
+                    await asyncio.sleep(delay)
+        if isinstance(last_error, httpx.HTTPStatusError):
+            reason = f"HTTP {last_error.response.status_code}"
+        elif isinstance(last_error, ReminderSourceError):
+            reason = str(last_error)
+        else:
+            reason = type(last_error).__name__
+        raise ReminderSourceError(f"PRTS API 请求失败：{reason}") from last_error
 
     async def fetch_activities(self) -> dict[str, Any]:
         query = (

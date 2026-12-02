@@ -169,6 +169,7 @@ class PrtsClient:
             content=content,
             content_json=content_json,
             summary_hash=hashlib.sha256(content_json.encode("utf-8")).hexdigest(),
+            uploader_id=str(row.get("uploader_id") or "").strip(),
         )
 
     async def fetch_detail(self, homework_id: int) -> dict[str, Any]:

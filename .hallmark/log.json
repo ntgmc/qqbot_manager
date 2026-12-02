@@ -1,5 +1,38 @@
 [
   {
+    "date": "2026-10-03",
+    "scope": "public documentation",
+    "macrostructure": "Long Document",
+    "theme": "Coral",
+    "theme_axes": "warm-light / roman-sans / warm-coral",
+    "enrichment": "none",
+    "nav": "N3",
+    "footer": "Ft3",
+    "brief": "QQ Bot public documentation: grouped side navigation, reading column and current document outline",
+    "brand_reference": "frontend/tokens.css; preserve current website style at user request",
+    "self_critique": {
+      "philosophy": 4,
+      "hierarchy": 5,
+      "execution": 4,
+      "specificity": 5,
+      "restraint": 5,
+      "variety": 5
+    },
+    "validation": {
+      "viewports": [320, 375, 414, 768, 1024, 1280, 1440],
+      "themes": ["light", "dark"],
+      "contrast": "Browser canvas WCAG ratios: text >=4.5, focus and control boundaries >=3",
+      "interactions": "Reading anchors, responsive contents, persisted/system themes, clipboard success/failure, keyboard skip link, command filters, no-JavaScript reading and public-only requests",
+      "review": "Applicable Hallmark gates reviewed against source and browser screenshots; no blanket 58/58 claim",
+      "scope_notes": [
+        "Keep the current website Coral brand rather than rotate themes across pages",
+        "Local display/body fonts and technical monospace retained without webfont requests",
+        "Native command disclosure content may wrap; primary navigation and control labels stay on one line",
+        "Tables scroll locally on mobile while the page stays within the viewport"
+      ]
+    }
+  },
+  {
     "date": "2026-08-29",
     "macrostructure": "Workbench",
     "theme": "Cobalt",

@@ -1,15 +1,16 @@
 {
-  "date": "2026-08-29",
-  "framework": "aiohttp with inline HTML, CSS, and JavaScript",
-  "font_stack": "Local system fonts; no external font requests",
-  "palette": "Existing HSL light and dark tokens in plugins/manager_suite/web_admin.py",
-  "motion": "Native CSS only; no motion library",
-  "spacing": "No shared spacing scale before this run",
+  "date": "2026-10-03",
+  "scope": "public documentation",
+  "framework": "aiohttp-rendered HTML, CSS and JavaScript; React/Tailwind/Vite admin is the visual reference",
+  "font_stack": "Aptos Display / Aptos with Chinese system fallbacks; Cascadia Code for code (frontend/tokens.css:35)",
+  "palette": "Coral warm gray, charcoal and coral accent; light/dark OKLCH tokens (frontend/tokens.css:8)",
+  "motion": "No motion dependencies (frontend/package.json:18); no reveals or scroll animation",
+  "spacing": "Existing named four-point spacing scale (frontend/tokens.css:47)",
   "preserved": [
-    "aiohttp delivery",
-    "one-time link exchange",
-    "HttpOnly session cookie",
-    "existing admin APIs",
-    "light and dark theme support"
+    "Current website palette, fonts, control sizes and theme preference",
+    "Public /docs and /docs/raw routes with no authentication dependency",
+    "Guide, command inventory, plugin manuals and existing anchors",
+    "Anonymous and no-JavaScript reading",
+    "Existing admin route and component ownership"
   ]
 }

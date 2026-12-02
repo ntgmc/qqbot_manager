@@ -6,7 +6,7 @@ from typing import Any
 
 MODE_NORMAL = 1
 MODE_CHALLENGE = 2
-SCORING_VERSION = "threshold-v2"
+SCORING_VERSION = "evidence-v3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +58,7 @@ class HomeworkSummary:
     content: dict[str, Any]
     content_json: str
     summary_hash: str
+    uploader_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +113,9 @@ class HomeworkScore:
     missing_fields: tuple[str, ...] = ()
     selected_operators: tuple[str, ...] = ()
     solutions: tuple[dict[str, Any], ...] = ()
+    unused_operators: tuple[str, ...] = ()
+    variable_difficulty: bool = False
+    uploader_id: str = ""
 
     @property
     def aggregation_weight(self) -> float:
@@ -153,6 +157,12 @@ class StageScore:
     threshold_upper: float = 100.0
     missing_fields: tuple[str, ...] = ()
     map_context: dict[str, Any] = field(default_factory=dict)
+    variable_difficulty: bool = False
+    effective_support: float = 0.0
+    representative_confidence: float = 0.0
+    cost_components_ap: dict[str, float] = field(default_factory=dict)
+    unused_operators: tuple[str, ...] = ()
+    squad_cost_ap: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

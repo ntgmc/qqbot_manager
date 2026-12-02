@@ -28,7 +28,9 @@
 
 ## Plugin Versioning
 
-- The root `project.version` in `pyproject.toml` is the collection version. Each first-party plugin has its own version in `PLUGIN_VERSIONS` in `plugins/versions.py`.
+- The root `project.version` in `pyproject.toml` is the collection version; keep its project entry in `uv.lock` synchronized. Each first-party plugin has its own version in `PLUGIN_VERSIONS` in `plugins/versions.py`.
+- `bot_core` owns `plugins/bot_core/`, the platform-neutral `framework/`, and the shared Web frontend in `frontend/`. Update the `bot_core` version for code or behavior changes in these locations. Shared infrastructure and Web changes alone do not require a `manager_suite` version bump; update business plugin versions only when their own code or behavior changes.
+- Business plugins must declare `require("plugins.bot_core")` before importing shared modules. Keep `bot_core` out of group-level plugin switches. Shared modules must not import business plugins eagerly; import business handlers only at integration call sites.
 - Every change to plugin code or behavior must update the affected plugin version and the collection version in the same change. Changes affecting multiple plugins must update every affected plugin. Documentation-only and test-only changes do not require a version bump.
 - Choose the version increment based on the highest-impact change included:
   - Increment the major version for incompatible API changes, major architectural changes, or removed functionality, for example `1.0.0` -> `2.0.0`.

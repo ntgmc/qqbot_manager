@@ -9,7 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from nonebot import logger, on_message
-from nonebot.adapters.milky import Bot
+from nonebot.adapters.milky import Bot, Message
 from nonebot.adapters.milky.event import (
     FriendMessageEvent,
     GroupMessageEvent,
@@ -18,19 +18,24 @@ from nonebot.adapters.milky.event import (
 from nonebot.rule import Rule
 from nonebot.typing import T_State
 
-from plugins.manager_suite.database import plugin_config as manager_config
-from plugins.manager_suite.permissions import permissions
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.response_blocks import response_blocks
-from plugins.manager_suite.utils import build_group_user_reply, parse_datetime
+from plugins.bot_core.database import plugin_config as manager_config
+from plugins.bot_core.messages import render_text_panel
+from plugins.bot_core.permissions import permissions
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import build_group_user_reply, parse_datetime
 
 from .models import CATEGORIES, DEFAULT_LEAD_SECONDS, LEAD_LABELS, LEAD_PRESETS
 from .runtime import get_service, plugin_config
+from .today import TodayOverview, build_today_overview
+from .today_renderer import render_today_message
 
 
 COMMANDS = ("提醒管理", "提醒")
 COMPACT_ARGUMENT_PREFIXES = {
     "提醒管理": (
+        "暂停拉取",
+        "继续拉取",
         "候选",
         "发布",
         "驳回",
@@ -110,6 +115,8 @@ def _mentions_bot(bot: Bot, event: GroupMessageEvent) -> bool:
 
 def _recognized_command(text: str) -> str | None:
     normalized = re.sub(r"\s+", " ", text).strip()
+    if normalized == "今日方舟":
+        return normalized
     for command in COMMANDS:
         if normalized == command or normalized.startswith(f"{command} "):
             return normalized
@@ -124,6 +131,13 @@ def _recognized_command(text: str) -> str | None:
         )
         if prefix is None:
             continue
+        if prefix in {"暂停拉取", "继续拉取"}:
+            suffix = remainder[len(prefix) :]
+            if suffix and (
+                not suffix.startswith(" ")
+                or suffix.strip() not in {"PRTS", "prts", "官网", "全部"}
+            ):
+                return None
         if command == "提醒" and prefix in {"订阅", "取消订阅"}:
             compact_value = remainder[len(prefix) :]
             if compact_value and not compact_value.startswith(
@@ -176,7 +190,7 @@ reminder_commands = on_message(
 )
 
 
-async def _finish(bot: Bot, event: MessageEvent, message: str) -> None:
+async def _finish(bot: Bot, event: MessageEvent, message: str | Message) -> None:
     if isinstance(event, GroupMessageEvent):
         await reminder_commands.finish(
             build_group_user_reply(int(event.get_user_id()), message)
@@ -257,12 +271,27 @@ def _format_deadline(value: int) -> str:
 
 async def _handle_member_command(
     bot: Bot, event: GroupMessageEvent, command: str
-) -> str:
+) -> str | TodayOverview:
     service = get_service()
     if service is None:
         return "提醒服务仍在启动。稍后再试。"
     group_id = int(event.data.peer_id)
     user_id = int(event.get_user_id())
+    if command == "今日方舟":
+        now = int(time.time())
+        events = await service.database.list_events(
+            group_id=group_id, now=now, limit=None
+        )
+        return build_today_overview(
+            events,
+            now=now,
+            timezone_name=plugin_config.timezone,
+            enabled_plugins={
+                plugin
+                for plugin in ("prts_difficulty", "maa_download")
+                if plugin_settings.is_enabled(plugin, group_id)
+            },
+        )
     arguments = command[len("提醒") :].strip()
     if not arguments or arguments == "帮助":
         return "发送“帮助 提醒”查看提醒命令。"
@@ -288,8 +317,8 @@ async def _handle_member_command(
             offset=(page - 1) * PAGE_SIZE,
         )
         if not events:
-            return "当前没有符合条件的未截止事项。"
-        lines = [f"【截止事项｜第 {page} 页】"]
+            return "没有符合条件的未截止事项。"
+        lines = [f"📅 【截止事项｜第 {page} 页】"]
         for item in events:
             lines.append(
                 f"#{item.id}｜{item.category}｜{item.title}\n"
@@ -298,10 +327,7 @@ async def _handle_member_command(
         lines.append("发送“提醒 订阅 <分类...|全部> [档位...]”持续订阅同类事项。")
         return "\n".join(lines)
     if arguments == "订阅事项" or arguments.startswith("订阅事项 "):
-        return (
-            "已不支持单次事项订阅。改用“提醒 订阅 <分类...|全部> [档位...]”；"
-            "订阅后会持续提醒同类事项，直到发送“提醒 取消订阅 <分类...|全部>”。"
-        )
+        return "请按分类订阅，例如“提醒 订阅 寻访 3天 1天”。用“提醒 我的”查看订阅。"
     subscribe_arguments = _operation_arguments(arguments, "订阅")
     if subscribe_arguments is not None:
         parts = subscribe_arguments.split()
@@ -322,7 +348,7 @@ async def _handle_member_command(
             await service.subscribe_category(group_id, user_id, category, leads)
         return (
             f"已订阅{_format_category_selection(categories)}："
-            f"{_format_leads(leads)}。"
+            f"{_format_leads(leads)}。提醒按大致提前时间安排，避开 22:00–09:00。"
         )
     unsubscribe_arguments = _operation_arguments(arguments, "取消订阅")
     if unsubscribe_arguments is not None:
@@ -332,9 +358,9 @@ async def _handle_member_command(
             if await service.unsubscribe_category(group_id, user_id, category):
                 removed.append(category)
         if len(categories) == 1:
-            return "已取消分类订阅。" if removed else "你尚未订阅该分类。"
+            return "已取消分类订阅。" if removed else "你还没有订阅该分类。"
         if not removed:
-            return "这些分类均未订阅。"
+            return "你还没有订阅这些分类。"
         if len(removed) == len(categories):
             return f"已取消{_format_category_selection(categories)}订阅。"
         return (
@@ -342,25 +368,25 @@ async def _handle_member_command(
             f"另有 {len(categories) - len(removed)} 个分类原本未订阅。"
         )
     if arguments == "订阅分类" or arguments.startswith("订阅分类 "):
-        return "命令已更名。改用“提醒 订阅 <分类...|全部> [档位...]”。"
+        return "订阅请用“提醒 订阅 <分类...|全部> [提前时间...]”。"
     if arguments == "取消分类" or arguments.startswith("取消分类 "):
-        return "命令已更名。改用“提醒 取消订阅 <分类...|全部>”。"
+        return "取消订阅请用“提醒 取消订阅 <分类...|全部>”。"
     if arguments == "忽略" or arguments.startswith("忽略 "):
-        return "已不支持忽略单个事项。需要停止提醒时，使用“提醒 取消订阅 <分类...|全部>”。"
+        return "停止某类提醒请用“提醒 取消订阅 <分类...|全部>”。"
     if arguments == "恢复" or arguments.startswith("恢复 "):
-        return "已不支持恢复单个事项。改用“提醒 订阅 <分类...|全部> [档位...]”。"
+        return "恢复某类提醒请用“提醒 订阅 <分类...|全部> [提前时间...]”。"
     if arguments == "我的":
         categories = await service.database.list_user_subscriptions(
             group_id, user_id
         )
         if not categories:
             return "当前没有提醒订阅。"
-        lines = ["【我的提醒】"]
+        lines = ["🔔 【我的提醒】", "提醒按大致提前时间安排，避开 22:00–09:00。"]
         for row in categories:
             leads = json.loads(str(row["lead_times_json"]))
             lines.append(f"分类｜{row['category']}｜{_format_leads(leads)}")
         return "\n".join(lines)
-    raise ValueError("提醒命令未识别；发送“帮助 提醒”查看用法")
+    raise ValueError("没有识别到提醒命令。发送“帮助 提醒”查看用法。")
 
 
 def _scope_id(event: MessageEvent) -> int:
@@ -376,7 +402,7 @@ async def _resolve_scope(value: str) -> int | None:
     else:
         group_id = (await permissions.alias_map()).get(value, 0)
     if not plugin_settings.is_enabled("arknights_reminders", group_id):
-        raise ValueError("范围必须是全部、启用群号或有效群别名")
+        raise ValueError("范围请填“全部”、已启用的群号或有效群别名")
     return group_id
 
 
@@ -420,7 +446,19 @@ async def _handle_admin_command(
     pending_actions.pop(key, None)
     if not arguments or arguments == "帮助":
         return "发送“帮助 提醒”查看提醒管理命令。"
+    for operation, paused in (("暂停拉取", True), ("继续拉取", False)):
+        if arguments == operation or arguments.startswith(operation + " "):
+            if actor_id != int(manager_config.owner_user_id):
+                return "只有 Bot 所有者可以设置来源的定时拉取。"
+            source = arguments[len(operation) :].strip() or "全部"
+            if source.casefold() == "prts":
+                source = "PRTS"
+            if source not in {"全部", "PRTS", "官网"}:
+                raise ValueError("拉取来源只能是全部、PRTS 或官网")
+            await service.set_refresh_paused(source, paused)
+            return f"已{'暂停' if paused else '继续'}{source}来源的定时拉取。"
     if arguments.startswith("候选"):
+        prefix = "" if isinstance(event, FriendMessageEvent) else "@Bot "
         value = arguments[len("候选") :].strip()
         if value.startswith("#"):
             candidate = await service.database.get_candidate(_parse_event_id(value))
@@ -429,10 +467,11 @@ async def _handle_admin_command(
             payload = json.loads(str(candidate["payload_json"]))
             observation = payload.get("observation", {})
             return (
-                f"【候选 #{candidate['id']}】{candidate['reason']}\n"
+                f"📝 【候选 #{candidate['id']}】{candidate['reason']}\n"
                 f"{observation.get('category', '')}｜{observation.get('title', '')}\n"
                 f"截止：{_format_deadline(int(observation.get('deadline_at', 0)))}\n"
-                f"原文：{observation.get('excerpt', '')}"
+                f"原文：{observation.get('excerpt', '')}\n"
+                f"{prefix}提醒管理 发布 {candidate['id']} | {prefix}提醒管理 驳回 {candidate['id']}"
             )
         page = _parse_page(value)
         rows = await service.database.list_candidates(
@@ -440,13 +479,15 @@ async def _handle_admin_command(
         )
         if not rows:
             return "当前没有待审候选。"
-        lines = [f"【提醒候选｜第 {page} 页】"]
+        lines = [f"📝 【提醒候选｜第 {page} 页】"]
         for row in rows:
             payload = json.loads(str(row["payload_json"]))
             observation = payload.get("observation", {})
             lines.append(
                 f"#{row['id']}｜{row['reason']}｜{observation.get('title', '')}｜"
-                f"{_format_deadline(int(observation.get('deadline_at', 0)))}"
+                f"{_format_deadline(int(observation.get('deadline_at', 0)))}\n"
+                f"{prefix}提醒管理 候选 #{row['id']} | "
+                f"{prefix}提醒管理 发布 {row['id']} | {prefix}提醒管理 驳回 {row['id']}"
             )
         return "\n".join(lines)
     if arguments.startswith("发布 "):
@@ -467,7 +508,7 @@ async def _handle_admin_command(
             raise ValueError("格式：提醒管理 新建 <模板> <时间> <范围> | <标题> | <内容>")
         left = parts[0].split()
         if len(left) < 4:
-            raise ValueError("新建事项必须包含模板、日期、时间和范围")
+            raise ValueError("请填写模板、日期、时间和范围")
         category = left[0]
         deadline_at = parse_datetime(" ".join(left[1:-1]), plugin_config.timezone)
         scope_group_id = await _resolve_scope(left[-1])
@@ -508,7 +549,7 @@ async def _handle_admin_command(
                 pending_actions[key] = PendingAdminAction(
                     "deadline", (event_id, int(value)), time.monotonic()
                 )
-                return "提前截止可能立即触发提醒；120 秒内发送“提醒管理 确认”。"
+                return "提前截止可能立即触发提醒。请在 120 秒内发送“提醒管理 确认”。"
         elif field == "scope_group_id":
             value = await _resolve_scope(raw_value)
         event_item = await service.modify_event(
@@ -530,13 +571,13 @@ async def _handle_admin_command(
         pending_actions[key] = PendingAdminAction(
             "delete", (event_id,), time.monotonic()
         )
-        return "删除后订阅和未发送投递会一并移除；120 秒内发送“提醒管理 确认”。"
+        return "删除事项时会一并移除订阅和未发送的提醒。请在 120 秒内发送“提醒管理 确认”。"
     if arguments.startswith("同步源 "):
         event_item = await service.sync_source(
             actor_id=actor_id,
             event_id=_parse_event_id(arguments[len("同步源 ") :]),
         )
-        return f"已恢复 #{event_item.id} 的自动源同步。"
+        return f"事项 #{event_item.id} 已恢复从来源自动同步。"
     if arguments.startswith("刷新"):
         source = arguments[len("刷新") :].strip() or "全部"
         if source not in {"全部", "PRTS", "prts", "官网"}:
@@ -548,20 +589,25 @@ async def _handle_admin_command(
     if arguments == "状态":
         status = service.status()
         lines = [
-            "【明日方舟提醒状态】",
+            "🔔 【明日方舟提醒状态】",
             f"刷新：{'运行中' if status['refresh_running'] else '空闲'}",
+            f"暂停拉取：{'、'.join(status['paused_sources']) or '无'}",
             f"目标群：{len(plugin_settings.group_ids('arknights_reminders'))}",
         ]
         last_sync = status["last_sync"]
         if not last_sync:
             lines.append("最近同步：暂无")
         for name, row in last_sync.items():
-            lines.append(
-                f"{name}：观测 {row['observations']}｜新增 {row['published']}｜"
-                f"候选 {row['candidates']}｜错误 {len(row['errors'])}"
-            )
+            details = [f"同步记录 {row['observations']}"]
+            if row['published']:
+                details.append(f"新增 {row['published']}")
+            if row['candidates']:
+                details.append(f"候选 {row['candidates']}")
+            if row['errors']:
+                details.append(f"错误 {len(row['errors'])}")
+            lines.append(f"{name}：" + "｜".join(details))
         return "\n".join(lines)
-    raise ValueError("提醒管理命令未识别；发送“帮助 提醒”查看用法")
+    raise ValueError("没有识别到提醒管理命令。发送“帮助 提醒”查看用法。")
 
 
 @reminder_commands.handle()
@@ -576,9 +622,13 @@ async def handle_reminder_command(
             result = await _handle_member_command(bot, event, command)
         else:
             return
+        if isinstance(result, TodayOverview):
+            result = await render_today_message(result)
+        else:
+            result = await render_text_panel(result)
     except ValueError as error:
         result = str(error)
     except Exception:
         logger.exception("明日方舟提醒命令执行失败：actor={}", event.get_user_id())
-        result = "提醒命令处理失败。联系维护者查看日志。"
+        result = "提醒命令处理失败，请联系维护者查看日志。"
     await _finish(bot, event, result)

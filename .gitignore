@@ -18,6 +18,11 @@ data/
 backups/
 *.bak
 
-# local deployment output
+# local deployment output and validation artifacts
 deploy-*.log
+/.cache/
 /graphify-out/
+
+# Web admin frontend
+frontend/node_modules/
+frontend/dist/

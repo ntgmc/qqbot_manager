@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo
 from nonebot import logger
 from nonebot.adapters.milky import Bot, Message, MessageSegment
 
+from plugins.bot_core.messages import render_text_panel
+
 from .catalog import CatalogError, OperatorCatalog, normalize_answer
 from .config import Config
 from .database import GuessDatabase
@@ -220,7 +222,7 @@ class GuessGameService:
             return f"未找到干员：{operator_text}。改用正式干员名查询。"
         builtin_aliases = self.catalog.builtin_aliases_for(operator)
         custom_aliases = self.catalog.custom_aliases_for(operator)
-        lines = [f"【{operator.name}的猜干员别名】"]
+        lines = [f"📝 【{operator.name}的猜干员别名】"]
         lines.append(
             "内置：" + ("、".join(builtin_aliases) if builtin_aliases else "无")
         )
@@ -365,8 +367,8 @@ class GuessGameService:
     async def set_member_start_enabled(self, group_id: int, enabled: bool) -> str:
         await self.database.set_member_start_enabled(group_id, enabled)
         if enabled:
-            return "已开启本群猜干员成员可开始模式；普通成员每 30 分钟可发起一次。"
-        return "已关闭本群猜干员成员可开始模式。"
+            return "已允许本群普通成员发起猜干员，每 30 分钟可发起一次。"
+        return "已禁止本群普通成员发起猜干员。"
 
     async def claim_member_start(self, group_id: int, started_at: int) -> str | None:
         enabled, remaining = await self.database.claim_member_start(
@@ -375,10 +377,10 @@ class GuessGameService:
             MEMBER_START_COOLDOWN_SECONDS,
         )
         if not enabled:
-            return "本群未开启猜干员成员可开始模式。由群管理开启后才能使用。"
+            return "本群暂未允许普通成员发起猜干员，请联系群管理开启。"
         if remaining:
             minutes = max(1, (remaining + 59) // 60)
-            return f"普通成员发起猜干员游戏的冷却尚未结束。{minutes} 分钟后再试。"
+            return f"普通成员开局还在冷却中，请在 {minutes} 分钟后再试。"
         return None
 
     async def begin_selection(self, group_id: int, starter_id: int) -> str:
@@ -391,13 +393,13 @@ class GuessGameService:
                 + self.config.operator_guess_selection_timeout_seconds,
             )
         return (
-            "选择难度：\n\n"
+            "🎮 选择难度：\n\n"
             "【初级】立绘猜干员\n"
             "【困难】困难立绘猜干员\n"
             "【极难】碎片拼图立绘猜干员\n"
             "【噩梦】错色、勾线或无轮廓配色立绘猜干员\n"
             "【中级】技能猜干员\n\n"
-            "回复【难度等级】开始。语音和档案暂未开放。"
+            "回复【难度等级】开始。"
         )
 
     async def cancel_pending(self, group_id: int) -> None:
@@ -700,7 +702,7 @@ class GuessGameService:
         except Exception:
             logger.exception("猜干员会话异常：group_id={}", session.group_id)
             with contextlib.suppress(Exception):
-                await self._finish_session(bot, session, "游戏发生异常，本局已安全结束。")
+                await self._finish_session(bot, session, "游戏发生异常，本局已结束。")
 
     def _player(self, session: GameSession, item: GameInput) -> PlayerScore:
         player = session.players.get(item.user_id)
@@ -762,7 +764,7 @@ class GuessGameService:
         self.catalog.rng.shuffle(others)
         options = others[:3] + [question.operator.name]
         self.catalog.rng.shuffle(options)
-        return "TA 是以下干员的其中一位：\n" + "、".join(options)
+        return "TA 是以下干员中的一位：\n" + "、".join(options)
 
     async def _apply_hint(
         self,
@@ -803,14 +805,14 @@ class GuessGameService:
                     description += "，色带分区更细，颜色位置更精确"
             return (
                 f"{item.nickname} 使用了提示，本题与结算倍率 -2%。\n"
-                f"噩梦立绘提示：{description}：",
+                f"噩梦立绘提示（{description}）：",
                 await asyncio.to_thread(nightmare.render),
                 True,
             )
         if session.mode == "portrait_extreme":
             jigsaw = question.media_state
             if not isinstance(jigsaw, JigsawPortrait) or not jigsaw.reveal():
-                return "极难立绘已经完全恢复了。", None, False
+                return "极难立绘的拼图已全部还原。", None, False
             session.round_penalty -= 2
             session.total_penalty -= 2
             return (
@@ -918,7 +920,7 @@ class GuessGameService:
                 session.completed_questions += 1
                 combo_prefix = f"{combo_text}" if combo_text else ""
                 prefix = (
-                    f"{item.nickname} 回答正确。{combo_prefix}"
+                    f"✅ {item.nickname} 回答正确。{combo_prefix}"
                     f"本局分数 +{round_score}，赛季积分 +{season_points}。"
                 )
                 return await self._advance_or_finish(bot, session, prefix)
@@ -942,7 +944,7 @@ class GuessGameService:
         feedback = hint_texts
         if wrong_count:
             feedback.append(
-                f"本批有 {wrong_count} 次答案不正确"
+                f"这批答案中有 {wrong_count} 次答错"
                 f"（{session.attempts}/{self.config.operator_guess_answer_limit}）。"
             )
         if feedback:
@@ -970,7 +972,7 @@ class GuessGameService:
         if not bands:
             return "本局无人得分。"
         labels = ("第一名", "第二名", "第三名")
-        lines = ["本局排行榜："]
+        lines = ["🏆 本局排行榜："]
         for label, band in zip(labels, bands[: len(labels)]):
             lines.append(label + "：")
             for player in band:
@@ -1037,7 +1039,7 @@ class GuessGameService:
             settlement_error = True
             logger.exception("猜干员积分结算失败：game_id={}", session.game_id)
         elapsed = max(0, round(time.monotonic() - session.started_at))
-        lines = [prefix, "", self._round_ranking_text(session)]
+        lines = [self._round_ranking_text(session)]
         lines.append(f"通关用时：{elapsed} 秒")
         lines.append(f"完成题数：{session.completed_questions}/{self.config.operator_guess_questions}")
         if session.completed_questions < self.config.operator_guess_finish_min:
@@ -1047,25 +1049,26 @@ class GuessGameService:
             )
         elif players:
             lines.append(f"结算倍率：{max(50, 100 + session.total_penalty)}%")
-            lines.append("本局赛季积分：")
+            lines.append("📊 本局赛季积分：")
             for player in sorted(players, key=lambda item: (-item.total_points, item.user_id)):
                 lines.append(
                     f"- {player.nickname} +{player.total_points}"
                     f"（答题 {player.correct_points}，名次 {player.podium_points}）"
                 )
-        if settlement_error:
-            lines.append("积分写入失败。联系管理员检查数据库，再开始新局。")
         async with self._state_lock:
             if self.active.get(session.group_id) is session:
                 self.active.pop(session.group_id, None)
-        await self._send(bot, session.group_id, "\n".join(lines))
+        message = Message(prefix + "\n") + await render_text_panel("\n".join(lines))
+        if settlement_error:
+            message += "\n积分保存失败，请联系管理员检查数据库后再开新局。"
+        await bot.send_group_message(group_id=session.group_id, message=message)
 
     async def leaderboard_text(self, group_id: int) -> str:
         season = self.season_identity()
         rows = await self.database.leaderboard(season.key, group_id)
         if not rows:
             return f"【{season.name}】\n本群还没有赛季积分记录。"
-        lines = [f"【{season.name}猜干员排行榜】"]
+        lines = [f"🏆 【{season.name}猜干员排行榜】"]
         rank = 0
         previous_points: int | None = None
         for index, row in enumerate(rows, start=1):
@@ -1091,7 +1094,7 @@ class GuessGameService:
             else "暂无"
         )
         return (
-            f"【{season.name}】\n{row.nickname}：{row.points} 分｜"
+            f"📊 【{season.name}】\n{row.nickname}：{row.points} 分｜"
             f"参与 {row.games} 局｜冠军 {row.wins} 次｜"
             f"最高 {row.max_combo} 连击\n"
             f"答对 {row.correct_answers} 题｜有效作答 {answers} 次｜"

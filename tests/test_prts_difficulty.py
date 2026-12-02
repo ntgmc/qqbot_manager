@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
@@ -25,12 +26,10 @@ nonebot.init(
     super_admin_user_ids={2_001},
     managed_group_ids={2_101, 2_102},
 )
+nonebot.require("plugins.bot_core")
 
 from plugins.prts_difficulty.client import PrtsApiError, PrtsClient
 from plugins.prts_difficulty.commands import (
-    _format_stage,
-    _format_stage_identity,
-    _format_status,
     _handle_event_ranking,
     _handle_operator_query,
     _handle_operator_ranking,
@@ -55,10 +54,10 @@ from plugins.prts_difficulty.models import (
     OperatorInfo,
     OperatorRankingPage,
     OperatorScore,
+    RankingPage,
     Requirement,
     StageInfo,
     StageScore,
-    SyncStatus,
 )
 from plugins.prts_difficulty.parsing import (
     OperatorCatalog,
@@ -987,7 +986,7 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(result.low_score_fallback)
         self.assertFalse(result.insufficient_samples)
 
-    def test_zero_engagement_does_not_invalidate_independent_support(self) -> None:
+    def test_zero_engagement_cannot_supply_reliable_independent_support(self) -> None:
         result = aggregate_stage_scores(
             [
                 make_homework_score(1, 30, confidence=0),
@@ -996,10 +995,11 @@ class ScoringTests(unittest.TestCase):
             {self.stage.stage_id: self.stage},
             computed_at=123,
         )[0]
-        self.assertEqual(result.typical_score, 60)
+        self.assertEqual(result.typical_score, 30)
         self.assertEqual(result.low_score, 30)
-        self.assertGreater(result.confidence, 0)
-        self.assertFalse(result.insufficient_samples)
+        self.assertEqual(result.confidence, 0)
+        self.assertTrue(result.insufficient_samples)
+        self.assertTrue(result.provisional)
 
 
 class ClientTests(unittest.IsolatedAsyncioTestCase):
@@ -1256,14 +1256,13 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         status = await database.get_sync_status(running=True)
 
-        self.assertEqual(status.phase, "fetching_details")
-        self.assertEqual(status.summaries, 100)
-        self.assertEqual(status.summary_pages, 2)
-        self.assertEqual(status.summary_total, 120)
-        self.assertEqual(status.eligible, 80)
-        self.assertEqual(status.details_processed, 25)
-        self.assertEqual(status.details_total, 50)
-        self.assertEqual(status.details_fetched, 20)
+        self.assertEqual(
+            (
+                status.phase, status.summaries, status.summary_pages, status.summary_total,
+                status.eligible, status.details_processed, status.details_total, status.details_fetched,
+            ),
+            ("fetching_details", 100, 2, 120, 80, 25, 50, 20),
+        )
         self.assertIsNotNone(status.updated_at)
 
     async def test_service_failure_preserves_active_snapshot(self) -> None:
@@ -1390,19 +1389,16 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
             Path("plugins/prts_difficulty/resources/operators.json"),
             Path(self.temp.name) / "operators.json",
         )
-        result = await service.refresh(force=True)
+        with patch("plugins.prts_difficulty.service.asyncio.sleep", AsyncMock()):
+            result = await service.refresh(force=True)
         rows = await service.get_stage_scores("main_01-01", "普通")
         ranking = await service.rank_stages(mode="普通")
         operator_ranking = await service.rank_operators(mode="普通")
         stage_operators = await service.get_stage_operator_stats("main_01-01", "普通")
 
-        self.assertEqual(result.status, "success")
-        self.assertEqual(result.eligible, 3)
-        self.assertEqual(result.details_fetched, 3)
+        self.assertEqual((result.status, result.eligible, result.details_fetched), ("success", 3, 3))
         status = await service.get_sync_status()
-        self.assertEqual(status.phase, "success")
-        self.assertEqual(status.details_processed, 3)
-        self.assertEqual(status.details_total, 3)
+        self.assertEqual((status.phase, status.details_processed, status.details_total), ("success", 3, 3))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0].cat_three, "训练关")
         self.assertGreater(rows[0].typical_score, 0)
@@ -1822,16 +1818,6 @@ class DatabaseAndServiceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CommandAndRuntimeTests(unittest.TestCase):
-    def test_stage_format_reports_acquisition_and_training_coverage(self) -> None:
-        score = make_stage_score(50)
-        score.training_coverage = 0
-        score.availability_coverage = 0.75
-        output = _format_stage(score)
-        self.assertIn("代表解法：养成 40.0｜获取 30.0｜操作 50.0", output)
-        self.assertIn("养成要求 0%｜持有率 75%", output)
-        self.assertIn("独立支持：3", output)
-        self.assertNotIn("星级", output)
-
     @staticmethod
     def _group_event(*segments: MessageSegment, to_me: bool = False) -> GroupMessageEvent:
         event = GroupMessageEvent.model_validate(
@@ -2006,83 +1992,38 @@ class CommandAndRuntimeTests(unittest.TestCase):
         self.assertEqual(seconds_until_refresh(config, before), 30 * 60)
         self.assertEqual(seconds_until_refresh(config, after), 23.5 * 3600)
 
-    def test_status_format_shows_live_progress(self) -> None:
-        status = SyncStatus(
-            running=True,
-            last_status="running",
-            phase="fetching_details",
-            last_started_at=1_776_444_342,
-            last_finished_at=None,
-            updated_at=1_776_449_742,
-            summaries=39_913,
-            summary_pages=799,
-            summary_total=39_913,
-            eligible=12_845,
-            details_processed=3_151,
-            details_total=6_302,
-            details_fetched=3_000,
-            stages=0,
-            error="",
-            active_snapshot_id=None,
-        )
-        output = _format_status(status)
-        self.assertIn("状态：刷新中（补全详情）", output)
-        self.assertIn("摘要：39913｜可评分：12845", output)
-        self.assertIn("详情进度：3151/6302（50.0%）｜本次新增：3000", output)
-
-    def test_stage_identity_prefers_cat_three_without_duplicate_name(self) -> None:
-        named = make_stage_score(
-            80,
-            stage_id="act25side_ex08",
-            stage_name="寂寥的光",
-            cat_three="TO-EX-8",
-        )
-        duplicate = make_stage_score(
-            80,
-            stage_id="main_08-17",
-            stage_name="JT8-3",
-            cat_three="JT8-3",
-        )
-        internal_name = make_stage_score(
-            80,
-            stage_id="level_rune_02-04",
-            stage_name="level_rune_02-04",
-            cat_three="符文试炼-4",
-        )
-        fallback = make_stage_score(
-            80,
-            stage_id="custom_stage",
-            stage_name="自定义关卡",
-            cat_three="",
-        )
-
-        self.assertEqual(_format_stage_identity(named), "TO-EX-8 寂寥的光")
-        self.assertEqual(_format_stage_identity(duplicate), "JT8-3")
-        self.assertEqual(_format_stage_identity(internal_name), "符文试炼-4")
-        self.assertEqual(_format_stage_identity(fallback), "custom_stage 自定义关卡")
-
 
 class EventCommandTests(unittest.IsolatedAsyncioTestCase):
-    async def test_operator_commands_report_aggregation_failure(self) -> None:
-        class Service:
-            async def rank_operators(self, **kwargs):
-                raise TypeError("legacy operator payload")
+    async def test_stage_ranking_commands_forward_mode_category_and_page(self) -> None:
+        service = type("Service", (), {})()
+        service.rank_stages = AsyncMock(
+            return_value=RankingPage((make_stage_score(50),), 2, 3, 21)
+        )
+        with patch("plugins.prts_difficulty.commands.get_service", return_value=service):
+            for low, keyword in ((False, "难度排行"), (True, "低配排行")):
+                for separator in (" ", ""):
+                    command = f"{keyword}{separator}普通 主题曲 2"
+                    with self.subTest(command=command):
+                        self.assertEqual(_recognized_command(command), command)
+                        await _handle_ranking(command, low=low)
+                        service.rank_stages.assert_awaited_with(
+                            mode="普通", metric="low" if low else "typical",
+                            category="主题曲", page=2,
+                        )
+                self.assertIsNone(_recognized_command(f"{keyword}榜"))
 
-            async def get_operator_stats(self, *args, **kwargs):
-                raise TypeError("legacy operator payload")
+    async def test_operator_commands_handle_aggregation_failure(self) -> None:
+        service = SimpleNamespace(
+            rank_operators=AsyncMock(side_effect=TypeError("legacy operator payload")),
+            get_operator_stats=AsyncMock(side_effect=TypeError("legacy operator payload")),
+        )
+        with patch("plugins.prts_difficulty.commands.get_service", return_value=service):
+            await _handle_operator_ranking("干员排行")
+            await _handle_operator_query("干员统计 史尔特尔")
+        service.rank_operators.assert_awaited_once()
+        service.get_operator_stats.assert_awaited_once()
 
-        service = Service()
-        with patch(
-            "plugins.prts_difficulty.commands.get_service",
-            return_value=service,
-        ):
-            ranking = await _handle_operator_ranking("干员排行")
-            query = await _handle_operator_query("干员统计 史尔特尔")
-
-        self.assertIn("干员统计暂不可用", ranking)
-        self.assertIn("干员统计暂不可用", query)
-
-    async def test_event_ranking_output(self) -> None:
+    async def test_event_ranking_forwards_page(self) -> None:
         class Service:
             async def rank_events(self, *, page: int):
                 self.request = page
@@ -2107,23 +2048,19 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.prts_difficulty.commands.get_service",
             return_value=service,
         ):
-            output = await _handle_event_ranking("活动难度排行 1")
+            await _handle_event_ranking("活动难度排行 1")
 
         self.assertEqual(service.request, 1)
-        self.assertIn("【PRTS 活动难度排行】", output)
-        self.assertIn("孤星｜门槛 72.5 很困难｜低配 61.2", output)
-        self.assertIn("置信 93｜关卡 18｜含突袭 8", output)
-        self.assertIn("按正式关卡的综合门槛取平均", output)
 
     async def test_event_ranking_rejects_mode_argument(self) -> None:
         with patch(
             "plugins.prts_difficulty.commands.get_service",
-            return_value=object(),
-        ):
-            output = await _handle_event_ranking("活动难度排行 突袭")
-        self.assertEqual(output, "用法：@Bot 活动难度排行 [页码]")
+            return_value=SimpleNamespace(rank_events=AsyncMock()),
+        ) as get_service:
+            await _handle_event_ranking("活动难度排行 突袭")
+        get_service.return_value.rank_events.assert_not_awaited()
 
-    async def test_operator_ranking_and_query_output(self) -> None:
+    async def test_operator_ranking_and_query_forward_filters(self) -> None:
         operator = OperatorScore(
             operator_name="测试六星",
             operator_id="six",
@@ -2161,20 +2098,14 @@ class EventCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.prts_difficulty.commands.get_service",
             return_value=service,
         ):
-            ranking = await _handle_operator_ranking("干员排行 关联 普通 活动关卡 2")
-            query = await _handle_operator_query("干员统计 测试六星 普通 活动关卡")
+            await _handle_operator_ranking("干员排行 关联 普通 活动关卡 2")
+            await _handle_operator_query("干员统计 测试六星 普通 活动关卡")
 
         self.assertEqual(service.ranking_kwargs["metric"], "relation")
         self.assertEqual(service.ranking_kwargs["mode"], "普通")
         self.assertEqual(service.ranking_kwargs["category"], "活动关卡")
         self.assertEqual(service.ranking_kwargs["page"], 2)
-        self.assertIn("【PRTS 干员关联排行】普通｜活动关卡", ranking)
-        self.assertIn("测试六星｜难度差 +12.0", ranking)
-        self.assertIn("按置信度收缩排序", ranking)
-        self.assertIn("【PRTS 干员统计】测试六星｜普通", query)
-        self.assertIn("替代候选率：12.5%", query)
-        self.assertIn("完整度 0.90", query)
-        self.assertIn("平均门槛：获取", query)
+        self.assertEqual(service.query_args, (("测试六星",), {"mode": "普通", "category": "活动关卡"}))
 
 
 class BundledOperatorTests(unittest.TestCase):

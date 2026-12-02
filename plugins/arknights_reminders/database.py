@@ -43,7 +43,13 @@ class ReminderDatabase:
                     connection.commit()
                     return result
 
-            return await asyncio.to_thread(run)
+            # A cancelled await must not release the write lock before SQLite commits.
+            task = asyncio.create_task(asyncio.to_thread(run))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
 
     async def initialize(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -570,7 +576,7 @@ class ReminderDatabase:
         group_id: int,
         now: int,
         category: str | None = None,
-        limit: int = 10,
+        limit: int | None = 10,
         offset: int = 0,
     ) -> list[ReminderEvent]:
         def run(connection: sqlite3.Connection) -> list[ReminderEvent]:
@@ -583,7 +589,7 @@ class ReminderDatabase:
             if category is not None:
                 clauses.append("category = ?")
                 params.append(category)
-            params.extend((limit, offset))
+            params.extend((-1 if limit is None else limit, offset))
             rows = connection.execute(
                 f"""
                 SELECT * FROM events
@@ -924,6 +930,10 @@ class ReminderDatabase:
                         WHEN deliveries.status = 'sent' THEN deliveries.last_error
                         ELSE ''
                     END
+                WHERE NOT (
+                    deliveries.status = 'skipped'
+                    AND deliveries.last_error = 'catchup_superseded'
+                )
                 """,
                 [
                     (event_id, group_id, user_id, lead, scheduled, scheduled)
@@ -960,7 +970,8 @@ class ReminderDatabase:
                 WHERE d.status IN ('pending', 'failed')
                   AND d.next_attempt_at <= ? AND d.scheduled_at <= ?
                   AND e.status = 'active' AND e.deadline_at > ?
-                ORDER BY d.event_id, d.group_id, d.user_id, d.scheduled_at DESC
+                ORDER BY d.event_id, d.group_id, d.user_id, d.scheduled_at DESC,
+                         d.lead_seconds ASC
                 """,
                 (now, now, now),
             ).fetchall()
@@ -1015,6 +1026,22 @@ class ReminderDatabase:
             ]
 
         return await self._write(run)
+
+    async def release_deliveries(self, delivery_ids: Iterable[int]) -> None:
+        ids = list(delivery_ids)
+        if not ids:
+            return
+
+        def run(connection: sqlite3.Connection) -> None:
+            connection.executemany(
+                """
+                UPDATE deliveries SET status = 'pending', last_error = 'dispatch_interrupted'
+                WHERE id = ? AND status = 'in_progress'
+                """,
+                [(value,) for value in ids],
+            )
+
+        await self._write(run)
 
     async def mark_deliveries_sent(self, delivery_ids: Iterable[int], sent_at: int) -> None:
         ids = list(delivery_ids)

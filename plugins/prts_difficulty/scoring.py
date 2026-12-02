@@ -36,10 +36,12 @@ from .parsing import (
     normalize_text,
     parse_text_requirements,
     resolve_requirement,
+    variable_difficulty_stage,
 )
 
 
 MAX_ASSIGNMENTS = 20_000
+MIN_SUPPORT_CONFIDENCE = 50.0
 ACTION_TYPES = {
     "部署": "Deploy",
     "技能": "Skill",
@@ -90,14 +92,19 @@ def confidence_score(
     p95_views: int,
     p95_votes: int,
 ) -> float:
-    """Publication evidence, not a difficulty weight or a success probability."""
+    """Lower bound of public approval, never a verified clear probability.
+
+    Views and percentile arguments remain accepted for existing callers, but
+    cannot supply independent votes or change confidence as the corpus grows.
+    """
     votes = max(0, likes) + max(0, dislikes)
-    view_evidence = min(1.0, math.log1p(max(0, views)) / math.log1p(max(1, p95_views)))
-    vote_evidence = min(1.0, math.log1p(votes) / math.log1p(max(1, p95_votes)))
+    return 100 * wilson_lower_bound(likes, votes)
+
+
+def reliable_homework(score: HomeworkScore) -> bool:
     return (
-        100
-        * (0.65 * vote_evidence + 0.35 * view_evidence)
-        * (0.5 + 0.5 * wilson_lower_bound(likes, votes))
+        score.complete and not score.variable_difficulty
+        and (_finite_float(score.confidence, 0) or 0) >= MIN_SUPPORT_CONFIDENCE
     )
 
 
@@ -403,6 +410,9 @@ def score_homework(
 ) -> HomeworkScore:
     content = {**summary.content, **(detail_content or {})}
     missing: set[str] = set()
+    variable = variable_difficulty_stage(stage)
+    if variable:
+        missing.add("可变关卡挑战配置未核验")
     fixed, groups = content.get("opers", []), content.get("groups", [])
     if not isinstance(fixed, list) or not all(isinstance(row, dict) for row in fixed):
         fixed = []
@@ -484,9 +494,24 @@ def score_homework(
                     and str(action.get("name", "")) not in used
                 ):
                     gaps.add("部署对象")
-        cost = sum(value.training.ap for value in selected)
+        # An undeployed member may supply a squad talent (e.g. Bagpipe).
+        # Its necessity cannot be decided from the copilot action list alone.
+        deployed = {
+            str(row.get("name", ""))
+            for row in actions or []
+            if isinstance(row, dict) and _action_type(row) == "Deploy"
+        } if isinstance(actions, list) else set(names)
+        active = [value for value in selected if value.name in deployed]
+        unused = sorted(set(names) - deployed)
+        if unused:
+            gaps.add("未部署成员的编队被动或冗余待核验")
+        if not active:
+            gaps.add("已部署阵容")
+        if any(value.acquisition is None for value in active):
+            gaps.add("持有率数据")
+        cost = sum(value.training.ap for value in active)
         scarcity = [
-            value.acquisition for value in selected if value.acquisition is not None
+            value.acquisition for value in active if value.acquisition is not None
         ]
         acquisition = max(
             normalize_cost(sum(scarcity), SCARCITY_REFERENCE), max(scarcity, default=0)
@@ -496,7 +521,16 @@ def score_homework(
         solutions.append(
             {
                 "operators": names,
+                "unused_operators": unused,
+                "squad_cost_ap": round(sum(value.training.ap for value in selected), 4),
                 "cost_ap": round(cost, 4),
+                "cost_components_ap": {
+                    category: round(sum(
+                        dict(value.training.components_ap).get(category, 0)
+                        for value in active
+                    ), 4)
+                    for category in ("leveling", "promotion", "skill", "module")
+                },
                 "training": round(100 * training, 4),
                 "acquisition": round(100 * acquisition, 4),
                 "execution": round(100 * execution, 4),
@@ -587,7 +621,7 @@ def score_homework(
         data_quality=1.0 if complete else 0.0,
         metadata_coverage=chosen["metadata_coverage"],
         detail_enriched=isinstance(content.get("actions"), list),
-        low_reliability=not complete,
+        low_reliability=not complete or evidence < MIN_SUPPORT_CONFIDENCE,
         requirement_sources=tuple(chosen["sources"]),
         summary_hash=summary.summary_hash,
         operator_observations=extract_operator_observations(
@@ -604,6 +638,9 @@ def score_homework(
         missing_fields=tuple(chosen["missing"]),
         selected_operators=tuple(chosen["operators"]),
         solutions=tuple(routes),
+        unused_operators=tuple(chosen.get("unused_operators", ())),
+        variable_difficulty=variable,
+        uploader_id=summary.uploader_id,
     )
 
 
@@ -629,13 +666,19 @@ def independent_representatives(scores: Sequence[HomeworkScore]) -> list[Homewor
     complete = [row for row in ordered if row.complete]
 
     def key(row: HomeworkScore) -> tuple[str, str]:
-        return normalize_text(
-            row.uploader
-        ) or "unknown", row.solution_hash or row.summary_hash
+        author = (
+            f"id:{row.uploader_id}" if row.uploader_id
+            else f"name:{normalize_text(row.uploader)}" if row.uploader.strip()
+            else "unknown"
+        )
+        return author, row.solution_hash or row.summary_hash
 
     def independent(left: HomeworkScore, right: HomeworkScore) -> bool:
         a, b = key(left), key(right)
-        return a[0] != b[0] and a[1] != b[1]
+        return (
+            a[0] != "unknown" and b[0] != "unknown"
+            and a[0] != b[0] and a[1] != b[1]
+        )
 
     selected: list[HomeworkScore] = []
     for index, row in enumerate(complete):
@@ -673,14 +716,24 @@ def aggregate_stage_scores(
     grouped: dict[tuple[str, str], list[HomeworkScore]] = defaultdict(list)
     if len({score.cost_version for score in scores}) > 1:
         raise ValueError("不能聚合不同成本版本的作业")
+    if len({score.scoring_version for score in scores}) > 1:
+        raise ValueError("不能聚合不同模型版本的作业")
     for score in scores:
         for bit, mode in ((MODE_NORMAL, "普通"), (MODE_CHALLENGE, "突袭")):
             if score.mode_mask & bit:
                 grouped[(score.stage_id, mode)].append(score)
     results: list[StageScore] = []
     for (stage_id, mode), members in grouped.items():
+        stage = stages[stage_id]
+        variable = variable_difficulty_stage(stage)
         representatives = independent_representatives(members)
-        supported = [row for row in representatives if row.complete]
+        # Filter before independence selection: a low-evidence copy must not
+        # occupy an author/strategy slot belonging to a reliable observation.
+        qualified = [
+            row for row in members
+            if reliable_homework(row) and not variable
+        ]
+        supported = independent_representatives(qualified)
         provisional = len(supported) < 2
         chosen = (
             (supported[1] if len(supported) >= 2 else supported[0])
@@ -688,11 +741,16 @@ def aggregate_stage_scores(
             else representatives[0]
         )
         low = min(
-            (row for row in members if row.complete),
+            qualified or [row for row in members if row.complete],
             key=lambda row: row.difficulty_score,
             default=representatives[0],
         )
-        stage = stages[stage_id]
+        if not supported:
+            chosen = min(members, key=lambda row: (
+                not row.complete, row.difficulty_score, row.homework_id
+            ))
+        effective = sum(min(100.0, row.confidence) / 100 for row in supported)
+        pair_confidence = min((row.confidence for row in supported[:2]), default=0)
         enriched = sum(row.detail_enriched for row in members)
         results.append(
             StageScore(
@@ -702,9 +760,9 @@ def aggregate_stage_scores(
                 cat_two=stage.cat_two,
                 cat_three=stage.cat_three,
                 mode=mode,
-                typical_score=chosen.difficulty_score,
-                low_score=low.difficulty_score,
-                confidence=round(100 * (1 - math.exp(-len(supported) / 3)), 4),
+                typical_score=0.0 if variable else chosen.difficulty_score,
+                low_score=0.0 if variable else low.difficulty_score,
+                confidence=round(pair_confidence * (1 - math.exp(-effective / 3)), 4),
                 sample_count=len(members),
                 enriched_count=enriched,
                 detail_coverage=enriched / len(members),
@@ -713,7 +771,7 @@ def aggregate_stage_scores(
                 training_score=chosen.training_score,
                 execution_score=chosen.execution_score or 0.0,
                 insufficient_samples=provisional,
-                low_score_fallback=not supported,
+                low_score_fallback=not qualified,
                 computed_at=computed_at,
                 training_coverage=sum(row.training_specified for row in members)
                 / len(members),
@@ -729,6 +787,12 @@ def aggregate_stage_scores(
                 representative_homework_id=chosen.homework_id,
                 threshold_upper=100.0 if provisional else chosen.difficulty_score,
                 missing_fields=chosen.missing_fields,
+                variable_difficulty=variable,
+                effective_support=round(effective, 4),
+                representative_confidence=chosen.confidence,
+                cost_components_ap=dict(chosen.solutions[0].get("cost_components_ap", {})) if chosen.solutions else {},
+                unused_operators=chosen.unused_operators,
+                squad_cost_ap=chosen.solutions[0].get("squad_cost_ap", 0) if chosen.solutions else 0,
             )
         )
     assign_percentiles(results, "typical_score", "typical_percentile")
@@ -813,7 +877,8 @@ def aggregate_operator_scores(
     if not total:
         return []
     known_population = [
-        (score, weight) for score, weight in population if score.complete
+        (score, weight) for score, weight in population
+        if reliable_homework(score) and not variable_difficulty_stage(stages[score.stage_id])
     ]
     known_total = sum(weight for _, weight in known_population)
     overall = (
@@ -836,7 +901,8 @@ def aggregate_operator_scores(
         presence = sum(weight for _, _, weight in rows)
         fixed = sum(weight for _, obs, weight in rows if obs.fixed)
         known_rows = [
-            (score, obs, weight) for score, obs, weight in rows if score.complete
+            (score, obs, weight) for score, obs, weight in rows
+            if reliable_homework(score) and not variable_difficulty_stage(stages[score.stage_id])
         ]
         known_presence = sum(weight for _, _, weight in known_rows)
         with_difficulty = (

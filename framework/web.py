@@ -430,7 +430,7 @@ FRAMEWORK_PAGE_HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bot 自定义框架</title>
+<title>Bot 自定义命令</title>
 <style>
 :root{color-scheme:dark;--bg:#101319;--panel:#181d26;--line:#2d3543;--text:#e8edf5;--muted:#98a4b5;--accent:#67b7ff;--danger:#ff7d8a}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,sans-serif}button,input,select,textarea{font:inherit;color:inherit;background:#11161e;border:1px solid var(--line);border-radius:6px;padding:8px}button{cursor:pointer}button:hover{border-color:var(--accent)}textarea{width:100%;min-height:76px;resize:vertical;font-family:ui-monospace,monospace}.app{display:grid;grid-template-columns:270px 1fr;min-height:100vh}.side{border-right:1px solid var(--line);padding:16px;background:var(--panel)}.main{padding:18px;overflow:auto}.toolbar,.actions,.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.toolbar{margin-bottom:14px}.toolbar input{flex:1;min-width:180px}.list{display:grid;gap:6px;margin-top:12px}.item{display:grid;grid-template-columns:1fr auto auto;gap:4px;align-items:center;padding:7px;border:1px solid var(--line);border-radius:7px}.item.active{border-color:var(--accent)}.item button:first-child{text-align:left;border:0;background:transparent}.published{color:#73dc9b;font-size:12px}.grid{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:12px}.field{display:grid;gap:5px}.wide{grid-column:1/-1}.checks{display:flex;gap:12px;flex-wrap:wrap;padding:7px;border:1px solid var(--line);border-radius:6px}.checks label{display:flex;gap:5px;align-items:center}.section{margin:16px 0;padding:14px;border:1px solid var(--line);border-radius:8px;background:var(--panel)}.section h2{font-size:15px;margin:0 0 12px}.actions{position:sticky;bottom:0;padding:12px 0;background:linear-gradient(transparent,var(--bg) 22%)}.danger{border-color:#74343c;color:var(--danger)}pre{white-space:pre-wrap;word-break:break-word;background:#0b0e13;padding:12px;border-radius:7px;min-height:55px;color:#c7d4e6}@media(max-width:850px){.app{grid-template-columns:1fr}.side{border-right:0;border-bottom:1px solid var(--line)}.grid{grid-template-columns:1fr}}
 </style>
@@ -439,7 +439,7 @@ FRAMEWORK_PAGE_HTML = r"""<!doctype html>
 <div class="app">
 <aside class="side">
   <h1 style="font-size:18px;margin-top:0">命令顺序</h1>
-  <div class="toolbar"><input id="token" type="password" placeholder="主人访问 Token"><button id="reload">加载</button></div>
+  <div class="toolbar"><input id="token" type="password" placeholder="所有者访问 Token"><button id="reload">加载</button></div>
   <div class="row"><button id="new">新建命令</button><button id="publish">发布全部草稿</button></div>
   <p id="revision" style="color:var(--muted)">revision: -</p>
   <div id="commands" class="list"></div>
@@ -451,12 +451,12 @@ FRAMEWORK_PAGE_HTML = r"""<!doctype html>
   <label class="field">名称<input id="name"></label>
   <label class="field">顺序<input id="order" type="number" min="0"></label>
   <label class="field">匹配模式<input id="pattern"></label>
-  <label class="field">寻址方式<select id="address"><option value="any">任意</option><option value="mention">提及 Bot</option><option value="reply">回复 Bot</option><option value="mention_or_reply">提及或回复</option></select></label>
-  <label class="field">最低用户角色<select id="role"><option value="member">成员</option><option value="admin">管理员</option><option value="group_owner">群主</option><option value="super_admin">超管</option><option value="owner">主人</option></select></label>
+  <label class="field">触发方式<select id="address"><option value="any">任意</option><option value="mention">提及 Bot</option><option value="reply">回复 Bot</option><option value="mention_or_reply">提及或回复</option></select></label>
+  <label class="field">最低用户角色<select id="role"><option value="member">成员</option><option value="admin">管理员</option><option value="group_owner">群主</option><option value="super_admin">超管</option><option value="owner">所有者</option></select></label>
   <label class="field">Bot 最低角色<select id="botRole"><option value="">无</option><option value="admin">管理员</option><option value="group_owner">群主</option></select></label>
   <div class="field wide">事件类型<div id="events" class="checks"></div></div>
   <div class="field wide">会话类型<div id="chats" class="checks"></div></div>
-  <div class="field wide checks"><label><input id="regex" type="checkbox">正则 fullmatch</label><label><input id="enabled" type="checkbox">启用</label></div>
+  <div class="field wide checks"><label><input id="regex" type="checkbox">正则完整匹配</label><label><input id="enabled" type="checkbox">启用</label></div>
   <label class="field wide">自定义拦截提示<input id="intercept" placeholder="留空使用框架默认提示"></label>
 </div>
 </div>
@@ -493,7 +493,7 @@ FRAMEWORK_PAGE_HTML = r"""<!doctype html>
   <label class="field wide">事件文本<input id="testText"></label>
   <label class="field">事件类型<select id="testKind"><option>message</option><option>request</option><option>notice</option><option>timer</option><option>startup</option><option>shutdown</option></select></label>
   <label class="field">会话类型<select id="testChat"><option value="private">私聊</option><option value="group">群聊</option><option value="">无</option></select></label>
-  <label class="field">触发者角色<select id="testRole"><option value="member">成员</option><option value="admin">管理员</option><option value="group_owner">群主</option><option value="super_admin">超管</option><option value="owner">主人</option></select></label>
+  <label class="field">触发者角色<select id="testRole"><option value="member">成员</option><option value="admin">管理员</option><option value="group_owner">群主</option><option value="super_admin">超管</option><option value="owner">所有者</option></select></label>
   <label class="field">Bot 角色<select id="testBotRole"><option value="member">成员</option><option value="admin">管理员</option><option value="group_owner">群主</option></select></label>
   <label class="field">Bot ID<input id="testBot" type="number" value="1"></label>
   <label class="field">触发者 ID<input id="testActor" type="number" value="10"></label>
@@ -502,7 +502,7 @@ FRAMEWORK_PAGE_HTML = r"""<!doctype html>
 </div>
 </div>
 <div class="actions"><button id="validate">校验</button><button id="save">保存草稿</button><button id="execute">试运行</button><button id="delete" class="danger">删除草稿</button></div>
-<pre id="status">请填写主人 Token 后加载。</pre>
+<pre id="status">请填写所有者 Token，再点击“加载”。</pre>
 </main>
 </div>
 <script>

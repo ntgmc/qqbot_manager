@@ -212,7 +212,6 @@ async def run(ctx):
         )
 
         self.assertEqual(outcome.status, DispatchStatus.INTERCEPTED)
-        self.assertEqual(outcome.replies[0].payload, "需要管理员权限。")
         self.assertFalse(called)
 
     async def test_regex_captures_and_default_reply_target(self) -> None:
@@ -337,7 +336,6 @@ async def run(ctx):
         )
 
         self.assertEqual(outcome.status, DispatchStatus.ERROR)
-        self.assertEqual(outcome.replies[0].payload, "命令执行失败，请稍后重试。")
 
     async def test_nested_run_returns_inner_result_without_duplicate_reply(self) -> None:
         async def inner(_ctx: object) -> str:

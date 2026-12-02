@@ -14,23 +14,23 @@ from nonebot import logger
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.message import MessageSegment
 
-from plugins.manager_suite.notifications import send_admin_alert
+from plugins.bot_core.notifications import send_admin_alert
 
-from .client import OfficialClient, PrtsClient
+from .client import OfficialClient, PrtsClient, ReminderSourceError
 from .config import Config
 from .database import ReminderDatabase
 from .models import (
     CATEGORIES,
     DEFAULT_LEAD_SECONDS,
-    LEAD_LABELS,
     Delivery,
+    DeliveryBatch,
     ReminderEvent,
     SourceObservation,
     SyncSummary,
     canonical_event_key,
     normalize_identity,
 )
-from plugins.manager_suite.plugin_settings import plugin_settings
+from plugins.bot_core.plugin_settings import plugin_settings
 from .parsing import (
     extract_prts_announcement_title,
     parse_official_article,
@@ -45,7 +45,17 @@ class RefreshAlreadyRunning(RuntimeError):
     pass
 
 
-PARSER_REVISION = "2"
+PARSER_REVISION = "3"
+DELIVERY_SCHEDULE_REVISION = "daytime-v1"
+
+
+def _scheduled_at(deadline_at: int, lead_seconds: int, zone: ZoneInfo) -> int:
+    scheduled = datetime.fromtimestamp(deadline_at - lead_seconds, zone)
+    if not 9 <= scheduled.hour < 22:
+        if scheduled.hour < 9:
+            scheduled -= timedelta(days=1)
+        scheduled = scheduled.replace(hour=21, minute=0, second=0, microsecond=0)
+    return int(scheduled.timestamp())
 
 
 def _related_identity(left: str, right: str) -> bool:
@@ -76,9 +86,12 @@ class ReminderService:
         self.prts_client = prts_client
         self.official_client = official_client
         self._refresh_lock = asyncio.Lock()
+        self._dispatch_lock = asyncio.Lock()
         self._refresh_task: asyncio.Task[list[SyncSummary]] | None = None
         self._last_sync: dict[str, dict[str, Any]] = {}
         self._source_failure_counts: dict[str, int] = {}
+        self._alerted_source_errors: dict[str, tuple[str, ...]] = {}
+        self._paused_sources: set[str] = set()
 
     @property
     def group_ids(self) -> set[int]:
@@ -86,14 +99,27 @@ class ReminderService:
 
     async def initialize(self) -> None:
         migrated_preferences = await self.database.initialize()
+        self._paused_sources = {
+            source
+            for source in ("PRTS", "官网")
+            if await self.database.get_meta(f"refresh_paused:{source}") == "1"
+        }
         now = int(time.time())
         await self.ensure_recurring_events(now)
         await self.database.expire_events(now)
-        if migrated_preferences:
+        schedule_changed = (
+            await self.database.get_meta("delivery_schedule_revision")
+            != DELIVERY_SCHEDULE_REVISION
+        )
+        if migrated_preferences or schedule_changed:
             for event in await self.database.list_active_events(now=now):
                 await self.rebuild_event_deliveries(
-                    event, now=now, allow_catchup=False
+                    event, now=now, allow_catchup=not migrated_preferences
                 )
+        if schedule_changed:
+            await self.database.set_meta(
+                "delivery_schedule_revision", DELIVERY_SCHEDULE_REVISION
+            )
 
     async def _match_existing_canonical(
         self, observation: SourceObservation
@@ -331,7 +357,8 @@ class ReminderService:
                         revision_source, page_title, revision
                     )
             except Exception as error:
-                errors.append(f"{page_title}: {type(error).__name__}")
+                detail = str(error) if isinstance(error, ReminderSourceError) else type(error).__name__
+                errors.append(f"{page_title}: {detail}")
         return SyncSummary(
             "PRTS",
             len(observations) + len(yellow_shop_observations),
@@ -424,7 +451,17 @@ class ReminderService:
                 except Exception as error:
                     logger.exception("明日方舟 PRTS 截止事项刷新失败")
                     summaries.append(
-                        SyncSummary("PRTS", 0, 0, 0, (type(error).__name__,))
+                        SyncSummary(
+                            "PRTS",
+                            0,
+                            0,
+                            0,
+                            (
+                                str(error)
+                                if isinstance(error, ReminderSourceError)
+                                else type(error).__name__,
+                            ),
+                        )
                     )
             if requested in {"全部", "官网"}:
                 try:
@@ -453,19 +490,29 @@ class ReminderService:
                         self._source_failure_counts.get(summary.source, 0) + 1
                     )
                     error_total += len(summary.errors)
-                    if self._source_failure_counts[summary.source] >= 3:
+                    if (
+                        self._source_failure_counts[summary.source] >= 3
+                        and self._alerted_source_errors.get(summary.source) != summary.errors
+                    ):
                         alert_errors.extend(
                             f"{summary.source}: {error}" for error in summary.errors
                         )
+                        self._alerted_source_errors[summary.source] = summary.errors
                 else:
                     self._source_failure_counts[summary.source] = 0
+                    self._alerted_source_errors.pop(summary.source, None)
             if candidate_total or alert_errors:
+                details = []
+                if candidate_total:
+                    details.append(f"待审候选 {candidate_total}")
+                if error_total:
+                    details.append(f"来源错误 {error_total}")
                 with contextlib.suppress(Exception):
                     await send_admin_alert(
                         self._active_bot_for_alert(),
-                        "明日方舟提醒同步完成："
-                        f"待审候选 {candidate_total}，来源错误 {error_total}。"
-                        + ("\n" + "；".join(alert_errors[:4]) if alert_errors else "")
+                        "明日方舟提醒同步完成：" + "，".join(details) + "。"
+                        + ("\n" + "；".join(alert_errors[:4]) if alert_errors else ""),
+                        mention_admins=False,
                     )
             return summaries
 
@@ -487,6 +534,21 @@ class ReminderService:
             self.refresh(source), name="qqbot-arknights-reminder-refresh"
         )
         return True
+
+    async def set_refresh_paused(self, source: str, paused: bool) -> None:
+        sources = ("PRTS", "官网") if source == "全部" else (source,)
+        for name in sources:
+            await self.database.set_meta(f"refresh_paused:{name}", "1" if paused else "0")
+            if paused:
+                self._paused_sources.add(name)
+            else:
+                self._paused_sources.discard(name)
+
+    def schedule_automatic_refresh(self) -> bool:
+        sources = {"PRTS", "官网"} - self._paused_sources
+        if not sources:
+            return True
+        return self.schedule_refresh("全部" if len(sources) == 2 else sources.pop())
 
     async def cancel_refresh(self) -> None:
         if self._refresh_task is None:
@@ -589,11 +651,12 @@ class ReminderService:
                     key = f"recurring:yellow-shop:kernel:{date_key}"
                 await materialize(
                     key,
-                    f"高级凭证区180黄票干员刷新（{display_kind}）",
+                    f"180黄票干员刷新（{display_kind}）",
                     "黄票商店",
-                    f"{display_kind}寻访对应的高级凭证区六星干员即将轮换；"
+                    f"{display_kind}寻访对应的六星干员即将轮换；"
                     "兑换需要180高级凭证，按需在刷新前完成兑换。",
                     deadline,
+                    refresh_existing=True,
                 )
 
         await materialize_yellow_shop(
@@ -618,11 +681,15 @@ class ReminderService:
         subscribers = await self.database.effective_subscribers(event, self.group_ids)
         rows: list[tuple[int, int, int, int]] = []
         grace = self.config.arknights_reminder_catchup_grace_minutes * 60
+        zone = ZoneInfo(self.config.timezone)
+        daytime = 9 <= datetime.fromtimestamp(now, zone).hour < 22
         for group_id, users in subscribers.items():
             for user_id, leads in users.items():
                 for lead in leads:
-                    scheduled = event.deadline_at - lead
-                    if scheduled > now or (
+                    scheduled = _scheduled_at(event.deadline_at, lead, zone)
+                    if daytime and scheduled < now < event.deadline_at - lead:
+                        scheduled = now
+                    if scheduled >= now or (
                         allow_catchup and now - scheduled <= grace and event.deadline_at > now
                     ):
                         rows.append((group_id, user_id, lead, scheduled))
@@ -791,79 +858,130 @@ class ReminderService:
         return resolved
 
     async def dispatch_due(self, bot: Bot) -> int:
-        now = int(time.time())
+        async with self._dispatch_lock:
+            now = int(time.time())
+            current = datetime.fromtimestamp(now, ZoneInfo(self.config.timezone))
+            if not 9 <= current.hour < 22:
+                return 0
+            claim = asyncio.create_task(self.database.claim_due_deliveries(
+                now=now,
+                grace_seconds=self.config.arknights_reminder_catchup_grace_minutes * 60,
+            ))
+            batches: list[DeliveryBatch] = []
+            try:
+                try:
+                    batches = await asyncio.shield(claim)
+                except asyncio.CancelledError:
+                    # SQLite may have committed while the caller was being cancelled.
+                    batches = await claim
+                    raise
+                return await self._dispatch_batches(bot, batches, now)
+            finally:
+                # Only this claim's unfinished rows are released. Sent, skipped,
+                # cancelled and failed rows retain their outcomes and retry policy.
+                await self.database.release_deliveries(
+                    delivery.id for batch in batches for delivery in batch.deliveries
+                )
+
+    async def _dispatch_batches(
+        self, bot: Bot, batches: list[DeliveryBatch], now: int,
+    ) -> int:
         group_ids = self.group_ids
-        batches = await self.database.claim_due_deliveries(
-            now=now,
-            grace_seconds=self.config.arknights_reminder_catchup_grace_minutes * 60,
-        )
         sent = 0
         final_failures = 0
-        member_cache: dict[int, set[int]] = {}
+        grouped: dict[int, list[Delivery]] = {}
+        events = {batch.event.id: batch.event for batch in batches}
         for batch in batches:
-            if batch.group_id not in group_ids:
-                await self.database.cancel_pending_deliveries(
-                    group_id=batch.group_id
+            grouped.setdefault(batch.group_id, []).extend(batch.deliveries)
+        zone = ZoneInfo(self.config.timezone)
+        for group_id, deliveries in grouped.items():
+            if group_id not in group_ids:
+                await self.database.cancel_pending_deliveries(group_id=group_id)
+                continue
+            try:
+                members = await bot.get_group_member_list(
+                    group_id=group_id, no_cache=True
+                )
+                valid_members = {int(member.user_id) for member in members}
+            except Exception as error:
+                final_failures += await self.database.mark_deliveries_failed(
+                    deliveries,
+                    now=now,
+                    error=f"member_list:{type(error).__name__}",
                 )
                 continue
-            if batch.group_id not in member_cache:
-                try:
-                    members = await bot.get_group_member_list(
-                        group_id=batch.group_id, no_cache=True
-                    )
-                    member_cache[batch.group_id] = {
-                        int(member.user_id) for member in members
-                    }
-                except Exception as error:
-                    final_failures += await self.database.mark_deliveries_failed(
-                        batch.deliveries,
-                        now=now,
-                        error=f"member_list:{type(error).__name__}",
-                    )
-                    continue
-            valid_members = member_cache[batch.group_id]
-            valid = [
-                delivery
-                for delivery in batch.deliveries
-                if delivery.user_id in valid_members
-            ]
-            missing = [
-                delivery.id
-                for delivery in batch.deliveries
-                if delivery.user_id not in valid_members
-            ]
+            by_user: dict[int, list[Delivery]] = {}
+            missing: list[int] = []
+            for delivery in deliveries:
+                if delivery.user_id in valid_members:
+                    by_user.setdefault(delivery.user_id, []).append(delivery)
+                else:
+                    missing.append(delivery.id)
             await self.database.mark_deliveries_skipped(missing, "not_group_member")
             max_mentions = self.config.arknights_reminder_max_mentions_per_message
-            for index in range(0, len(valid), max_mentions):
-                chunk = valid[index : index + max_mentions]
-                message: list[MessageSegment] = []
-                for delivery in chunk:
-                    message.extend(
-                        [
-                            MessageSegment.mention(delivery.user_id),
+            user_ids = sorted(by_user)
+            for index in range(0, len(user_ids), max_mentions):
+                chunk_users = user_ids[index : index + max_mentions]
+                chunk = [
+                    delivery
+                    for user_id in chunk_users
+                    for delivery in by_user[user_id]
+                ]
+                chunk_events = sorted(
+                    (events[event_id] for event_id in {d.event_id for d in chunk}),
+                    key=lambda event: (event.deadline_at, event.id),
+                )
+                event_numbers = {
+                    event.id: number for number, event in enumerate(chunk_events, 1)
+                }
+                recipients: dict[tuple[int, ...], list[int]] = {}
+                for user_id in chunk_users:
+                    numbers = tuple(sorted({
+                        event_numbers[delivery.event_id]
+                        for delivery in by_user[user_id]
+                    }))
+                    recipients.setdefault(numbers, []).append(user_id)
+                message = [MessageSegment.text("⏰ 【明日方舟截止提醒】\n")]
+                for numbers, users in recipients.items():
+                    labels = "、".join(str(number) for number in numbers)
+                    message.append(MessageSegment.text(f"事项{labels}："))
+                    for user_id in users:
+                        message.extend([
+                            MessageSegment.mention(user_id),
                             MessageSegment.text(" "),
-                        ]
+                        ])
+                    message.append(MessageSegment.text("\n"))
+                for event in chunk_events:
+                    deadline = datetime.fromtimestamp(
+                        event.deadline_at, zone
+                    ).strftime("%Y-%m-%d %H:%M")
+                    days, remaining = divmod(
+                        max(1, (event.deadline_at - now + 59) // 60), 1_440
                     )
-                deadline = datetime.fromtimestamp(
-                    batch.event.deadline_at, ZoneInfo(self.config.timezone)
-                ).strftime("%Y-%m-%d %H:%M")
-                lead = LEAD_LABELS.get(batch.lead_seconds, f"{batch.lead_seconds}秒")
-                body = (
-                    f"\n【明日方舟截止提醒｜提前{lead}】\n"
-                    f"{batch.event.title}\n"
-                    f"截止：{deadline}\n"
-                    f"{batch.event.body}"
-                )
-                if batch.event.source_url:
-                    body += f"\n来源：{batch.event.source_url}"
-                body += (
-                    f"\n其他群成员可发送“@Bot 提醒 订阅 {batch.event.category}”"
-                    "订阅同类通知。"
-                )
-                message.append(MessageSegment.text(body))
+                    hours, minutes = divmod(remaining, 60)
+                    remaining_text = "".join(
+                        f"{value}{unit}"
+                        for value, unit in ((days, "天"), (hours, "小时"), (minutes, "分钟"))
+                        if value
+                    )
+                    body = (
+                        f"\n{event_numbers[event.id]}. {event.title}\n"
+                        f"剩余约{remaining_text}｜截止：{deadline}\n"
+                        f"{event.body}\n"
+                    )
+                    if event.source_url:
+                        body += f"来源：{event.source_url}\n"
+                    message.append(MessageSegment.text(body))
+                categories = " ".join(dict.fromkeys(
+                    event.category for event in chunk_events
+                ))
+                message.append(MessageSegment.text(
+                    f"\n停止同类提醒：@Bot 提醒 取消订阅 {categories}\n"
+                    f"其他群成员可发送“@Bot 提醒 订阅 {categories}”订阅同类通知。"
+                ))
                 try:
                     await bot.send_group_message(
-                        group_id=batch.group_id,
+                        group_id=group_id,
                         message=message,
                     )
                     await self.database.mark_deliveries_sent(
@@ -887,6 +1005,7 @@ class ReminderService:
     def status(self) -> dict[str, Any]:
         return {
             "refresh_running": self._refresh_lock.locked(),
+            "paused_sources": sorted(self._paused_sources),
             "last_sync": dict(self._last_sync),
         }
 

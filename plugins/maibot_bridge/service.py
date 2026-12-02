@@ -19,8 +19,8 @@ from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request, Response
 
-from plugins.manager_suite.database import plugin_config
-from plugins.manager_suite.plugin_settings import plugin_settings
+from plugins.bot_core.database import plugin_config
+from plugins.bot_core.plugin_settings import plugin_settings
 
 from .config import Config
 from .protocol import group_message_event_payload, message_from_onebot

@@ -799,31 +799,12 @@ def combine_stage_scores(rows: list[StageScore]) -> list[StageScore]:
             grouped[row.stage_id][row.mode] = row
 
     results: list[StageScore] = []
-    mode_weights = {"普通": 1.0, "突袭": 0.5}
     for modes in grouped.values():
-        available = [mode for mode in ("普通", "突袭") if mode in modes]
         preferred = max(modes.values(), key=lambda row: (row.typical_score, row.mode))
-        contribution_weights = [
-            mode_weights[mode] * min(100.0, max(0.0, modes[mode].confidence)) / 100
-            for mode in available
-        ]
-        contribution_sum = sum(contribution_weights)
         def combined_value(attribute: str) -> float:
             return getattr(preferred, attribute)
 
-        combined_confidence = (
-            sum(
-                modes[mode].confidence * weight
-                for mode, weight in zip(
-                    available,
-                    contribution_weights,
-                    strict=True,
-                )
-            )
-            / contribution_sum
-            if contribution_sum > 0
-            else 0
-        )
+        combined_confidence = min(row.confidence for row in modes.values())
         sample_count = max(row.sample_count for row in modes.values())
         results.append(
             StageScore(
@@ -853,6 +834,12 @@ def combine_stage_scores(rows: list[StageScore]) -> list[StageScore]:
                 representative_homework_id=preferred.representative_homework_id,
                 threshold_upper=max(row.threshold_upper for row in modes.values()),
                 missing_fields=tuple(sorted({gap for row in modes.values() for gap in row.missing_fields})),
+                variable_difficulty=any(row.variable_difficulty for row in modes.values()),
+                effective_support=min(row.effective_support for row in modes.values()),
+                representative_confidence=preferred.representative_confidence,
+                cost_components_ap=dict(preferred.cost_components_ap),
+                unused_operators=preferred.unused_operators,
+                squad_cost_ap=preferred.squad_cost_ap,
                 low_score_fallback=all(
                     row.low_score_fallback for row in modes.values()
                 ),

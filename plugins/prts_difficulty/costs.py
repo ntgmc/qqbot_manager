@@ -26,6 +26,7 @@ def normalize_cost(value: float, reference: float) -> float:
 class TrainingEstimate:
     ap: float
     missing: tuple[str, ...] = ()
+    components_ap: tuple[tuple[str, float], ...] = ()
 
     @property
     def complete(self) -> bool:
@@ -82,9 +83,9 @@ class CostCatalog:
         row = self.cultivate.get(short_id)
         if not isinstance(row, dict):
             return TrainingEstimate(0.0, ("养成消耗表",))
-        quantities: Counter[str] = Counter()
+        components = {key: Counter() for key in ("leveling", "promotion", "skill", "module")}
 
-        def add(cost: Any) -> None:
+        def add(cost: Any, category: str) -> None:
             if not isinstance(cost, dict):
                 missing.add("养成消耗")
                 return
@@ -93,7 +94,7 @@ class CostCatalog:
                     amount = float(count)
                     if not math.isfinite(amount) or amount < 0:
                         raise ValueError
-                    quantities[str(item)] += amount
+                    components[category][str(item)] += amount
                 except (ValueError, TypeError):
                     missing.add("养成消耗")
 
@@ -138,10 +139,10 @@ class CostCatalog:
                 lmd = self.levels["characterUpgradeCost"][phase]
                 if target - 1 > min(len(exp), len(lmd)):
                     raise ValueError
-                quantities["2001"] += sum(exp[: target - 1]) / 200
-                quantities["4001"] += sum(lmd[: target - 1])
+                components["leveling"]["2001"] += sum(exp[: target - 1]) / 200
+                components["leveling"]["4001"] += sum(lmd[: target - 1])
                 if phase < elite:
-                    quantities["4001"] += self.levels["eliteCost"][info.rarity - 1][
+                    components["promotion"]["4001"] += self.levels["eliteCost"][info.rarity - 1][
                         phase
                     ]
                     evolve = row["evolve"]
@@ -150,14 +151,15 @@ class CostCatalog:
                         if phase < len(evolve)
                         else {}
                         if info.rarity <= 3
-                        else None
+                        else None,
+                        "promotion",
                     )
             skills = row["skills"]
             normal = skills["normal"]
             if min(skill, 7) - 1 > len(normal):
                 raise ValueError
             for cost in normal[: min(skill, 7) - 1]:
-                add(cost)
+                add(cost, "skill")
             if skill > 7:
                 if skill_index is None or not 1 <= skill_index <= len(skills["elite"]):
                     missing.add("专精技能编号")
@@ -166,7 +168,7 @@ class CostCatalog:
                     if skill - 7 > len(costs):
                         raise ValueError
                     for cost in costs[: skill - 7]:
-                        add(cost)
+                        add(cost, "skill")
             if module:
                 target = requirement.module_level if "module_level" in fields else 1
                 if not 1 <= target <= 3:
@@ -174,18 +176,24 @@ class CostCatalog:
                 for rank in range(1, target + 1):
                     costs = module["itemCost"][str(rank)]
                     for cost in costs:
-                        add({cost["id"]: cost["count"]})
+                        add({cost["id"]: cost["count"]}, "module")
         except (KeyError, IndexError, TypeError, ValueError):
             missing.add("练度或消耗无效")
-        total = 0.0
-        for item, quantity in quantities.items():
-            if not math.isfinite(quantity) or quantity < 0:
-                missing.add("养成消耗")
-                continue
-            if quantity == 0:
-                continue
-            if item not in self.values:
-                missing.add(f"材料价格.{item}")
-            else:
-                total += quantity * self.values[item]
-        return TrainingEstimate(round(total, 6), tuple(sorted(missing)))
+        totals = {}
+        for category, quantities in components.items():
+            total = 0.0
+            for item, quantity in quantities.items():
+                if not math.isfinite(quantity) or quantity < 0:
+                    missing.add("养成消耗")
+                    continue
+                if quantity == 0:
+                    continue
+                if item not in self.values:
+                    missing.add(f"材料价格.{item}")
+                else:
+                    total += quantity * self.values[item]
+            totals[category] = total
+        return TrainingEstimate(
+            round(sum(totals.values()), 6), tuple(sorted(missing)),
+            tuple((key, round(value, 6)) for key, value in totals.items()),
+        )

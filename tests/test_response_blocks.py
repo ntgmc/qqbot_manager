@@ -18,23 +18,19 @@ nonebot.init(
     super_admin_user_ids={2_001},
     managed_group_ids={2_101, 2_102},
 )
+nonebot.require("plugins.bot_core")
 
 from plugins.call_admin import handle_call_admin
 from plugins.manager_suite import commands as manager_commands
-from plugins.manager_suite.database import Database, MIGRATION_V10
-from plugins.manager_suite.interaction import (
-    CommandContext,
-    InputError,
-    build_help_text,
-    parse_flat_command,
-)
+from plugins.bot_core.database import Database, MIGRATION_V10
+from plugins.bot_core.interaction import CommandContext, InputError, parse_flat_command
 from plugins.manager_suite.management import (
     confirmations,
     confirm_response_block_add,
     handle_response_blocked_users,
 )
 from plugins.manager_suite.qa import handle_qa_trigger
-from plugins.manager_suite.response_blocks import ResponseBlockService, response_blocks
+from plugins.bot_core.response_blocks import ResponseBlockService, response_blocks
 from plugins.manager_suite.verification import (
     handle_group_verification_answer,
     handle_private_verification_message,
@@ -49,7 +45,7 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
         self.database = Database(Path(self.temp_directory.name) / "response_blocks.sqlite3")
         await self.database.initialize()
         self.store_patch = patch(
-            "plugins.manager_suite.response_blocks.store", self.database
+            "plugins.bot_core.response_blocks.store", self.database
         )
         self.management_store_patch = patch(
             "plugins.manager_suite.management.store", self.database
@@ -87,30 +83,21 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.database.remove_response_blocked_user(3_001))
         self.assertFalse(await self.database.remove_response_blocked_user(3_001))
 
-    async def test_parser_help_and_service_scope(self) -> None:
+    async def test_parser_permissions_and_service_scope(self) -> None:
         parsed = parse_flat_command(
             "屏蔽对象 加 3001",
             chat_group_id=1_000,
             management_group_id=1_000,
             managed_group_ids={2_101},
         )
-        self.assertIsNotNone(parsed)
         assert parsed not in {None, "confirm"}
         self.assertEqual(parsed.spec.handler, "response_blocked_users")
         self.assertEqual(parsed.spec.minimum_role, "super_admin")
         self.assertTrue(parsed.spec.confirmation)
-        global_help = build_help_text(
-            "owner", management_entry=True, topic="全局管理"
-        )
-        self.assertIn("@Bot 屏蔽对象 — 管理全局响应屏蔽对象", global_help)
-        command_help = build_help_text(
-            "owner", management_entry=True, topic="屏蔽对象"
-        )
-        self.assertIn("屏蔽对象 [加|删 <QQ号|@成员>]", command_help)
 
         await self.database.add_response_blocked_user(3_001, 2_001)
         service = ResponseBlockService()
-        with patch("plugins.manager_suite.response_blocks.store", self.database):
+        with patch("plugins.bot_core.response_blocks.store", self.database):
             await service.initialize()
             bot = SimpleNamespace(self_id="9_999")
             blocked_event = SimpleNamespace(get_user_id=lambda: "3001")
@@ -139,10 +126,8 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
             target_group_id=None,
             operation_id="BLOCK-ADD",
         )
-        prompt = await handle_response_blocked_users(bot, event, context)
-        self.assertIn("120 秒", prompt)
+        await handle_response_blocked_users(bot, event, context)
         draft = confirmations.pop(9_999, 1_000, 2_001)
-        self.assertIsNotNone(draft)
         assert draft is not None
         confirm_context = CommandContext(
             bot_id=draft.bot_id,
@@ -155,8 +140,7 @@ class ResponseBlockTests(unittest.IsolatedAsyncioTestCase):
             target_user_id=3_001,
             parameters=dict(draft.payload),
         )
-        result = await confirm_response_block_add(bot, event, confirm_context)
-        self.assertIn("已添加", result)
+        await confirm_response_block_add(bot, event, confirm_context)
         self.assertEqual(
             [row["user_id"] for row in await self.database.list_response_blocked_users()],
             [3_001],

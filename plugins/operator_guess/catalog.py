@@ -730,15 +730,15 @@ class OperatorCatalog:
     def status_text(self) -> str:
         if self.cache_warming:
             processed = self.cache_completed + self.cache_skipped
-            retry_text = (
-                f"，剩余 {self.cache_retrying} 项"
-                if self.cache_retrying
-                else ""
-            )
+            details = []
+            if self.cache_skipped:
+                details.append(f"跳过 {self.cache_skipped}")
+            if self.cache_retrying:
+                details.append(f"剩余 {self.cache_retrying} 项")
+            detail = f"（{'，'.join(details)}）" if details else ""
             return (
-                f"猜干员本地资源缓存中：已处理 {processed}/{self.cache_total} 项"
-                f"（成功 {self.cache_completed}，跳过 {self.cache_skipped}{retry_text}）。"
-                "缓存完成前暂不开局。"
+                f"正在缓存猜干员资源：已处理 {processed}/{self.cache_total} 项{detail}。"
+                "缓存完成后才能开局。"
             )
         if self.ready:
             portraits = sum(
@@ -753,7 +753,7 @@ class OperatorCatalog:
             )
             return (
                 f"猜干员本地资源已就绪：{portraits} 张立绘、"
-                f"{skills} 个技能图标，游戏出题不再访问远端。"
+                f"{skills} 个技能图标，出题时无需访问远端。"
             )
         detail = f"：{self.last_error}" if self.last_error else "。"
         return f"猜干员资源索引尚未就绪{detail}"
@@ -779,7 +779,7 @@ class OperatorCatalog:
     def _hints(self, operator: OperatorInfo) -> list[str]:
         hints = [f"TA是{operator.rarity}星{operator.profession}干员"]
         if len(operator.name) > 1:
-            hints.append(f"TA的代号里有一个字是【{self.rng.choice(operator.name)}】")
+            hints.append(f"TA的代号里有【{self.rng.choice(operator.name)}】这个字")
         self.rng.shuffle(hints)
         return hints
 

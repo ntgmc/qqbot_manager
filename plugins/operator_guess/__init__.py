@@ -1,6 +1,10 @@
 """Arknights operator guessing game with seasonal scoring."""
 
+from nonebot import require
 from nonebot.plugin import PluginMetadata
+
+
+require("plugins.bot_core")
 
 
 __plugin_meta__ = PluginMetadata(

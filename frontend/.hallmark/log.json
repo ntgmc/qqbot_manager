@@ -1,0 +1,40 @@
+[
+  {
+    "date": "2026-10-03",
+    "macrostructure": "Stat-Led",
+    "theme": "Coral",
+    "theme_axes": "warm-light / roman-sans / warm-coral",
+    "enrichment": "none",
+    "nav": "N1b",
+    "footer": "Ft1",
+    "brief": "QQ Bot admin: real managed-group count, top navigation, group table and daily action list",
+    "self_critique": {
+      "philosophy": 4,
+      "hierarchy": 4,
+      "execution": 4,
+      "specificity": 4,
+      "restraint": 5,
+      "variety": 5
+    },
+    "validation": {
+      "viewports": [320, 375, 414, 768, 1024, 1280, 1440],
+      "themes": ["light", "dark"],
+      "contrast": "Browser canvas WCAG ratios: text >=4.5, focus and controls >=3",
+      "keyboard": "Native dialog focus, command palette arrows/Enter/Escape, visible focus",
+      "review": "Applicable visual gates reviewed against screenshots and source; no blanket 58/58 claim",
+      "scope_notes": [
+        "Local display/body fonts retained for offline and Chinese rendering; no webfont requests",
+        "Functional admin tables, technical monospace and existing safety confirmations preserved"
+      ]
+    }
+  },
+  {
+    "date": null,
+    "macrostructure": "Workbench",
+    "theme": "Cobalt",
+    "enrichment": "none",
+    "nav": "N13",
+    "footer": "Ft2",
+    "brief": "Previous repository design inferred from ../tokens.css stamp"
+  }
+]

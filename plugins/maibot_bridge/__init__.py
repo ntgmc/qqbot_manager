@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from nonebot import get_driver, get_plugin_config, logger, on_type
+from nonebot import get_driver, get_plugin_config, logger, on_type, require
 from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import GroupMessageEvent
 from nonebot.plugin import PluginMetadata
 
-from plugins.manager_suite.database import plugin_config, store
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.response_blocks import response_blocks
-from plugins.manager_suite.utils import ai_response_suppressed
+require("plugins.bot_core")
+
+from plugins.bot_core.database import plugin_config, store
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import ai_response_suppressed
 
 from .config import Config
 from .service import MaiBotBridgeService
@@ -16,8 +18,8 @@ from .service import MaiBotBridgeService
 
 __plugin_meta__ = PluginMetadata(
     name="MaiBot 群聊桥接",
-    description="将受控群消息桥接到独立 MaiBot，并限制其只能安全发送群消息",
-    usage="由主人通过“配置 插件 <群> MaiBot群聊 开|关”按群启停",
+    description="将已启用群的消息转发给独立运行的 MaiBot，并限制它能向哪些群发消息",
+    usage="由 Bot 所有者通过“配置 插件 <群> MaiBot群聊 开|关”按群开启或关闭",
 )
 
 

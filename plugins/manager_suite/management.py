@@ -4,7 +4,9 @@ import asyncio
 import csv
 import json
 import os
+import shutil
 import signal
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -17,15 +19,16 @@ from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import FriendMessageEvent, GroupMessageEvent, MessageEvent
 from nonebot.adapters.milky.message import Message, MessageSegment
 
+from plugins.bot_core.markdown import render_markdown_to_pngs, run_render_job
 from plugins.versions import PLUGIN_VERSIONS
 
-from .database import (
+from plugins.bot_core.database import (
     DEFAULT_MANAGEMENT_GROUP_ID,
     DEFAULT_MANAGEMENT_GROUP_NAME,
     plugin_config,
     store,
 )
-from .interaction import (
+from plugins.bot_core.interaction import (
     CommandContext,
     ConfirmationDraft,
     ConfirmationStore,
@@ -42,6 +45,7 @@ from .interaction import (
     validate_alias,
 )
 from .llm_client import LLMClient, LLMNotConfiguredError, LLMResponseError
+from .capacity import format_group_capacity, query_group_capacity
 from .locks import lock_all_groups, lock_group, unlock_all_groups, unlock_group
 from .member_stats import (
     execute_member_cleanup,
@@ -51,11 +55,10 @@ from .member_stats import (
     get_cleanup_candidates,
     get_protected_user_ids,
     scan_group,
-    select_cleanup_batch,
 )
-from .notifications import send_owner_alert
-from .permissions import permissions, target_group_ids
-from .plugin_settings import PLUGIN_LABELS, plugin_settings
+from plugins.bot_core.notifications import send_owner_alert
+from plugins.bot_core.permissions import permissions, target_group_ids
+from plugins.bot_core.plugin_settings import PLUGIN_LABELS, plugin_settings
 from .policy import (
     GroupRiskPolicy,
     behavior_risk_tracker,
@@ -79,11 +82,12 @@ from .qa import (
     validate_qa_payload,
     validate_qa_question,
 )
-from .report_renderer import render_markdown_to_pngs
-from .response_blocks import response_blocks
-from .runtime_status import render_runtime_status
-from .runtime_config import runtime_settings
-from .utils import format_timestamp, mark_bot_command_handled
+from .join_requests import confirm_join_review, handle_join_review
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.runtime_status import COLLECTION_VERSION, render_runtime_status
+from plugins.bot_core.runtime_config import runtime_settings
+from plugins.bot_core.utils import format_timestamp, mark_bot_command_handled
+from plugins.bot_core.update_diagnostics import UpdateDiagnostics
 
 
 confirmations = ConfirmationStore()
@@ -100,6 +104,8 @@ RESTART_NOTIFICATION_PATH = (
 )
 restart_plugin_task: asyncio.Task[None] | None = None
 restart_notification_lock = asyncio.Lock()
+# ponytail: one updater per process; use a file lock if multiple Bot processes share a checkout.
+plugin_update_lock = asyncio.Lock()
 
 
 @dataclass(slots=True)
@@ -216,7 +222,7 @@ def _parse_int(
         raise InputError(f"{name}必须是整数。", example=example)
     number = int(value)
     if number < minimum or number > maximum:
-        raise InputError(f"{name}必须在 {minimum}–{maximum} 之间。", example=example)
+        raise InputError(f"{name}必须在 {minimum} 至 {maximum} 之间。", example=example)
     return number
 
 
@@ -270,7 +276,7 @@ def _parse_title_request_settings(
             raise InputError("关闭头衔申请时不接受其他参数。", example="@Bot 头衔申请 关")
         return False, None, None, None
     if len(parts) % 2 == 0:
-        raise InputError("活跃度条件必须按“名称 数值”成对填写。", example=example)
+        raise InputError("活跃度条件请按“名称 数值”填写。", example=example)
 
     limits = {
         "等级": (0, 100),
@@ -350,8 +356,16 @@ async def _split_management_scope(
     return primary, text
 
 
-def _management_group_targets(management_group_id: int) -> set[int]:
-    return target_group_ids(management_group_id)
+def _command_group_targets(ctx: CommandContext | None) -> set[int]:
+    allowed = ctx.parameters.get("web_group_ids") if ctx is not None else None
+    targets = target_group_ids()
+    return targets if allowed is None else targets & set(allowed)
+
+
+def _management_group_targets(
+    management_group_id: int, ctx: CommandContext | None = None,
+) -> set[int]:
+    return target_group_ids(management_group_id) & _command_group_targets(ctx)
 
 
 def _validate_management_group_name(value: str) -> str:
@@ -375,7 +389,7 @@ def _validate_management_group_name(value: str) -> str:
         or name.isdecimal()
         or name in reserved
     ):
-        raise InputError("分组名须为 1–20 个无空白非纯数字字符，且不能使用保留词。")
+        raise InputError("分组名长度为 1 至 20 个字符，不能含空白、只用数字或使用保留词。")
     return name
 
 
@@ -392,7 +406,7 @@ async def _resolve_managed_group_token(token: str) -> int:
 async def _resolve_plugin_group_token(token: str) -> int:
     group_id = await _resolve_group_chat_token(token)
     if not plugin_settings.is_group_enabled(group_id):
-        raise InputError("群聊尚未启用。先使用“配置 群聊”开启。")
+        raise InputError("群聊尚未启用，请先使用“配置 群聊”开启。")
     return group_id
 
 
@@ -424,7 +438,7 @@ async def _describe_group_chat_settings(group_token: str = "") -> str:
     )
     if not group_ids:
         return "暂无已配置群聊，群聊默认关闭。"
-    lines = ["群聊配置："]
+    lines = ["⚙️ 群聊配置："]
     for group_id in group_ids:
         alias = f"（{aliases[group_id]}）" if group_id in aliases else ""
         lines.append(
@@ -445,7 +459,7 @@ async def _describe_plugin_settings(group_token: str = "") -> str:
     )
     if not group_ids:
         return "暂无已开启群聊可配置插件。"
-    lines = ["群插件配置："]
+    lines = ["⚙️ 群插件配置："]
     for group_id in group_ids:
         alias = f"（{aliases[group_id]}）" if group_id in aliases else ""
         states = "｜".join(
@@ -497,11 +511,12 @@ def _member_target(
     ctx: CommandContext,
     *,
     allow_remainder: bool,
+    allow_reply: bool = False,
 ) -> tuple[int, str]:
     arguments = ctx.command.arguments.strip()
     if len(ctx.mentions) > 1:
         raise InputError(
-            "必须且只能指定一名目标成员。",
+            "此命令一次只能指定一名目标成员。",
             example=f"@Bot {ctx.command.spec.usage}",
         )
     if ctx.mentions:
@@ -510,6 +525,33 @@ def _member_target(
         return ctx.mentions[0], arguments
 
     head, separator, remainder = arguments.partition(" ")
+    if (
+        allow_reply
+        and (ctx.reply_message_seq is not None or ctx.parameters.get("reply_present"))
+        and ctx.reply_sender_id != ctx.bot_id
+        and (
+            not head.isdecimal()
+            or (
+                not remainder.strip()
+                and ctx.command.spec.handler in {"mute", "recent_speech"}
+            )
+        )
+    ):
+        if (
+            ctx.command.is_management_entry
+            or ctx.target_group_id != ctx.chat_group_id
+            or ctx.reply_sender_id is None
+            or ctx.reply_sender_id <= 0
+        ):
+            raise InputError(
+                "无法从回复确定本群目标，请明确填写 QQ 号或 @成员。",
+                example=f"@Bot {'<群> ' if ctx.command.is_management_entry else ''}{ctx.command.spec.usage}",
+            )
+        if not ctx.parameters.get("bot_mentioned"):
+            raise InputError("回复指定成员时必须同时 @Bot。")
+        if not allow_remainder and arguments:
+            raise InputError("此命令不接受额外参数。")
+        return ctx.reply_sender_id, arguments
     if not head.isdecimal():
         prefix = "@Bot <群> " if ctx.command.is_management_entry else "@Bot "
         raise InputError(
@@ -525,6 +567,7 @@ def _member_targets(
     ctx: CommandContext,
     *,
     allow_remainder: bool,
+    allow_reply: bool = False,
 ) -> tuple[tuple[int, ...], str]:
     arguments = ctx.command.arguments.strip()
     if ctx.mentions:
@@ -538,10 +581,11 @@ def _member_targets(
     else:
         head, separator, tail = arguments.partition(" ")
         values = head.split(",")
-        if len(values) == 1:
+        if len(values) == 1 or (allow_reply and not head[:1].isdecimal()):
             user_id, remainder = _member_target(
                 ctx,
                 allow_remainder=allow_remainder,
+                allow_reply=allow_reply,
             )
             return (user_id,), remainder
         if any(not value.isdecimal() for value in values):
@@ -565,7 +609,7 @@ def _qq_target(
     example: str,
 ) -> int:
     if len(ctx.mentions) > 1:
-        raise InputError("必须且只能指定一个 QQ 号或 @成员。", example=example)
+        raise InputError("此命令需要一个 QQ 号或一个 @成员。", example=example)
     if ctx.mentions:
         if value.strip():
             raise InputError("QQ 号和 @成员只能选择一种。", example=example)
@@ -696,7 +740,7 @@ async def _start_write(ctx: CommandContext, action: str | None = None) -> None:
             outcome="pending",
         )
     except Exception as error:
-        raise PlatformFailure("审计存储不可用，写操作未执行。") from error
+        raise PlatformFailure("无法保存审计记录，操作未执行。") from error
     ctx.parameters["audit_started"] = True
 
 
@@ -761,7 +805,8 @@ async def _save_draft(
         )
     )
     ctx.parameters["audit_started"] = True
-    return f"{prompt}；120 秒内发送 @Bot 确认"
+    prefix = "@Bot " if ctx.chat_group_id > 0 else ""
+    return f"⚠️ {prompt}\n请在 120 秒内发送：{prefix}确认"
 
 
 async def execute_command(
@@ -797,6 +842,7 @@ async def execute_confirmation(
         "global_lock": "super_admin",
         "blacklist_clear": "owner",
         "join_verification_update": "group_owner",
+        "join_review_update": "admin",
         "runtime_config_update": "owner",
         "group_chat_update": "owner",
         "plugin_group_update": "owner",
@@ -935,6 +981,7 @@ async def handle_recall(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     await _start_write(ctx, "batch_recall")
     succeeded = 0
     failed = 0
+    failed_user_ids: set[int] = set()
     requested = count * max(1, len(target_user_ids))
     target_filters: tuple[int | None, ...] = target_user_ids or (None,)
     for target_user_id in target_filters:
@@ -964,6 +1011,7 @@ async def handle_recall(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
                     )
                 except Exception:
                     failed += 1
+                    failed_user_ids.add(int(row["sender_id"]))
                 else:
                     succeeded += 1
                     await store.mark_recalled(
@@ -978,13 +1026,17 @@ async def handle_recall(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     await _finish_write(
         ctx,
         outcome=outcome,
-        detail=f"targets={','.join(map(str, target_user_ids))};requested={requested};succeeded={succeeded};failed={failed}",
+        detail=f"targets={','.join(map(str, target_user_ids))};requested={requested};succeeded={succeeded};failed={failed};failed_users={','.join(map(str, sorted(failed_user_ids)))}",
     )
-    return f"已撤回 {succeeded}/{requested} 条：{failed}条平台拒绝"
+    failure_text = (
+        f"\n平台拒绝 QQ：{','.join(map(str, sorted(failed_user_ids)))}"
+        if failed_user_ids else ""
+    )
+    return f"已撤回 {succeeded}/{requested} 条：{failed}条平台拒绝{failure_text}"
 
 
 async def handle_mute(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    user_ids, remainder = _member_targets(ctx, allow_remainder=True)
+    user_ids, remainder = _member_targets(ctx, allow_remainder=True, allow_reply=True)
     requested_user_ids = user_ids
     user_ids, skipped_user_ids = await _validate_targets(bot, ctx, user_ids)
     if not user_ids:
@@ -1021,7 +1073,11 @@ async def handle_mute(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
     skipped_text = (
         f"，{_skipped_targets_text(skipped_user_ids)}" if skipped_user_ids else ""
     )
-    return f"已{action} {len(user_ids) - len(failures)}/{len(requested_user_ids)} 人：{len(failures)}人平台拒绝{skipped_text}"
+    failure_text = (
+        f"\n平台拒绝 QQ：{','.join(str(user_id) for user_id, _ in failures)}"
+        if failures else ""
+    )
+    return f"已{action} {len(user_ids) - len(failures)}/{len(requested_user_ids)} 人：{len(failures)}人平台拒绝{skipped_text}{failure_text}"
 
 
 async def handle_kick(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -1054,7 +1110,11 @@ async def handle_kick(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
     skipped_text = (
         f"，{_skipped_targets_text(skipped_user_ids)}" if skipped_user_ids else ""
     )
-    return f"已踢出 {len(user_ids) - len(failures)}/{len(requested_user_ids)} 人：{len(failures)}人平台拒绝{skipped_text}"
+    failure_text = (
+        f"\n平台拒绝 QQ：{','.join(str(user_id) for user_id, _ in failures)}"
+        if failures else ""
+    )
+    return f"已踢出 {len(user_ids) - len(failures)}/{len(requested_user_ids)} 人：{len(failures)}人平台拒绝{skipped_text}{failure_text}"
 
 
 async def handle_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -1107,12 +1167,12 @@ async def handle_unset_admin(bot: Bot, event: MessageEvent, ctx: CommandContext)
         ctx,
         action="unset_admin",
         payload={"command": ctx.command},
-        prompt=f"将撤销 {user_id} 的群管理员",
+        prompt=f"将撤销 {user_id} 的群管理员身份",
     )
 
 
 async def handle_warn(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    user_ids, reason = _member_targets(ctx, allow_remainder=True)
+    user_ids, reason = _member_targets(ctx, allow_remainder=True, allow_reply=True)
     requested_user_ids = user_ids
     user_ids, skipped_user_ids = await _validate_targets(bot, ctx, user_ids)
     if not user_ids:
@@ -1131,14 +1191,12 @@ async def handle_warn(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
                 issuer_role=ctx.actor_role,
                 reason=reason or "未填写原因",
             )
-            count = await store.count_active_violations(
-                group_id=int(ctx.target_group_id), user_id=user_id
-            )
+            count = await store.count_active_violations(user_id=user_id)
             behavior_risk_tracker.mark_warned(
                 int(ctx.target_group_id), user_id, count
             )
             counts.append(f"{user_id}:{count}")
-            if count >= 3:
+            if count >= 2:
                 try:
                     await bot.kick_group_member(
                         group_id=int(ctx.target_group_id),
@@ -1152,12 +1210,32 @@ async def handle_warn(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
                         ctx.target_group_id,
                         user_id,
                     )
-            if count < 3:
-                lines.append(f"已警告 {user_id}：当前有效违规 {count}/3")
+            if count < 2:
+                lines.append(f"已警告 {user_id}：累计警告 {count}/2")
             elif user_id in kick_failed_ids:
-                lines.append(f"已警告 {user_id}：有效违规 {count} 次，自动踢出失败")
+                lines.append(
+                    f"已警告 {user_id}：累计警告 {count} 次，自动踢出失败，"
+                    "请手动踢出该成员"
+                )
             else:
-                lines.append(f"已警告并踢出 {user_id}：有效违规 {count} 次")
+                lines.append(f"已警告并踢出 {user_id}：累计警告 {count} 次")
+            if count >= 2:
+                first = (await store.list_violations(
+                    user_id=user_id, oldest_first=True, limit=1,
+                ))[0]
+                first_group_id = int(first["group_id"])
+                try:
+                    group = await bot.get_group_info(group_id=first_group_id, no_cache=False)
+                except Exception:
+                    group_label = str(first_group_id)
+                else:
+                    group_label = f"{group.group_name}（{first_group_id}）"
+                lines.append(
+                    f"首次警告（{user_id}）：\n"
+                    f"群：{group_label}\n"
+                    f"时间：{format_timestamp(int(first['created_at']), plugin_config.timezone)}\n"
+                    f"原因：{first['reason']}"
+                )
     except Exception as error:
         await _finish_write(
             ctx,
@@ -1178,17 +1256,13 @@ async def handle_warn(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
 async def handle_violations(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     user_id, _ = _member_target(ctx, allow_remainder=False)
     await _validate_target(bot, ctx, user_id)
-    rows = await store.list_violations(
-        group_id=int(ctx.target_group_id), user_id=user_id, limit=10
-    )
-    total = await store.count_active_violations(
-        group_id=int(ctx.target_group_id), user_id=user_id
-    )
+    rows = await store.list_violations(user_id=user_id, limit=10)
+    total = await store.count_active_violations(user_id=user_id)
     if total == 0:
-        return f"{user_id} 在本群没有有效违规"
-    lines = [f"{user_id} 当前有效违规 {total} 次（最近 {len(rows)} 条）："]
+        return f"{user_id} 没有未撤销的警告"
+    lines = [f"{user_id} 累计警告 {total} 次（最近 {len(rows)} 条）："]
     lines.extend(
-        f"#{row['id']} {format_timestamp(int(row['created_at']), plugin_config.timezone)} "
+        f"#{row['id']} 群 {row['group_id']} {format_timestamp(int(row['created_at']), plugin_config.timezone)} "
         f"签发人 {row['issuer_id']}：{row['reason']}"
         for row in rows
     )
@@ -1202,9 +1276,7 @@ async def handle_revoke_warning(bot: Bot, event: MessageEvent, ctx: CommandConte
     count = 1 if not remainder else (
         1 if all_requested else _parse_int(remainder, name="撤警次数", minimum=1, maximum=1000)
     )
-    rows = await store.list_violations(
-        group_id=int(ctx.target_group_id), user_id=user_id, limit=1000
-    )
+    rows = await store.list_violations(user_id=user_id, limit=1000)
     eligible: list[int] = []
     skipped = 0
     for row in rows:
@@ -1217,12 +1289,10 @@ async def handle_revoke_warning(bot: Bot, event: MessageEvent, ctx: CommandConte
             skipped += 1
     await _start_write(ctx)
     revoked = await store.revoke_violations(eligible, revoked_by=ctx.actor_id)
-    remaining = await store.count_active_violations(
-        group_id=int(ctx.target_group_id), user_id=user_id
-    )
+    remaining = await store.count_active_violations(user_id=user_id)
     behavior_risk_tracker.mark_warned(int(ctx.target_group_id), user_id, remaining)
     await _finish_write(ctx, outcome="success", detail=f"revoked={revoked};skipped={skipped}")
-    return f"已撤销 {revoked} 条警告，因权限跳过 {skipped} 条"
+    return f"已撤销 {revoked} 条警告" + (f"，因权限跳过 {skipped} 条" if skipped else "")
 
 
 async def handle_forbidden_words(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -1238,7 +1308,7 @@ async def handle_forbidden_words(bot: Bot, event: MessageEvent, ctx: CommandCont
     word = word.strip()
     normalized = normalize_forbidden_text(word)
     if not normalized:
-        raise InputError("违禁词归一化后不能为空。")
+        raise InputError("违禁词处理后不能为空。")
     await policy_cache.ensure_initialized()
     target_group_id = int(ctx.target_group_id)
     management_group_id = policy_cache.snapshot.management_group_id_for(
@@ -1347,11 +1417,6 @@ async def handle_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) -> 
         max_level=max_level,
         protected_user_ids=get_protected_user_ids(bot),
     )
-    selected, _ = select_cleanup_batch(
-        result,
-        candidates,
-        min_remaining_members=plugin_config.cleanup_min_remaining_members,
-    )
     preview = format_cleanup_simulation(
         result,
         days,
@@ -1365,7 +1430,7 @@ async def handle_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) -> 
             "command": ctx.command,
             "days": days,
             "max_level": max_level,
-            "candidate_ids": [int(member.user_id) for member in selected],
+            "candidate_ids": [int(member.user_id) for member in candidates],
         },
         prompt=preview,
     )
@@ -1448,7 +1513,7 @@ async def handle_title_request(
 ) -> str:
     title = ctx.command.arguments.strip()
     if not title:
-        raise InputError("填写希望申请的头衔。", example="@Bot 申请头衔 热心群友")
+        raise InputError("请填写想申请的头衔。", example="@Bot 申请头衔 热心群友")
     if _group_title_utf16_units(title) > GROUP_TITLE_MAX_UTF16_UNITS:
         raise InputError(f"申请头衔最多为 6 个汉字或 3 个 emoji。\n申请头衔：{title}")
 
@@ -1538,14 +1603,14 @@ async def handle_title_request(
         or str(ctx.actor_id)
     )
     message = (
-        "【群头衔申请】\n"
+        "📝 【群头衔申请】\n"
         f"群：{group_label}\n"
         f"申请人：{applicant_name}（{ctx.actor_id}）\n"
         f"申请头衔：{title}\n"
         f"当前活跃度：群等级 {level}，入群 {join_days} 天，"
         f"连续发言 {streak_days} 天\n"
-        f"放行条件：{_title_request_condition_text(setting)}\n"
-        "是否授予由群主判断。"
+        f"申请条件：{_title_request_condition_text(setting)}\n"
+        f"请群主在 QQ 群 {group_id} 的成员管理中，为成员 {ctx.actor_id} 设置头衔或告知不予授予。"
     )
     try:
         await bot.send_private_message(
@@ -1554,7 +1619,7 @@ async def handle_title_request(
         )
     except Exception as error:
         raise PlatformFailure(f"私聊群主失败，申请未转发。稍后重试。\n申请头衔：{title}") from error
-    return f"已将头衔申请私聊转发给群主。等待群主处理。\n申请头衔：{title}"
+    return f"头衔申请已私聊发给群主，请等待处理。\n申请头衔：{title}"
 
 
 async def handle_status(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -1566,7 +1631,7 @@ async def handle_status(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
         *await _group_welcome_values(int(ctx.target_group_id))
     )
     return (
-        f"群状态：{group.group_name}（{group.group_id}）\n"
+        f"📊 群状态：{group.group_name}（{group.group_id}）\n"
         f"人数：{group.member_count}/{group.max_member_count}\n"
         f"最近扫描：{format_timestamp(last_scan, plugin_config.timezone) if last_scan else '从未'}\n"
         f"自动清理：{'开' if auto else '关'}\n"
@@ -1591,11 +1656,14 @@ async def _restart_nonebot_service() -> None:
 
 
 def _schedule_plugin_restart(
-    action: str, *, previous_versions: dict[str, str] | None = None
+    action: str, *, previous_versions: dict[str, str] | None = None,
+    operation_id: str | None = None, diagnostic_path: str | None = None,
 ) -> None:
     payload: dict[str, Any] = {"action": action, "pid": os.getpid()}
     if previous_versions is not None:
         payload["previous_versions"] = previous_versions
+    if operation_id is not None:
+        payload.update(operation_id=operation_id, diagnostic_path=diagnostic_path)
     try:
         RESTART_NOTIFICATION_PATH.write_text(
             json.dumps(payload),
@@ -1630,6 +1698,8 @@ async def notify_plugin_restart_completed(bot: Bot) -> None:
             RESTART_NOTIFICATION_PATH.unlink(missing_ok=True)
             return
 
+        if payload.get("action") == "update" and payload.get("operation_id"):
+            message += f"\n{_update_diagnostic_location(payload['operation_id'])}"
         if payload.get("action") == "update":
             previous_versions = payload.get("previous_versions")
             if isinstance(previous_versions, dict):
@@ -1656,38 +1726,81 @@ async def handle_restart_plugin(
 ) -> str:
     del bot, event, ctx
 
+    _ensure_plugin_maintenance_idle()
     _schedule_plugin_restart("restart")
     return "正在重启插件。重启后旧管理后台链接和会话会失效，重新发送“管理后台”即可获取新链接。"
+
+
+def _new_update_diagnostics() -> UpdateDiagnostics:
+    return UpdateDiagnostics(
+        plugin_config.message_database_path.parent / "update_logs", new_operation_id(),
+        settings={**driver.config.model_dump(), **plugin_config.model_dump()},
+    )
+
+
+def _update_diagnostic_location(operation_id: str) -> str:
+    return f"操作编号：{operation_id}\n诊断位置：update_logs/{operation_id}.jsonl"
+
+
+def _record_update_failure(diagnostics: UpdateDiagnostics, error: BaseException) -> None:
+    detail = f"{type(error).__name__}: {error}"
+    if error.__cause__ is not None:
+        detail += f"\n{type(error.__cause__).__name__}: {error.__cause__}"
+    try:
+        diagnostics.record(
+            "update_finished", status="cancelled" if isinstance(error, asyncio.CancelledError) else "failed",
+            error=diagnostics.redact(detail)[:2000],
+        )
+    except OSError:
+        logger.warning("无法写入更新诊断日志：操作编号 {}，请检查服务端权限和磁盘", diagnostics.operation_id)
+
+
+def _close_update_diagnostics(diagnostics: UpdateDiagnostics) -> None:
+    try:
+        diagnostics.close()
+    except OSError:
+        logger.warning("更新诊断日志关闭失败：操作编号 {}，请检查服务端权限和磁盘", diagnostics.operation_id)
 
 
 async def _run_plugin_update_step(
     *command: str,
     label: str,
-    timeout_seconds: int,
-) -> None:
+    timeout_seconds: float,
+    diagnostics: UpdateDiagnostics | None = None,
+) -> str:
+    if diagnostics is not None:
+        return await diagnostics.run(*command, cwd=REPOSITORY_ROOT, label=label, timeout_seconds=timeout_seconds)
+    diagnostics = _new_update_diagnostics()
     try:
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=REPOSITORY_ROOT,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            returncode = await asyncio.wait_for(
-                process.wait(),
-                timeout=timeout_seconds,
-            )
-        except asyncio.TimeoutError as error:
-            process.kill()
-            await process.wait()
-            raise PlatformFailure(f"{label}超时，未重启插件。") from error
-    except PlatformFailure:
-        raise
-    except Exception as error:
-        raise PlatformFailure(f"{label}执行失败，未重启插件。") from error
-    if returncode != 0:
-        raise PlatformFailure(f"{label}失败，未重启插件。")
+        diagnostics.open(collection_version=COLLECTION_VERSION, plugin_versions=dict(PLUGIN_VERSIONS), repository=str(REPOSITORY_ROOT))
+        return await diagnostics.run(*command, cwd=REPOSITORY_ROOT, label=label, timeout_seconds=timeout_seconds)
+    except BaseException as error:
+        _record_update_failure(diagnostics, error)
+        if not isinstance(error, Exception):
+            raise
+        raise PlatformFailure(f"更新失败。\n{_update_diagnostic_location(diagnostics.operation_id)}") from None
+    finally:
+        _close_update_diagnostics(diagnostics)
+
+
+def _ensure_plugin_maintenance_idle() -> None:
+    if plugin_update_lock.locked():
+        raise PlatformFailure("插件正在更新，暂不能再次更新或重启。等待更新结果。")
+    if restart_plugin_task is not None and not restart_plugin_task.done():
+        raise PlatformFailure("插件正在重启，等待 Bot 重新连接后再操作。")
+
+
+def _deploy_web_frontend(build: Path) -> None:
+    if not (build / "index.html").is_file() or not (build / "assets").is_dir():
+        raise PlatformFailure("前端构建产物不完整，未部署或重启插件。")
+    destination = REPOSITORY_ROOT / "frontend" / "dist"
+    try:
+        destination.mkdir(parents=True, exist_ok=True)
+        # Keep old hashed assets for open tabs; switch the entry only after copying succeeds.
+        shutil.copytree(build / "assets", destination / "assets", dirs_exist_ok=True)
+        (build / "index.html").replace(destination / "index.html")
+    except OSError as error:
+        raise PlatformFailure("前端部署失败，原入口保留，未重启插件。") from error
 
 
 async def handle_update_plugin(
@@ -1696,27 +1809,67 @@ async def handle_update_plugin(
     ctx: CommandContext,
 ) -> str:
     del bot, event, ctx
-    previous_versions = dict(PLUGIN_VERSIONS)
-    await _run_plugin_update_step(
-        "git",
-        "pull",
-        "--ff-only",
-        label="Git 拉取",
-        timeout_seconds=GIT_PULL_TIMEOUT_SECONDS,
-    )
-    await _run_plugin_update_step(
-        "uv",
-        "sync",
-        "--frozen",
-        label="依赖同步",
-        timeout_seconds=DEPENDENCY_SYNC_TIMEOUT_SECONDS,
-    )
+    _ensure_plugin_maintenance_idle()
+    async with plugin_update_lock:
+        previous_versions = dict(PLUGIN_VERSIONS)
+        diagnostics = _new_update_diagnostics()
+        try:
+            diagnostics.open(collection_version=COLLECTION_VERSION, plugin_versions=previous_versions, repository=str(REPOSITORY_ROOT))
+            revision = await _run_plugin_update_step(
+                "git", "rev-parse", "HEAD", label="更新前提交", timeout_seconds=GIT_PULL_TIMEOUT_SECONDS,
+                diagnostics=diagnostics,
+            )
+            diagnostics.record("before_revision", revision=revision)
+            await _run_plugin_update_step(
+                "git", "pull", "--ff-only", label="Git 拉取", timeout_seconds=GIT_PULL_TIMEOUT_SECONDS,
+                diagnostics=diagnostics,
+            )
+            await _run_plugin_update_step(
+                "uv", "sync", "--frozen", label="依赖同步", timeout_seconds=DEPENDENCY_SYNC_TIMEOUT_SECONDS,
+                diagnostics=diagnostics,
+            )
+            if plugin_config.web_admin_public_url:
+                frontend = REPOSITORY_ROOT / "frontend"
+                await _run_plugin_update_step(
+                    "npm", "--prefix", str(frontend), "ci", "--include=dev",
+                    label="前端依赖安装", timeout_seconds=DEPENDENCY_SYNC_TIMEOUT_SECONDS, diagnostics=diagnostics,
+                )
+                with tempfile.TemporaryDirectory(prefix=".build-", dir=frontend) as directory:
+                    build = Path(directory)
+                    await _run_plugin_update_step(
+                        "npm", "--prefix", str(frontend), "run", "build", "--", "--outDir", str(build),
+                        label="前端构建", timeout_seconds=DEPENDENCY_SYNC_TIMEOUT_SECONDS, diagnostics=diagnostics,
+                    )
+                    diagnostics.record("step_started", step="前端部署")
+                    _deploy_web_frontend(build)
+                    diagnostics.record("step_finished", step="前端部署", status="success", exit_code=None)
+            diagnostics.record("update_finished", status="ready_for_restart")
+            _schedule_plugin_restart(
+                "update", previous_versions=previous_versions, operation_id=diagnostics.operation_id,
+                diagnostic_path=str(diagnostics.path),
+            )
+        except BaseException as error:
+            _record_update_failure(diagnostics, error)
+            if not isinstance(error, Exception):
+                raise
+            raise PlatformFailure(f"更新失败。\n{_update_diagnostic_location(diagnostics.operation_id)}") from None
+        finally:
+            _close_update_diagnostics(diagnostics)
+    return f"更新已完成，正在重启。\n{_update_diagnostic_location(diagnostics.operation_id)}"
 
-    _schedule_plugin_restart("update", previous_versions=previous_versions)
-    return (
-        "git pull 和依赖同步完成，正在重启插件。重启后旧管理后台链接和会话会失效，"
-        "重新发送“管理后台”即可获取新链接。"
+
+async def handle_message_sending(
+    bot: Bot, event: MessageEvent, ctx: CommandContext,
+) -> str:
+    if ctx.actor_id != int(plugin_config.owner_user_id):
+        raise PermissionDenied("只有 Bot 所有者可以修改全局发言开关。")
+    enabled = ctx.command.spec.handler == "message_sending_enable"
+    await _start_write(ctx)
+    await runtime_settings.set(
+        "core.message_sending_enabled", "开" if enabled else "关", actor_id=ctx.actor_id,
     )
+    await _finish_write(ctx, outcome="success", detail=f"enabled={enabled}")
+    return "已开启所有发言。" if enabled else "已关闭所有发言，可在后台查看状态或发送「开启所有发言」恢复。"
 
 
 async def handle_web_admin(
@@ -1725,8 +1878,11 @@ async def handle_web_admin(
     ctx: CommandContext,
 ) -> str:
     del event
-    from .web_admin import issue_access_url
+    from plugins.codex_notify import notification_service
+    from plugins.bot_core.web_admin import issue_access_url
 
+    if not role_allows(ctx.actor_role, "admin") and not await notification_service.user_has_access(ctx.actor_id):
+        raise PermissionDenied("此命令需要管理及以上权限或 Codex 通知授权。")
     try:
         url = issue_access_url(
             ctx.bot_id,
@@ -1736,16 +1892,16 @@ async def handle_web_admin(
     except RuntimeError as error:
         raise InputError(str(error)) from error
     minutes = max(1, int(plugin_config.web_admin_link_ttl_seconds) // 60)
-    message = f"Web 管理后台（{minutes} 分钟内一次有效）：\n{url}"
+    message = f"管理后台登录链接（{minutes} 分钟内有效，只能使用一次）：\n{url}"
     if ctx.parameters.get("private_chat"):
         return message
     try:
         await bot.send_private_message(user_id=ctx.actor_id, message=message)
     except Exception as error:
         raise PlatformFailure(
-            "私聊发送管理后台链接失败。先添加 Bot 好友，再私聊发送“管理后台”。"
+            "未能私聊发送后台链接，请先添加 Bot 为好友，再私聊发送“管理后台”。"
         ) from error
-    return "管理后台链接已私聊发送。查看私聊消息。"
+    return "管理后台链接已私聊发送，请查看私聊消息。"
 
 
 async def handle_runtime_config(
@@ -1789,7 +1945,7 @@ async def handle_runtime_config(
             )
         if len(plugin_parts) < 4 or plugin_parts[-1] not in {"开", "关"}:
             raise InputError(
-                "群插件配置格式无效。",
+                "群插件设置格式有误。",
                 example="@Bot 配置 插件 <群号或别名> <插件> <开|关>",
             )
         group_id = await _resolve_plugin_group_token(plugin_parts[1])
@@ -1821,7 +1977,7 @@ async def handle_runtime_config(
     if parts[0] == "设置":
         if len(parts) != 3:
             raise InputError(
-                "配置设置格式无效。",
+                "设置配置的格式有误。",
                 example="@Bot 配置 设置 <模块.键> <值>",
             )
         runtime_settings.parse(parts[1], parts[2])
@@ -1904,6 +2060,8 @@ async def confirm_plugin_group_update(
             enabled=enabled,
             actor_id=ctx.actor_id,
         )
+    except ManagementError:
+        raise
     except ValueError as error:
         raise InputError(str(error)) from error
     except Exception as error:
@@ -1934,6 +2092,8 @@ async def confirm_group_chat_update(
             enabled=enabled,
             actor_id=ctx.actor_id,
         )
+    except ManagementError:
+        raise
     except ValueError as error:
         raise InputError(str(error)) from error
     except Exception as error:
@@ -1954,7 +2114,7 @@ async def handle_members(bot: Bot, event: MessageEvent, ctx: CommandContext) -> 
 
 
 async def handle_recent_speech(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
-    target_id, remainder = _member_target(ctx, allow_remainder=True)
+    target_id, remainder = _member_target(ctx, allow_remainder=True, allow_reply=True)
     count = (
         _parse_int(remainder, name="发言数量", minimum=1, maximum=100)
         if remainder
@@ -2013,16 +2173,37 @@ async def handle_recent_speech_setting(bot: Bot, event: MessageEvent, ctx: Comma
         )
     except Exception as error:
         await _finish_write(ctx, outcome="platform_failure", detail=type(error).__name__)
+        if isinstance(error, ManagementError):
+            raise
         raise PlatformFailure("发言查询默认条数保存失败。") from error
     await _finish_write(ctx, outcome="success", detail=f"count={count}")
-    return f"发言查询默认条数已设为 {count}。"
+    return f"发言查询默认返回 {count} 条。"
 
 
 async def handle_scan(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     if ctx.command.arguments.strip():
         raise InputError("扫描不接受参数。")
     result = await scan_group(bot, int(ctx.target_group_id))
-    return f"扫描完成：{result.group.group_name}，成员 {len(result.members)} 人"
+    return f"✅ 扫描完成：{result.group.group_name}，成员 {len(result.members)} 人"
+
+
+def _message_coverage(
+    messages: list[dict[str, Any]], *, start: int, end: int, limit: int, truncated: bool,
+) -> str:
+    requested = f"{format_timestamp(start, plugin_config.timezone)} 至 {format_timestamp(end, plugin_config.timezone)}"
+    covered = (
+        f"{format_timestamp(int(messages[0]['event_time']), plugin_config.timezone)} 至 "
+        f"{format_timestamp(int(messages[-1]['event_time']), plugin_config.timezone)}"
+    )
+    status = (
+        "已达条数上限，仅包含最早的记录；请缩短时间范围。"
+        if truncated else "未截断，已包含请求范围内全部已归档消息。"
+    )
+    return (
+        f"请求范围：{requested}\n"
+        f"已读取 {len(messages)} 条归档消息；单次上限 {limit} 条。{status}\n"
+        f"实际记录覆盖：{covered}"
+    )
 
 
 async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -2030,20 +2211,29 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     if end - start > plugin_config.analysis_max_range_days * 86_400:
         raise InputError(f"单次分析不能超过 {plugin_config.analysis_max_range_days} 天。")
     if not llm_client.configured:
-        raise PlatformFailure("大模型尚未配置。")
+        raise PlatformFailure("尚未配置消息分析使用的模型服务。")
+    limit = max(1, int(plugin_config.analysis_max_messages))
     messages = await store.fetch_messages(
         group_id=int(ctx.target_group_id), start_time=start, end_time=end,
-        limit=plugin_config.analysis_max_messages,
+        limit=limit + 1,
     )
-    messages = [
-        message for message in messages if str(message["plaintext"]).strip()
-    ]
-    if not messages:
+    truncated = len(messages) > limit
+    archived = messages[:limit]
+    if not archived:
         raise InputError("指定时间范围内没有可分析的文本消息。")
+    coverage = _message_coverage(archived, start=start, end=end, limit=limit, truncated=truncated)
+    messages = [message for message in archived if str(message["plaintext"]).strip()]
+    if not messages:
+        raise InputError(f"本次读取的归档中没有可分析的文本消息。\n{coverage}")
+    coverage += (
+        f"\n参与分析：{len(messages)} 条文本消息；文本覆盖："
+        f"{format_timestamp(int(messages[0]['event_time']), plugin_config.timezone)} 至 "
+        f"{format_timestamp(int(messages[-1]['event_time']), plugin_config.timezone)}"
+    )
     await send_text(
         bot,
         event,
-        f"分析已开始（{label}，{len(messages)} 条消息）。结果生成后会继续发送。",
+        f"⏳ 分析已开始（{label}，{len(messages)} 条消息）。结果生成后会继续发送。\n{coverage}",
     )
     try:
         report = await llm_client.analyze(
@@ -2051,6 +2241,7 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
             start_time=start,
             end_time=end,
             messages=messages,
+            coverage_note=coverage,
         )
     except (LLMNotConfiguredError, LLMResponseError) as error:
         logger.exception(
@@ -2060,6 +2251,7 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         )
         message = str(error).rstrip("。")
         raise PlatformFailure(f"{message}；操作编号 {ctx.operation_id}") from error
+    report = f"# 数据范围说明\n\n{coverage}\n\n{report}"
     report_id = await store.save_analysis_report(
         group_id=int(ctx.target_group_id), requested_by=ctx.actor_id,
         start_time=start, end_time=end, model=plugin_config.llm_model,
@@ -2073,7 +2265,7 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     png_path = markdown_path.with_suffix(".png")
     try:
         await asyncio.to_thread(markdown_path.write_text, report, encoding="utf-8")
-        png_paths = await asyncio.to_thread(
+        png_paths = await run_render_job(
             render_markdown_to_pngs,
             report,
             png_path,
@@ -2090,7 +2282,7 @@ async def handle_analysis(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
             f"分析报告已生成但发送失败；操作编号 {ctx.operation_id}"
         ) from error
 
-    return f"分析报告 #{report_id}（{label}，{len(messages)} 条）已生成：Markdown 文件和 {len(png_paths)} 张 PNG 图片已发送。"
+    return f"✅ 分析报告 #{report_id}（{label}，{len(messages)} 条）已生成：Markdown 文件和 {len(png_paths)} 张 PNG 图片已发送。\n{coverage}"
 
 
 def _export_directory() -> Path:
@@ -2127,17 +2319,31 @@ async def _send_report_files(
             file_name=markdown_path.name,
         )
     for png_path in png_paths:
-        await bot.send(event, MessageSegment.image(path=str(png_path)))
+        png_content = await asyncio.to_thread(png_path.read_bytes)
+        await bot.send(event, MessageSegment.image(raw=png_content))
+
+
+def _csv_safe_cell(value: object) -> object:
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip().startswith(("=", "+", "-", "@"))
+    ):
+        return "'" + value
+    return value
 
 
 async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     start, end, label = parse_time_range(ctx.command.arguments, plugin_config.timezone)
+    limit = max(1, int(plugin_config.export_max_messages))
     messages = await store.fetch_messages(
         group_id=int(ctx.target_group_id), start_time=start, end_time=end,
-        limit=plugin_config.export_max_messages,
+        limit=limit + 1,
     )
+    truncated = len(messages) > limit
+    messages = messages[:limit]
     if not messages:
         raise InputError("指定时间范围内没有归档消息。")
+    coverage = _message_coverage(messages, start=start, end=end, limit=limit, truncated=truncated)
     await _start_write(ctx, "export")
     path = _export_directory() / f"messages_{ctx.target_group_id}_{start}_{end}_{int(time.time())}.csv"
 
@@ -2146,7 +2352,7 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
             writer = csv.writer(file)
             writer.writerow(("group_id", "sender_id", "message_seq", "event_time", "recalled", "plaintext", "segments_json"))
             for message in messages:
-                writer.writerow(tuple(message[key] for key in ("group_id", "sender_id", "message_seq", "event_time", "recalled", "plaintext", "segments_json")))
+                writer.writerow(tuple(_csv_safe_cell(message[key]) for key in ("group_id", "sender_id", "message_seq", "event_time", "recalled", "plaintext", "segments_json")))
 
     await asyncio.to_thread(write)
     try:
@@ -2169,10 +2375,11 @@ async def handle_export(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
         outcome="success",
         detail=(
             f"message_count={len(messages)};file_name={path.name};"
-            f"file_size={len(content)}"
+            f"file_size={len(content)};truncated={truncated};limit={limit};"
+            f"coverage_start={messages[0]['event_time']};coverage_end={messages[-1]['event_time']}"
         ),
     )
-    return f"已导出 {len(messages)} 条消息（{label}）：{path.name}"
+    return f"📄 已导出 {len(messages)} 条消息（{label}）：{path.name}\n{coverage}"
 
 
 async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -2192,6 +2399,7 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     title_requests_enabled = bool(setting and setting["title_request_enabled"])
     title_request_conditions = _title_request_condition_text(setting)
     verification = await store.get_verification_setting(int(ctx.target_group_id))
+    join_review = await store.get_join_review_setting(int(ctx.target_group_id))
     question_count = await store.count_verification_questions(int(ctx.target_group_id))
     pending_count = await store.count_verification_challenges(int(ctx.target_group_id))
     mode_label = {"off": "关", "group": "群聊", "private": "私聊"}[
@@ -2203,7 +2411,7 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     await policy_cache.ensure_initialized()
     risk_policy = policy_cache.snapshot.risk_policy_for(int(ctx.target_group_id))
     return (
-        f"群设置：{group.group_name}（{group.group_id}）\n"
+        f"⚙️ 群设置：{group.group_name}（{group.group_id}）\n"
         f"自动清理：{'开' if auto else '关'}（{days} 天，等级 ≤ {max_level}）\n"
         f"头衔申请：{'开' if title_requests_enabled else '关'}"
         f"（条件：{title_request_conditions}）\n"
@@ -2211,7 +2419,8 @@ async def handle_settings(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         f"风控强度：{RISK_STRENGTH_LABELS[risk_policy.strength]}\n"
         f"入群验证：{mode_label}（{int(verification['timeout_seconds']) // 60} 分钟，"
         f"重入{'拒绝' if verification['reject_add_request'] else '允许'}，"
-        f"自定义题 {question_count}，待验证 {pending_count}）"
+        f"自定义题 {question_count}，待验证 {pending_count}）\n"
+        f"加群审核：{'开' if join_review['enabled'] else '关'}（发送“加群审核”查看规则）"
     )
 
 
@@ -2333,7 +2542,7 @@ def _start_qa_conversation(
         )
     )
     if match_mode is None:
-        return "已开始新增问答。发送匹配模式：精确、模糊或正则；发送“取消”退出。"
+        return "开始新增问答。请发送匹配模式：精确、模糊或正则；发送“取消”退出。"
     return f"已选择{MATCH_MODE_LABELS[match_mode]}匹配。发送问题文本，或发送“取消”退出。"
 
 
@@ -2428,7 +2637,7 @@ async def _consume_qa_conversation_unlocked(
     if draft.match_mode is None:
         match_mode = MATCH_MODES.get(text)
         if image_count or match_mode is None:
-            return "只发送匹配模式：精确、模糊或正则；发送“取消”退出。"
+            return "请单独发送匹配模式：精确、模糊或正则；发送“取消”退出。"
         draft.match_mode = match_mode
         return f"已选择{MATCH_MODE_LABELS[match_mode]}匹配。发送问题文本。"
 
@@ -2441,13 +2650,13 @@ async def _consume_qa_conversation_unlocked(
             return str(error)
         draft.question = question
         return (
-            "分次发送答案文字或图片；全部发送后回复“完成”，"
+            "请发送答案文字或图片，可分多条发送；发完后回复“完成”，"
             "放弃时回复“取消”。"
         )
 
     if image_count == 0 and text == "完成":
         if not draft.blocks:
-            return "答案仍为空。先发送文字或图片。"
+            return "答案还没有内容，请先发送文字或图片。"
         completed = qa_conversations.pop(int(bot.self_id), chat_group_id, actor_id)
         assert completed is not None
         return await _finish_qa_conversation(completed)
@@ -2505,7 +2714,7 @@ def _qa_list_text(
 ) -> str:
     if not rows:
         return f"{scope_label}问答：暂无规则"
-    lines = [f"{scope_label}问答："]
+    lines = [f"💬 {scope_label}问答："]
     for row in rows:
         try:
             image_count = len(image_filenames(str(row["answer_images_json"])))
@@ -2639,7 +2848,7 @@ async def _qa_upsert(
     preserved_images: list[str] = []
     if update_part == "question":
         if incoming_image_count:
-            raise InputError("只修改问题时不能附带图片。")
+            raise InputError("修改问题仅接受文字。")
     if preserve_images:
         assert previous is not None
         try:
@@ -3086,7 +3295,7 @@ async def handle_welcome(bot: Bot, event: MessageEvent, ctx: CommandContext) -> 
             welcome_text=None,
             welcome_enabled=None,
         )
-        result = "本群欢迎语已改为继承分组设置"
+        result = "本群欢迎语已改为使用分组设置"
     elif value == "关":
         await store.update_group_welcome(
             group_id,
@@ -3115,9 +3324,10 @@ async def handle_welcome(bot: Bot, event: MessageEvent, ctx: CommandContext) -> 
 
 async def handle_audit(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     value = ctx.command.arguments.strip()
+    allowed = ctx.parameters.get("web_group_ids")
     if value and len(value) == 12 and all(c in "0123456789ABCDEFabcdef" for c in value):
         rows = await store.list_audit_logs(operation_id=value.upper(), limit=1)
-        if not rows:
+        if not rows or allowed is not None and rows[0]["target_group_id"] not in allowed:
             return "没有找到该操作编号的审计记录。"
         row = rows[0]
         detail = str(row.get("detail") or "").strip()
@@ -3132,6 +3342,8 @@ async def handle_audit(bot: Bot, event: MessageEvent, ctx: CommandContext) -> st
         )
     limit = 20 if not value else _parse_int(value, name="审计数量", minimum=1, maximum=50)
     rows = await store.list_audit_logs(group_id=ctx.target_group_id, limit=limit)
+    if allowed is not None:
+        rows = [row for row in rows if row["target_group_id"] in allowed]
     if not rows:
         return "没有审计记录"
     return "\n".join(
@@ -3142,6 +3354,12 @@ async def handle_audit(bot: Bot, event: MessageEvent, ctx: CommandContext) -> st
 
 
 async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    from plugins.codex_notify import notification_service
+    from .website_notifications import website_user_is_member, WebsiteFeedError
+
+    notify_access = await notification_service.user_has_access(ctx.actor_id)
+    if not role_allows(ctx.actor_role, "admin") and not notify_access:
+        raise PermissionDenied("此命令需要管理及以上权限或 Codex 通知授权。")
     enabled_plugins = None
     unavailable_words = {"设管", "撤管"}
     if ctx.target_group_id is not None:
@@ -3149,6 +3367,12 @@ async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
             plugin
             for plugin in PLUGIN_LABELS
             if plugin_settings.is_enabled(plugin, ctx.target_group_id)
+        }
+    else:
+        enabled_plugins = {
+            plugin
+            for plugin in PLUGIN_LABELS
+            if plugin_settings.group_ids(plugin)
         }
     if (
         ctx.target_group_id is not None
@@ -3160,6 +3384,33 @@ async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
             pass
         else:
             unavailable_words.clear()
+    setting = (
+        await store.get_group_setting(int(ctx.target_group_id))
+        if ctx.target_group_id is not None
+        else None
+    )
+    if setting is None or not bool(setting["title_request_enabled"]):
+        unavailable_words.add("申请头衔")
+    schedule_available = False
+    if ctx.parameters.get("private_chat") and plugin_config.website_schedule_enabled:
+        try:
+            schedule_available = await website_user_is_member(bot, ctx.actor_id, plugin_config)
+        except WebsiteFeedError:
+            pass
+    rewards_available = (
+        ctx.target_group_id is not None
+        and not ctx.parameters.get("private_chat")
+        and not ctx.command.is_management_entry
+        and plugin_config.website_schedule_enabled
+        and ctx.target_group_id in plugin_config.website_notification_group_ids
+    )
+    rewards_manager = False
+    if rewards_available:
+        from .website_notifications.rewards import is_reward_manager
+        try:
+            rewards_manager = await is_reward_manager(bot, int(ctx.target_group_id), ctx.actor_id)
+        except InputError:
+            pass
     return build_help_text(
         ctx.actor_role,
         management_entry=ctx.command.is_management_entry,
@@ -3167,6 +3418,16 @@ async def handle_help(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str
         topic=ctx.command.arguments.strip(),
         enabled_plugins=enabled_plugins,
         unavailable_words=unavailable_words,
+        codex_notify_access=notify_access,
+        website_schedule_available=schedule_available,
+        website_rewards_available=rewards_available,
+        website_reward_manager=rewards_manager,
+        website_status_available=(
+            ctx.target_group_id is not None
+            and plugin_config.website_notifications_enabled
+            and ctx.target_group_id in plugin_config.website_notification_group_ids
+            and not ctx.command.is_management_entry
+        ),
     )
 
 
@@ -3214,7 +3475,7 @@ async def _global_word_operation(bot: Bot, ctx: CommandContext) -> str:
     word = word.strip()
     normalized = normalize_forbidden_text(word)
     if not normalized:
-        raise InputError("违禁词归一化后不能为空。")
+        raise InputError("违禁词处理后不能为空。")
     await _start_write(ctx)
     if operator == "+":
         await store.add_forbidden_word(
@@ -3270,7 +3531,7 @@ async def handle_global_lock(bot: Bot, event: MessageEvent, ctx: CommandContext)
         ctx.command.arguments
     )
     management_group_id = int(management_group["id"])
-    group_ids = _management_group_targets(management_group_id)
+    group_ids = _management_group_targets(management_group_id, ctx)
     minutes = _parse_int(value, name="锁群分钟数", minimum=1, maximum=1440, example="@Bot 全局锁群 [分组] 5")
     return await _save_draft(
         ctx,
@@ -3291,12 +3552,12 @@ async def handle_global_unlock(bot: Bot, event: MessageEvent, ctx: CommandContex
     )
     if value:
         raise InputError("全局解锁只接受可选分组名。")
-    group_ids = _management_group_targets(int(management_group["id"]))
+    group_ids = _management_group_targets(int(management_group["id"]), ctx)
     await _start_write(ctx)
     result = await unlock_all_groups(bot, group_ids=group_ids)
     outcome = "success" if not result.failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"success={len(result.succeeded)};failed={len(result.failed)}")
-    return f"已解锁分组 {management_group['name']}：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
+    return f"已解锁分组 {management_group['name']}：{len(result.succeeded)}群成功" + (f"，{len(result.failed)}群失败" if result.failed else "")
 
 
 async def handle_global_welcome(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -3332,13 +3593,22 @@ async def handle_global_welcome(bot: Bot, event: MessageEvent, ctx: CommandConte
     return result
 
 
+async def handle_group_capacity(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
+    if ctx.actor_role != "owner":
+        raise PermissionDenied("查询群容量需要主人权限。")
+    selected, value = await _split_management_scope(ctx.command.arguments)
+    if value:
+        raise InputError("群容量只接受可选分组名。", example="群容量 项目A")
+    return format_group_capacity(await query_group_capacity(bot, int(selected["id"])))
+
+
 async def handle_global_stats(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     management_group, value = await _split_management_scope(
         ctx.command.arguments
     )
     if value:
         raise InputError("全局统计只接受可选分组名。")
-    group_ids = _management_group_targets(int(management_group["id"]))
+    group_ids = _management_group_targets(int(management_group["id"]), ctx)
     total_members = 0
     succeeded = 0
     failed: list[int] = []
@@ -3357,8 +3627,9 @@ async def handle_global_stats(bot: Bot, event: MessageEvent, ctx: CommandContext
         ]
     )
     return (
-        f"分组统计：{management_group['name']}\n目标群：{len(group_ids)}（成功 {succeeded}，失败 {len(failed)}）\n"
-        f"已获取总人数：{total_members}\n有效违规总数：{violations}"
+        f"分组统计：{management_group['name']}\n目标群：{len(group_ids)}"
+        + (f"（成功 {succeeded}，失败 {len(failed)}）" if failed else "")
+        + f"\n已获取总人数：{total_members}\n有效违规总数：{violations}"
         + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
     )
 
@@ -3369,7 +3640,7 @@ async def handle_scan_all(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
     )
     if value:
         raise InputError("全扫只接受可选分组名。")
-    group_ids = _management_group_targets(int(management_group["id"]))
+    group_ids = _management_group_targets(int(management_group["id"]), ctx)
     succeeded = 0
     failed: list[int] = []
     for group_id in sorted(group_ids):
@@ -3379,7 +3650,7 @@ async def handle_scan_all(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
             failed.append(group_id)
         else:
             succeeded += 1
-    return f"分组 {management_group['name']} 全扫完成：{succeeded}群成功，{len(failed)}群失败" + (f"\n失败群：{'、'.join(map(str, failed))}" if failed else "")
+    return f"分组 {management_group['name']} 全扫完成：{succeeded}群成功" + (f"，{len(failed)}群失败\n失败群：{'、'.join(map(str, failed))}" if failed else "")
 
 
 async def handle_management_groups(
@@ -3390,6 +3661,9 @@ async def handle_management_groups(
     parts = ctx.command.arguments.split()
     if not parts:
         groups = await store.list_management_groups()
+        allowed_scopes = ctx.parameters.get("web_management_group_ids")
+        if allowed_scopes is not None:
+            groups = [group for group in groups if int(group["id"]) in allowed_scopes]
         assignments = await store.list_management_group_assignments()
         aliases = {
             int(row["group_id"]): str(row["alias"])
@@ -3398,13 +3672,13 @@ async def handle_management_groups(
         members: dict[int, list[int]] = {
             int(group["id"]): [] for group in groups
         }
-        for group_id in sorted(target_group_ids()):
+        for group_id in sorted(_command_group_targets(ctx)):
             management_group_id = assignments.get(
                 group_id,
                 DEFAULT_MANAGEMENT_GROUP_ID,
             )
             members.setdefault(management_group_id, []).append(group_id)
-        lines = ["管理分组："]
+        lines = ["👥 管理分组："]
         for group in groups:
             management_group_id = int(group["id"])
             labels = [
@@ -3427,11 +3701,14 @@ async def handle_management_groups(
                 "主分组格式无效。",
                 example="@Bot 管理分组 主分组 <名称>",
             )
+        if ctx.actor_role != "owner":
+            raise PermissionDenied("设置主分组需要主人权限。")
         selected = await store.get_management_group_by_name(parts[1])
         if selected is None:
             raise InputError("管理分组不存在。")
         await _start_write(ctx, "management_group_primary")
         await store.set_primary_management_group(int(selected["id"]))
+        await permissions.refresh_management_groups()
         await _finish_write(
             ctx,
             outcome="success",
@@ -3548,7 +3825,7 @@ async def handle_groups(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
     visible = []
     for group in groups:
         group_id = int(group.group_id)
-        if group_id not in target_group_ids():
+        if group_id not in _command_group_targets(ctx):
             continue
         if ctx.actor_role not in {"owner", "super_admin"}:
             management_entry_admin = (
@@ -3577,7 +3854,7 @@ async def handle_groups(bot: Bot, event: MessageEvent, ctx: CommandContext) -> s
             f"{management_group_name} · {aliases.get(group_id, '-')} · "
             f"{group.group_name}（{group_id}）"
         )
-    return "可管理群：\n" + ("\n".join(visible) or "无")
+    return "👥 可管理群：\n" + ("\n".join(visible) or "无")
 
 
 async def handle_blacklist(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -3612,14 +3889,16 @@ async def handle_blacklist_clear(bot: Bot, event: MessageEvent, ctx: CommandCont
             "management_group_id": int(management_group["id"]),
             "management_group_name": str(management_group["name"]),
         },
-        prompt=f"将清空分组 {management_group['name']} 的全部黑名单规则（不会恢复成员）",
+        prompt=f"将清空分组 {management_group['name']} 的全部黑名单规则",
     )
 
 
 async def handle_group_alias(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     parts = ctx.command.arguments.split()
     if not parts:
-        rows = await store.list_group_aliases()
+        allowed = ctx.parameters.get("web_group_ids")
+        rows = [row for row in await store.list_group_aliases()
+                if allowed is None or int(row["group_id"]) in allowed]
         return "群别名：\n" + ("\n".join(f"{row['group_id']} = {row['alias']}" for row in rows) or "无")
     if len(parts) == 2 and parts[0] == "删" and parts[1].isdecimal():
         group_id = int(parts[1])
@@ -3647,13 +3926,13 @@ async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext
         effective = sorted(baseline | database_ids)
         return (
             f"有效超管：{'、'.join(map(str, effective)) or '无'}\n"
-            f"配置基线：{'、'.join(map(str, sorted(baseline))) or '无'}\n"
-            f"数据库增补：{'、'.join(map(str, sorted(database_ids))) or '无'}"
+            f"环境配置：{'、'.join(map(str, sorted(baseline))) or '无'}\n"
+            f"运行时添加：{'、'.join(map(str, sorted(database_ids))) or '无'}"
         )
     if ctx.actor_role != "owner":
-        from .interaction import PermissionDenied
+        from plugins.bot_core.interaction import PermissionDenied
 
-        raise PermissionDenied("只有 Bot 所有者可以增删数据库超管。")
+        raise PermissionDenied("只有 Bot 所有者可以添加或删除数据库中的超管。")
     if len(parts) not in {1, 2} or not parts or parts[0] not in {"加", "删"}:
         raise InputError("超管格式无效。", example="@Bot 超管 加 <QQ号|@成员>")
     user_id = _qq_target(
@@ -3665,13 +3944,13 @@ async def handle_super_admins(bot: Bot, event: MessageEvent, ctx: CommandContext
     if user_id == int(plugin_config.owner_user_id):
         raise InputError("不能修改 Bot 所有者身份。")
     if parts[0] == "删" and user_id in plugin_config.super_admin_user_ids:
-        raise InputError("配置基线超管不能通过聊天删除。")
+        raise InputError("环境配置中的超管不能通过聊天删除，请修改部署配置。")
     action = "super_admin_add" if parts[0] == "加" else "super_admin_delete"
     return await _save_draft(
         ctx,
         action=action,
         payload={"command": ctx.command, "user_id": user_id},
-        prompt=f"将{parts[0]}数据库超管 {user_id}",
+        prompt=f"将{'添加' if parts[0] == '加' else '删除'}数据库超管 {user_id}",
     )
 
 
@@ -3716,7 +3995,7 @@ async def handle_response_blocked_users(
         ctx,
         action=action,
         payload={"command": ctx.command, "user_id": user_id},
-        prompt=f"将{parts[0]}响应屏蔽对象 {user_id}",
+        prompt=f"将{'添加' if parts[0] == '加' else '删除'}响应屏蔽对象 {user_id}",
     )
 
 
@@ -3746,7 +4025,7 @@ async def confirm_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandConte
     succeeded = 0
     failed = 0
     failed_groups: list[int] = []
-    for group_id in sorted(_management_group_targets(management_group_id)):
+    for group_id in sorted(_management_group_targets(management_group_id, ctx)):
         try:
             await bot.kick_group_member(group_id=group_id, user_id=user_id, reject_add_request=True)
         except Exception:
@@ -3756,7 +4035,7 @@ async def confirm_blacklist_add(bot: Bot, event: MessageEvent, ctx: CommandConte
             succeeded += 1
     outcome = "success" if not failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"succeeded={succeeded};failed={failed};failed_groups={failed_groups[:10]}")
-    return f"已在分组 {management_group_name} 拉黑 {user_id}：{succeeded}群成功，{failed}群失败"
+    return f"已在分组 {management_group_name} 拉黑 {user_id}：{succeeded}群成功" + (f"，{failed}群失败" if failed else "")
 
 
 async def confirm_blacklist_remove(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -3820,6 +4099,7 @@ async def confirm_cleanup(bot: Bot, event: MessageEvent, ctx: CommandContext) ->
         inactive_days=int(ctx.parameters["days"]),
         max_level=int(ctx.parameters["max_level"]),
         allowed_user_ids={int(value) for value in ctx.parameters["candidate_ids"]},
+        respect_minimum_population=False,
     )
     outcome = "success" if not execution.failures else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"attempted={len(execution.selected)};removed={len(execution.removed_user_ids)};failed={len(execution.failures)}")
@@ -3936,12 +4216,12 @@ async def confirm_super_admin_add(bot: Bot, event: MessageEvent, ctx: CommandCon
 async def confirm_super_admin_delete(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
     user_id = int(ctx.parameters["user_id"])
     if user_id in plugin_config.super_admin_user_ids:
-        raise InputError("配置基线超管不能通过聊天删除。")
+        raise InputError("环境配置中的超管不能通过聊天删除，请修改部署配置。")
     await _start_write(ctx, "super_admin_delete")
     deleted = await store.remove_super_admin(user_id)
     await permissions.refresh_super_admins()
     await _finish_write(ctx, outcome="success", detail=f"deleted={deleted}")
-    return f"已删除数据库超管：{user_id}" if deleted else f"{user_id} 不是数据库增补超管"
+    return f"已删除数据库超管：{user_id}" if deleted else f"{user_id} 不在运行时添加的超管列表中"
 
 
 async def confirm_response_block_add(
@@ -3989,11 +4269,11 @@ async def confirm_global_lock(bot: Bot, event: MessageEvent, ctx: CommandContext
         bot,
         minutes=int(ctx.parameters["minutes"]),
         actor_id=ctx.actor_id,
-        group_ids=_management_group_targets(management_group_id),
+        group_ids=_management_group_targets(management_group_id, ctx),
     )
     outcome = "success" if not result.failed else "platform_failure"
     await _finish_write(ctx, outcome=outcome, detail=f"success={len(result.succeeded)};failed={len(result.failed)};failed_groups={list(result.failed)[:10]}")
-    return f"已锁定分组 {management_group_name}：{len(result.succeeded)}群成功，{len(result.failed)}群失败"
+    return f"已锁定分组 {management_group_name}：{len(result.succeeded)}群成功" + (f"，{len(result.failed)}群失败" if result.failed else "")
 
 
 async def confirm_blacklist_clear(bot: Bot, event: MessageEvent, ctx: CommandContext) -> str:
@@ -4024,6 +4304,7 @@ HANDLERS: dict[str, Handler] = {
     "cleanup": handle_cleanup,
     "auto_cleanup": handle_auto_cleanup,
     "join_verification": handle_join_verification,
+    "join_review": handle_join_review,
     "title_request_settings": handle_title_request_settings,
     "runtime_status": handle_runtime_status,
     "status": handle_status,
@@ -4040,6 +4321,8 @@ HANDLERS: dict[str, Handler] = {
     "runtime_config": handle_runtime_config,
     "recent_speech_setting": handle_recent_speech_setting,
     "web_admin": handle_web_admin,
+    "message_sending_disable": handle_message_sending,
+    "message_sending_enable": handle_message_sending,
     "update_plugin": handle_update_plugin,
     "restart_plugin": handle_restart_plugin,
     "help": handle_help,
@@ -4051,6 +4334,7 @@ HANDLERS: dict[str, Handler] = {
     "global_unlock": handle_global_unlock,
     "global_welcome": handle_global_welcome,
     "global_stats": handle_global_stats,
+    "group_capacity": handle_group_capacity,
     "scan_all": handle_scan_all,
     "groups": handle_groups,
     "management_groups": handle_management_groups,
@@ -4069,6 +4353,7 @@ CONFIRM_HANDLERS: dict[str, Handler] = {
     "unset_admin": confirm_unset_admin,
     "auto_cleanup_enable": confirm_auto_cleanup,
     "join_verification_update": confirm_join_verification,
+    "join_review_update": confirm_join_review,
     "group_alias_set": confirm_group_alias_set,
     "group_alias_delete": confirm_group_alias_delete,
     "super_admin_add": confirm_super_admin_add,

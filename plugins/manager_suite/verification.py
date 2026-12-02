@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 import unicodedata
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
@@ -24,12 +25,13 @@ from nonebot.adapters.milky.event import (
 from nonebot.adapters.milky.exception import NetworkError
 from nonebot.adapters.milky.message import MessageSegment
 
-from .database import plugin_config, store
-from .interaction import InputError, ManagementError, new_operation_id
-from .notifications import send_owner_alert
-from .permissions import permissions, target_group_ids
-from .response_blocks import response_blocks
-from .utils import mark_ai_response_suppressed
+from plugins.bot_core.database import plugin_config, store
+from plugins.bot_core.interaction import InputError, ManagementError, new_operation_id
+from plugins.bot_core.notifications import send_owner_alert
+from plugins.bot_core.permissions import permissions, target_group_ids
+from .policy import cleanup_rejoin_notice
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import mark_ai_response_suppressed
 
 
 VerificationMode = Literal["off", "group", "private"]
@@ -38,7 +40,8 @@ EASTER_EGG_ROLL_SCALE = 1_000_000
 EASTER_EGG_BASE_THRESHOLD = 32_500
 EASTER_EGG_SPECIAL_MULTIPLIER = 10
 MAX_WRONG_VERIFICATION_ATTEMPTS = 3
-MEMBER_INFO_RETRY_DELAYS = (0.25, 0.75)
+MEMBER_INFO_RETRY_DELAYS = (0.25, 0.75, 1.5)
+PLATFORM_RETRY_DELAYS = (1, 2, 4)
 _last_alert_at = 0.0
 
 
@@ -175,6 +178,43 @@ async def _record_failure_audit(
         )
 
 
+async def _retry_verification_action(
+    bot: Bot,
+    challenge: dict[str, object],
+    *,
+    action: Callable[[], Awaitable[object]],
+    phase: str,
+    failure_message: str,
+) -> bool:
+    for attempt in range(len(PLATFORM_RETRY_DELAYS) + 1):
+        try:
+            await action()
+            return True
+        except Exception as error:
+            logger.exception(
+                "入群验证操作失败：challenge_id={}, phase={}, attempt={}",
+                challenge["id"],
+                phase,
+                attempt + 1,
+            )
+            await _record_failure_audit(
+                challenge,
+                action="join_verification_platform_failure",
+                phase=phase,
+                error_types={type(error).__name__},
+            )
+            if attempt == len(PLATFORM_RETRY_DELAYS):
+                await _safe_alert(
+                    bot,
+                    f"{failure_message}：群 {challenge['group_id']}，"
+                    f"QQ {challenge['user_id']}，已重试 {attempt} 次仍失败，"
+                    f"错误 {type(error).__name__}。将继续自动重试。",
+                )
+                return False
+            await asyncio.sleep(PLATFORM_RETRY_DELAYS[attempt])
+    return False
+
+
 async def _record_challenge_audit(challenge: dict[str, object]) -> None:
     await store.record_audit(
         operation_id=str(challenge["operation_id"]),
@@ -246,25 +286,17 @@ async def finalize_passing(bot: Bot, challenge_id: int) -> bool:
         return False
 
     if bool(challenge["muted"]):
-        try:
-            await bot.set_group_member_mute(
+        if not await _retry_verification_action(
+            bot,
+            challenge,
+            action=lambda: bot.set_group_member_mute(
                 group_id=int(challenge["group_id"]),
                 user_id=int(challenge["user_id"]),
                 duration=0,
-            )
-        except Exception as error:
-            logger.exception("解除验证禁言失败：challenge_id={}", challenge_id)
-            await _record_failure_audit(
-                challenge,
-                action="join_verification_platform_failure",
-                phase="unmute_after_pass",
-                error_types={type(error).__name__},
-            )
-            await _safe_alert(
-                bot,
-                f"入群验证已通过但解除禁言失败：群 {challenge['group_id']}，"
-                f"QQ {challenge['user_id']}，错误 {type(error).__name__}。将自动重试。",
-            )
+            ),
+            phase="unmute_after_pass",
+            failure_message="入群验证已通过但解除禁言失败",
+        ):
             return False
         await store.update_verification_challenge(challenge_id, muted=False)
 
@@ -313,25 +345,17 @@ async def finalize_timeout(
     if str(challenge["state"]) != "timing_out":
         return False
     if not bool(challenge["kick_done"]):
-        try:
-            await bot.kick_group_member(
+        if not await _retry_verification_action(
+            bot,
+            challenge,
+            action=lambda: bot.kick_group_member(
                 group_id=int(challenge["group_id"]),
                 user_id=int(challenge["user_id"]),
                 reject_add_request=bool(challenge["reject_add_request"]),
-            )
-        except Exception as error:
-            logger.exception("验证失败踢出失败：challenge_id={}", challenge_id)
-            await _record_failure_audit(
-                challenge,
-                action="join_verification_platform_failure",
-                phase="kick_after_timeout",
-                error_types={type(error).__name__},
-            )
-            await _safe_alert(
-                bot,
-                f"入群验证踢出失败：群 {challenge['group_id']}，"
-                f"QQ {challenge['user_id']}，错误 {type(error).__name__}。将自动重试。",
-            )
+            ),
+            phase="kick_after_timeout",
+            failure_message="入群验证踢出失败",
+        ):
             return False
         await store.update_verification_challenge(challenge_id, kick_done=True)
 
@@ -365,25 +389,17 @@ async def finalize_cancelling(
 
     recall_failures = await _recall_group_messages(bot, challenge_id)
     if bool(challenge["muted"]) and not member_left:
-        try:
-            await bot.set_group_member_mute(
+        if not await _retry_verification_action(
+            bot,
+            challenge,
+            action=lambda: bot.set_group_member_mute(
                 group_id=int(challenge["group_id"]),
                 user_id=int(challenge["user_id"]),
                 duration=0,
-            )
-        except Exception as error:
-            logger.exception("取消验证时解除禁言失败：challenge_id={}", challenge_id)
-            await _record_failure_audit(
-                challenge,
-                action="join_verification_platform_failure",
-                phase="unmute_after_cancel",
-                error_types={type(error).__name__},
-            )
-            await _safe_alert(
-                bot,
-                f"取消入群验证时解除禁言失败：群 {challenge['group_id']}，"
-                f"QQ {challenge['user_id']}，错误 {type(error).__name__}。将自动重试。",
-            )
+            ),
+            phase="unmute_after_cancel",
+            failure_message="取消入群验证时解除禁言失败",
+        ):
             return False
 
     elapsed = max(0, int(time.time()) - int(challenge["created_at"]))
@@ -591,14 +607,15 @@ async def start_join_verification(bot: Bot, group_id: int, user_id: int) -> bool
                 duration=timeout_seconds,
             )
             instruction = (
-                f"\n入群验证：{question.prompt}\n在 {timeout_seconds // 60} 分钟内"
-                "主动打开 Bot 好友私聊或群临时会话发送答案。"
+                f"\n入群验证：{question.prompt}\n请在 {timeout_seconds // 60} 分钟内"
+                "打开 Bot 好友私聊或群临时会话，发送答案。"
             )
         else:
             instruction = (
                 f"\n入群验证：{question.prompt}\n"
-                f"在 {timeout_seconds // 60} 分钟内通过群内或私聊发送答案。"
+                f"请在 {timeout_seconds // 60} 分钟内在群里或私聊中发送答案。"
             )
+        instruction += await cleanup_rejoin_notice(bot, group_id, user_id)
         response = await bot.send_group_message(
             group_id=group_id,
             message=[
@@ -834,12 +851,12 @@ async def _handle_question_command(
             if "|" in prompt or "=>" in answer_text:
                 raise InputError("问题和答案不能包含保留分隔符 => 或 |。")
             if not 1 <= len(prompt) <= 200:
-                raise InputError("验证问题长度必须为 1–200 字。")
+                raise InputError("验证问题长度必须为 1 至 200 字。")
             raw_answers = [value.strip() for value in answer_text.split("|")]
             if not 1 <= len(raw_answers) <= 10 or any(
                 not value or len(value) > 100 for value in raw_answers
             ):
-                raise InputError("每题需要 1–10 个非空答案，每个答案不超过 100 字。")
+                raise InputError("每题需要 1 至 10 个非空答案，每个答案不超过 100 字。")
             answer_hashes = tuple(
                 dict.fromkeys(hash_verification_answer(value) for value in raw_answers)
             )

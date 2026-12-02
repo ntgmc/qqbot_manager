@@ -1,0 +1,37 @@
+{
+  "date": "2026-10-03",
+  "scope": "frontend",
+  "design_system": null,
+  "font_stack": {
+    "source": "src/styles.css:29",
+    "previous": "Inter, PingFang SC, Microsoft YaHei, system-ui",
+    "selected": "Local Aptos Display / Aptos with Chinese system fallbacks; Cascadia Code for technical data"
+  },
+  "palette": {
+    "source": "src/styles.css:12",
+    "previous": "Cool gray canvas, purple accent, light and dark modes",
+    "selected": "Coral: warm gray canvas, charcoal ink, coral accent in named OKLCH tokens"
+  },
+  "motion": {
+    "source": "package.json:15",
+    "stance": "motion-cut",
+    "dependencies": [],
+    "selected": "CSS button press and switch movement; reduced-motion overrides"
+  },
+  "spacing": {
+    "source": "src/styles.css:100",
+    "existing": "Tailwind utility scale",
+    "selected": "Keep Tailwind utilities; semantic 4-point tokens for new layout"
+  },
+  "framework": {
+    "source": "package.json:15",
+    "value": "React, TypeScript, Tailwind CSS v4, Vite"
+  },
+  "previous_stamp": {
+    "source": "../tokens.css:1",
+    "macrostructure": "Workbench",
+    "theme": "Cobalt",
+    "nav": "N13",
+    "footer": "Ft2"
+  }
+}

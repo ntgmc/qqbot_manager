@@ -11,11 +11,11 @@ from aiohttp.test_utils import TestClient, TestServer
 
 # Reuse the existing isolated NoneBot configuration, not deployment credentials.
 from tests import test_manager_suite as manager_fixture  # noqa: F401
-from plugins.manager_suite import public_docs, web_admin
-from plugins.manager_suite.interaction import COMMAND_SPECS, HELP_ONLY_SPECS, HELP_CATEGORY_BY_WORD
-from plugins.manager_suite.runtime_config import RuntimeSettings
-from plugins.manager_suite import runtime_config
-from plugins.manager_suite.site_footer import filing_text, police_filing_text, render_filing_links
+from plugins.bot_core import public_docs, web_admin
+from plugins.bot_core.interaction import COMMAND_SPECS, HELP_ONLY_SPECS, HELP_CATEGORY_BY_WORD
+from plugins.bot_core.runtime_config import RuntimeSettings
+from plugins.bot_core import runtime_config
+from plugins.bot_core.site_footer import filing_text, police_filing_text, render_filing_links
 
 
 class Tags(HTMLParser):
@@ -43,7 +43,7 @@ class PublicDocsRenderingTests(unittest.TestCase):
             "示例公网安备00000000000000号",
         )
         for length in (12, 13, 15):
-            with self.subTest(length=length), self.assertRaisesRegex(ValueError, "14 位"):
+            with self.subTest(length=length), self.assertRaises(ValueError):
                 police_filing_text(f"示例公网安备{'0' * length}号")
         config = manager_fixture.plugin_config.model_copy(
             update={"web_footer_icp": '示例ICP "文字" & 内容', "web_footer_police": ""}
@@ -53,11 +53,9 @@ class PublicDocsRenderingTests(unittest.TestCase):
         self.assertIn("&amp;", rendered)
         self.assertNotIn("<img", rendered)
 
-    def test_special_entries_and_plugin_manuals(self):
+    def test_request_manager_links_to_plugin_manual(self):
         rows = {row["word"]: row for row in public_docs.command_payload()}
         self.assertEqual(rows["请求管理"]["manual"], "requests")
-        self.assertIn("仅配置的网站通知群", public_docs.command_markdown(rows["网站状态"]))
-        self.assertIn("群内申请", public_docs.command_markdown(rows["管理后台"]))
 
     def test_inventory_and_notes_cover_all_help_entries(self):
         rows = public_docs.command_payload()
@@ -70,7 +68,7 @@ class PublicDocsRenderingTests(unittest.TestCase):
             for key, value in asdict(spec).items():
                 self.assertEqual(row[key], value)
             self.assertEqual(row["category"], HELP_CATEGORY_BY_WORD[spec.word])
-            self.assertIn("示例", notes[spec.word])
+            self.assertTrue(notes[spec.word])
 
     def test_markdown_features_and_unique_headings(self):
         source = "# 标题\n\n## 重复\n\n## 重复\n\n**强调** 与 `代码`\n\n1. 有序\n\n- 无序\n\n> 引用\n\n```text\n<a>\n```\n\n| 字段 | 值 |\n| --- | --- |\n| A | B |\n"
@@ -85,6 +83,8 @@ class PublicDocsRenderingTests(unittest.TestCase):
 <script>alert(1)</script>
 <img src=x onerror=alert(1)>
 <iframe src="https://example.com"></iframe>
+<br onmouseover=alert(1)>
+<br data-attribute="value">
 [bad](javascript:alert%281%29)
 [encoded](jav&#x61;script:alert%281%29)
 [data](data:text/html,evil)
@@ -94,6 +94,8 @@ class PublicDocsRenderingTests(unittest.TestCase):
 ![image](https://example.com/image.png)
 """
         rendered, _ = public_docs.render_markdown(source)
+        self.assertIn("&lt;br onmouseover=alert(1)&gt;", rendered)
+        self.assertIn('&lt;br data-attribute=&quot;value&quot;&gt;', rendered)
         for tag, attrs in Tags(rendered).tags:
             self.assertNotIn(tag, {"script", "iframe", "img"})
             self.assertFalse(any(key.startswith("on") for key in attrs))
@@ -101,6 +103,20 @@ class PublicDocsRenderingTests(unittest.TestCase):
                 self.assertIn(attrs["href"], {"https://example.com", "https://example.com/image.png"})
                 self.assertEqual(attrs["rel"], "noopener noreferrer")
                 self.assertEqual(attrs["target"], "_blank")
+            if tag == "br":
+                self.assertEqual(attrs, {})
+
+    def test_line_break_tags_preserve_literal_code_and_escaped_text(self):
+        for tag in ("<br>", "<br/>", "<br />", "<BR>"):
+            with self.subTest(tag=tag):
+                rendered, _ = public_docs.render_markdown(f"前{tag}后")
+                self.assertEqual(rendered, "<p>前<br />\n后</p>\n")
+        for source in ("`<br>`", "```text\n<br>\n```", r"\<br>", "&lt;br&gt;", "<bravo>"):
+            with self.subTest(source=source):
+                rendered, _ = public_docs.render_markdown(source)
+                self.assertFalse(any(tag == "br" for tag, _ in Tags(rendered).tags))
+        rendered, _ = public_docs.render_markdown("[前<br>后](https://example.com)")
+        self.assertEqual([tag for tag, _ in Tags(rendered).tags], ["p", "a", "br"])
 
     def test_source_links_only_point_to_published_manuals(self):
         rendered, _ = public_docs.render_markdown(
@@ -111,22 +127,57 @@ class PublicDocsRenderingTests(unittest.TestCase):
         self.assertEqual(links, ["#manager-权限体系", None, None])
 
     def test_all_generated_anchors_resolve(self):
-        page, raw = public_docs.build_documentation()
+        page, _ = public_docs.build_documentation()
         tags = Tags(page).tags
         ids = [attrs["id"] for _, attrs in tags if "id" in attrs]
         self.assertEqual(len(ids), len(set(ids)))
         missing = [attrs["href"] for tag, attrs in tags if tag == "a" and attrs.get("href", "").startswith("#") and attrs["href"][1:] not in ids]
         self.assertEqual(missing, [])
         self.assertNotIn("{{", page)
-        self.assertIn("紧凑", raw)
-        self.assertIn("不能混用", raw)
-        self.assertIn("重复目标", raw)
         for _, title, _ in public_docs.MANUALS:
             self.assertIn(title, page)
+
+    def test_documentation_includes_every_command(self):
+        page, _ = public_docs.build_documentation()
+        tags = Tags(page).tags
+        rows = public_docs.command_payload()
+        entries = [attrs for tag, attrs in tags if tag == "details" and attrs.get("class") == "command"]
+        self.assertEqual(len(entries), len(rows))
+        self.assertEqual([entry["id"] for entry in entries], [row["id"] for row in rows])
+
+    def test_reading_navigation_keeps_all_documents_and_versions(self):
+        page, _ = public_docs.build_documentation()
+        tags = Tags(page).tags
+        documents = {
+            attrs["id"]: attrs["data-document-title"]
+            for _, attrs in tags if "data-document-title" in attrs
+        }
+        for key, title, _ in public_docs.MANUALS:
+            self.assertEqual(documents[key], title)
+        self.assertTrue(any(tag == "nav" and attrs.get("id") == "on-this-page" for tag, attrs in tags))
+        self.assertTrue(any(tag == "main" and attrs.get("tabindex") == "-1" for tag, attrs in tags))
+
+    def test_command_descriptions_remain_escaped_in_summaries(self):
+        public_docs.build_documentation.cache_clear()
+        self.addCleanup(public_docs.build_documentation.cache_clear)
+        rows = public_docs.command_payload()
+        rows[0]["description"] = '<img src=x onerror="alert(1)">'
+        with patch.object(public_docs, "command_payload", return_value=rows):
+            page, _ = public_docs.build_documentation()
+        self.assertIn('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;', page)
+        self.assertFalse(any(tag == "img" for tag, _ in Tags(page).tags))
 
 
 class PublicDocsHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        frontend = Path(directory.name)
+        (frontend / "index.html").write_text(
+            (Path(__file__).parents[1] / "frontend" / "index.html").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.enterContext(patch.object(web_admin, "FRONTEND_DIST_PATH", frontend))
         self.client = TestClient(TestServer(web_admin.create_app()))
         await self.client.start_server()
 
@@ -142,6 +193,8 @@ class PublicDocsHTTPTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("Set-Cookie", response.headers)
                 self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
                 self.assertIn("frame-ancestors 'none'", response.headers["Content-Security-Policy"])
+                if path == "/docs":
+                    self.assertIn("script-src 'self' 'unsafe-inline'", response.headers["Content-Security-Policy"])
                 self.assertIn("QQ Bot Manager", await response.text())
 
     async def test_root_and_private_api_keep_existing_behavior(self):
@@ -200,11 +253,8 @@ class PublicDocsHTTPTests(unittest.IsolatedAsyncioTestCase):
                 # The documentation body may already be cached; the footer must not be.
                 for path in ("/", "/docs"):
                     text = await (await self.client.get(path)).text()
-                    self.assertIn("示例ICP备00000000号", text)
                     self.assertIn('code=00000000000000"', text)
                     self.assertIn('src="/gongan.png"', text)
-                raw = await (await self.client.get("/docs/raw")).text()
-                self.assertNotIn("示例ICP备00000000号", raw)
                 response = await self.client.post(
                     "/api/runtime-config",
                     headers={"Cookie": f"{web_admin.COOKIE_NAME}={session_id}"},

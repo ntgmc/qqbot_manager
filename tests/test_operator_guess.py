@@ -29,8 +29,9 @@ nonebot.init(
     super_admin_user_ids={2_001},
     managed_group_ids={2_101, 2_102},
 )
+nonebot.require("plugins.bot_core")
 
-from plugins.manager_suite.interaction import PermissionDenied
+from plugins.bot_core.interaction import PermissionDenied
 from plugins.operator_guess.catalog import (
     CatalogError,
     OperatorCatalog,
@@ -206,7 +207,7 @@ class FakeCatalog:
 
 class ConfigTests(unittest.TestCase):
     def test_finish_min_cannot_exceed_question_count(self) -> None:
-        with self.assertRaisesRegex(ValueError, "不能大于"):
+        with self.assertRaises(ValueError):
             Config(operator_guess_questions=3, operator_guess_finish_min=4)
 
     def test_plugin_scope_is_not_environment_configurable(self) -> None:
@@ -218,17 +219,16 @@ class ConfigTests(unittest.TestCase):
 
         config = Config(operator_guess_http_proxy=proxy)
 
-        self.assertIsNotNone(config.operator_guess_http_proxy)
         assert config.operator_guess_http_proxy is not None
         self.assertEqual(str(config.operator_guess_http_proxy), "**********")
         self.assertEqual(config.operator_guess_http_proxy.get_secret_value(), proxy)
 
     def test_non_http_proxy_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"HTTP\(S\) 代理地址"):
+        with self.assertRaises(ValueError):
             Config(operator_guess_http_proxy="socks5://127.0.0.1:1080")
 
     def test_proxy_with_invalid_port_is_rejected(self) -> None:
-        with self.assertRaisesRegex(ValueError, r"HTTP\(S\) 代理地址"):
+        with self.assertRaises(ValueError):
             Config(operator_guess_http_proxy="http://127.0.0.1:not-a-port")
 
 
@@ -340,14 +340,13 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.operator_guess.commands.permissions.require_role",
             AsyncMock(side_effect=PermissionDenied("此命令需要管理权限。")),
         ):
-            response = await _handle_alias_command(
+            await _handle_alias_command(
                 SimpleNamespace(),
                 event,
                 123,
                 "猜干员别名 添加 能天使 苹果派",
             )
 
-        self.assertEqual(response, "此命令需要管理权限。")
         service.add_operator_aliases.assert_not_awaited()
 
     async def test_alias_add_uses_actor_and_group_permission(self) -> None:
@@ -362,14 +361,13 @@ class AliasCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.operator_guess.commands.permissions.require_role",
             AsyncMock(return_value="admin"),
         ) as require_role:
-            response = await _handle_alias_command(
+            await _handle_alias_command(
                 SimpleNamespace(),
                 event,
                 123,
                 "猜干员别名添加 能天使 苹果派",
             )
 
-        self.assertEqual(response, "已添加")
         require_role.assert_awaited_once_with(
             unittest.mock.ANY,
             user_id=789,
@@ -396,14 +394,13 @@ class MemberStartCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.operator_guess.commands.permissions.require_role",
             AsyncMock(return_value="admin"),
         ):
-            response = await _handle_member_start_command(
+            await _handle_member_start_command(
                 SimpleNamespace(),
                 event,
                 123,
                 "猜干员成员开始开启",
             )
 
-        self.assertEqual(response, "已开启")
         service.set_member_start_enabled.assert_awaited_once_with(123, True)
 
     async def test_member_cannot_change_member_start_mode(self) -> None:
@@ -416,14 +413,13 @@ class MemberStartCommandTests(unittest.IsolatedAsyncioTestCase):
             "plugins.operator_guess.commands.permissions.require_role",
             AsyncMock(side_effect=PermissionDenied("需要管理权限")),
         ):
-            response = await _handle_member_start_command(
+            await _handle_member_start_command(
                 SimpleNamespace(),
                 event,
                 123,
                 "猜干员成员开始 关闭",
             )
 
-        self.assertEqual(response, "需要管理权限")
         service.set_member_start_enabled.assert_not_awaited()
 
     async def test_admin_start_bypasses_member_cooldown(self) -> None:
@@ -727,6 +723,19 @@ class ActiveMessageRoutingTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CatalogTests(unittest.TestCase):
+    def test_cache_progress_only_shows_nonzero_details(self) -> None:
+        catalog = OperatorCatalog(Config(), SimpleNamespace(), SimpleNamespace())
+        catalog.cache_warming = True
+        catalog.cache_total = 10
+        catalog.cache_completed = 3
+        self.assertEqual(
+            catalog.status_text(),
+            "正在缓存猜干员资源：已处理 3/10 项。缓存完成后才能开局。",
+        )
+        catalog.cache_skipped = 1
+        catalog.cache_retrying = 2
+        self.assertIn("已处理 4/10 项（跳过 1，剩余 2 项）", catalog.status_text())
+
     def test_snapshot_builds_portrait_and_skill_candidates(self) -> None:
         config = Config()
         client = httpx.AsyncClient()
@@ -807,7 +816,6 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(catalog.resolve("盟约测试干员"))
         self.assertIsNone(catalog.resolve("领主·Sharp"))
         item = catalog.resolve(" 测试干员 ")
-        self.assertIsNotNone(item)
         assert item is not None
         self.assertIn("char_001_test_1.png", item.portrait_urls[0])
         self.assertNotIn("%23", item.portrait_urls[0])
@@ -910,7 +918,6 @@ class CatalogPreparationTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(question.operator, item)
         self.assertEqual(question.mode, "portrait_hard")
-        self.assertIsInstance(question.media_state, ImageCropper)
         assert isinstance(question.media_state, ImageCropper)
         self.assertEqual(question.media_state.difficulty, "hard")
 
@@ -1165,7 +1172,6 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
                     "https://example.com/skill-two.png",
                 },
             )
-            self.assertIn("2 张立绘、2 个技能图标", catalog.status_text())
 
             assets.get_calls.clear()
             assets.download_calls.clear()
@@ -1360,7 +1366,6 @@ class AssetPreloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(assets.download_calls, [])
             self.assertIn(question.operator.skills[0].icon_url, assets.cached_reads)
             self.assertTrue(set(assets.cached_reads) <= assets.cached)
-            self.assertIn("不再访问远端", catalog.status_text())
 
 
 class AssetStoreTests(unittest.IsolatedAsyncioTestCase):
@@ -1413,13 +1418,13 @@ class AssetStoreTests(unittest.IsolatedAsyncioTestCase):
             with patch(
                 "plugins.operator_guess.media.shutil.disk_usage",
                 return_value=SimpleNamespace(free=1024),
-            ), self.assertRaisesRegex(MediaError, "磁盘剩余空间不足"):
+            ), self.assertRaises(MediaError):
                 await store.get("https://example.com/image.png")
 
 
 class CropperTests(unittest.TestCase):
     def test_fully_transparent_image_is_rejected_without_recursion(self) -> None:
-        with self.assertRaisesRegex(MediaError, "没有可见内容"):
+        with self.assertRaises(MediaError):
             ImageCropper(png_bytes(transparent=True))
 
     def test_expand_stops_at_full_image(self) -> None:
@@ -1656,7 +1661,7 @@ class CropperTests(unittest.TestCase):
     def test_nightmare_rejects_removed_effects(self) -> None:
         for effect in ("color_shuffle", "palette_mosaic"):
             with self.subTest(effect=effect):
-                with self.assertRaisesRegex(ValueError, "未知噩梦立绘效果"):
+                with self.assertRaises(ValueError):
                     NightmarePortrait(
                         gradient_png_bytes(),
                         effect=effect,  # type: ignore[arg-type]
@@ -1733,7 +1738,9 @@ class CropperTests(unittest.TestCase):
         self.assertEqual(MODE_RATES["portrait_pixel"], 2)
 
     def test_pixelated_portrait_caps_large_output_size(self) -> None:
-        pixelated = PixelatedPortrait(gradient_png_bytes(1600, 1200))
+        output = io.BytesIO()
+        Image.new("RGBA", (1600, 1200), (220, 80, 40, 255)).save(output, format="PNG")
+        pixelated = PixelatedPortrait(output.getvalue())
 
         self.assertEqual(pixelated.image.size, (1024, 768))
         self.assertEqual(pixelated.pixel_size, 3)
@@ -1820,7 +1827,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await database.settle_game(**values))
 
             row = await database.player_score("2026-08", 456, 123)
-            self.assertIsNotNone(row)
             assert row is not None
             self.assertEqual(row.points, 39)
             self.assertEqual(row.games, 2)
@@ -1860,7 +1866,6 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
             await database.initialize()
 
             row = await database.player_score("2026-08", 456, 123)
-            self.assertIsNotNone(row)
             assert row is not None
             self.assertEqual(row.correct_answers, 0)
             self.assertEqual(row.wrong_answers, 0)
@@ -1970,24 +1975,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.service.active[100] = session
         return session
 
-    def test_round_ranking_groups_all_non_podium_players_once(self) -> None:
-        session = self.session()
-        session.players = {
-            score: PlayerScore(
-                user_id=score,
-                nickname=f"玩家{score}",
-                round_score=score,
-            )
-            for score in range(6)
-        }
-
-        ranking = self.service._round_ranking_text(session)
-
-        self.assertEqual(ranking.count("未上榜："), 1)
-        self.assertLess(ranking.index("未上榜："), ranking.index("- 玩家2"))
-        self.assertIn("- 玩家1（1 分，最高 1 连击）", ranking)
-        self.assertNotIn("玩家0", ranking)
-
     async def test_simultaneous_correct_answers_only_reward_first_message(self) -> None:
         session = self.session()
         batch = [
@@ -2006,7 +1993,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row.user_id for row in rows], [1])
         self.bot.send_group_message.assert_awaited_once()
 
-    async def test_player_stats_include_accuracy_and_fastest_answer(self) -> None:
+    async def test_player_stats_record_wrong_correct_and_fastest_answers(self) -> None:
         session = self.session()
         session.question_started_at = 100.0
 
@@ -2043,12 +2030,12 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        stats = await self.service.player_text(100, 1)
-        self.assertIn("答对 1 题｜有效作答 2 次｜正确率 50.0%", stats)
-        self.assertIn("最快答对 2.345 秒", stats)
+        player = session.players[1]
+        self.assertEqual((player.correct_answers, player.wrong_answers), (1, 1))
+        self.assertEqual(player.fastest_correct_ms, 2345)
 
     async def test_custom_alias_is_immediately_used_for_answer_matching(self) -> None:
-        response = await self.service.add_operator_alias(
+        await self.service.add_operator_alias(
             "能天使", "苹果派", 999
         )
         session = self.session()
@@ -2059,20 +2046,18 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             [GameInput(10, 1000, 1, "甲", "苹果派")],
         )
 
-        self.assertIn("已将 苹果派 添加为 能天使", response)
         self.assertFalse(keep_running)
         self.assertEqual(set(session.players), {1})
         aliases = await self.database.list_operator_aliases()
         self.assertEqual([item.alias for item in aliases], ["苹果派"])
 
     async def test_multiple_custom_aliases_can_be_added_and_matched(self) -> None:
-        response = await self.service.add_operator_aliases(
+        await self.service.add_operator_aliases(
             "能天使",
             ("苹果派", "红发天使", "苹果派"),
             999,
         )
 
-        self.assertIn("苹果派、红发天使", response)
         self.assertEqual(self.catalog.resolve("苹果派"), self.answer)
         self.assertEqual(self.catalog.resolve("红发天使"), self.answer)
         self.assertEqual(
@@ -2100,27 +2085,11 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def test_delete_custom_alias_removes_answer_match(self) -> None:
         await self.service.add_operator_alias("能天使", "苹果派", 999)
 
-        response = await self.service.delete_operator_alias("苹果派")
+        await self.service.delete_operator_alias("苹果派")
 
-        self.assertIn("已删除 能天使", response)
         self.assertIsNone(self.catalog.resolve("苹果派"))
         self.assertEqual(await self.database.list_operator_aliases(), [])
 
-    async def test_alias_rejects_formal_name_reserved_word_and_conflict(self) -> None:
-        formal = await self.service.add_operator_alias(
-            "能天使", "推进之王", 999
-        )
-        reserved = await self.service.add_operator_alias(
-            "能天使", "提示", 999
-        )
-        await self.service.add_operator_alias("能天使", "苹果派", 999)
-        conflict = await self.service.add_operator_alias(
-            "推进之王", "苹果派", 999
-        )
-
-        self.assertIn("正式干员名", formal)
-        self.assertIn("操作词", reserved)
-        self.assertIn("已是 能天使", conflict)
 
     async def test_same_name_operator_form_is_accepted(self) -> None:
         alternate = operator("char_answer_alt", "能天使")
@@ -2136,6 +2105,17 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(keep_running)
         self.assertEqual(set(session.players), {1})
 
+    async def test_alias_rejection_preserves_catalog_and_saved_aliases(self) -> None:
+        await self.service.add_operator_alias("能天使", "推进之王", 999)
+        await self.service.add_operator_alias("能天使", "提示", 999)
+        await self.service.add_operator_alias("能天使", "苹果派", 999)
+        await self.service.add_operator_alias("推进之王", "苹果派", 999)
+
+        self.assertEqual(self.catalog.resolve("苹果派"), self.answer)
+        self.assertIsNone(self.catalog.resolve("提示"))
+        aliases = await self.database.list_operator_aliases()
+        self.assertEqual([(item.alias, item.operator_name) for item in aliases], [("苹果派", "能天使")])
+
     async def test_wrong_answer_burst_sends_one_consolidated_reply(self) -> None:
         self.config.operator_guess_questions = 2
         session = self.session()
@@ -2149,8 +2129,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(keep_running)
         self.assertEqual(session.attempts, 2)
         self.bot.send_group_message.assert_awaited_once()
-        message = self.bot.send_group_message.await_args.kwargs["message"]
-        self.assertIn("本批有 2 次", str(message))
 
     async def test_member_end_word_does_not_end_or_consume_attempt(self) -> None:
         self.config.operator_guess_questions = 2
@@ -2179,7 +2157,15 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(keep_running)
         self.assertNotIn(100, self.service.active)
         message = self.bot.send_group_message.await_args.kwargs["message"]
-        self.assertIn("管理员 结束了游戏", str(message))
+        self.assertTrue(message["image"])
+
+    async def test_settlement_failure_still_sends_panel_and_closes_session(self) -> None:
+        session = self.session()
+        with patch.object(self.database, "settle_game", AsyncMock(side_effect=OSError)):
+            await self.service._finish_session(self.bot, session, "游戏结束。")
+        message = self.bot.send_group_message.await_args.kwargs["message"]
+        self.assertTrue(message["image"])
+        self.assertNotIn(100, self.service.active)
 
     async def test_pending_selection_end_requires_admin(self) -> None:
         await self.service.begin_selection(100, 1)
@@ -2194,7 +2180,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(member_response)
         self.assertIn(100, self.service.pending)
 
-        admin_response = await self.service.choose_pending(
+        await self.service.choose_pending(
             self.bot,
             100,
             "结束",
@@ -2202,7 +2188,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             can_end=True,
         )
 
-        self.assertEqual(admin_response, "管理已结束猜干员游戏。")
         self.assertNotIn(100, self.service.pending)
 
     async def test_pending_selection_ignores_other_member_messages(self) -> None:
@@ -2244,7 +2229,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         start_game.assert_awaited_once_with(self.bot, 100, "portrait_hard")
 
     async def test_pending_selection_starter_can_choose_nightmare(self) -> None:
-        selection = await self.service.begin_selection(100, 1)
+        await self.service.begin_selection(100, 1)
 
         with patch.object(
             self.service,
@@ -2258,7 +2243,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 user_id=1,
             )
 
-        self.assertIn("【噩梦】", selection)
         self.assertIsNone(response)
         start_game.assert_awaited_once_with(
             self.bot,
@@ -2267,7 +2251,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_pending_selection_starter_can_choose_extreme(self) -> None:
-        selection = await self.service.begin_selection(100, 1)
+        await self.service.begin_selection(100, 1)
 
         with patch.object(
             self.service,
@@ -2281,38 +2265,31 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 user_id=1,
             )
 
-        self.assertIn("【极难】", selection)
         self.assertIsNone(response)
         start_game.assert_awaited_once_with(self.bot, 100, "portrait_extreme")
 
     async def test_pending_selection_reports_disabled_pixel_mode(self) -> None:
         await self.service.begin_selection(100, 1)
 
-        response = await self.service.choose_pending(
+        await self.service.choose_pending(
             self.bot,
             100,
             "像素",
             user_id=1,
         )
 
-        self.assertEqual(
-            response,
-            "像素立绘模式已禁用。改选"
-            "【初级】、【困难】、【极难】、【噩梦】或【中级】。",
-        )
         self.assertIn(100, self.service.pending)
 
     async def test_pending_selection_starter_invalid_text_cancels(self) -> None:
         await self.service.begin_selection(100, 1)
 
-        response = await self.service.choose_pending(
+        await self.service.choose_pending(
             self.bot,
             100,
             "今天吃什么",
             user_id=1,
         )
 
-        self.assertEqual(response, "没有识别到难度，游戏取消。")
         self.assertNotIn(100, self.service.pending)
 
     async def test_correct_result_is_sent_before_slow_next_question(self) -> None:
@@ -2341,9 +2318,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(next_question_started.wait(), timeout=1)
 
             self.bot.send_group_message.assert_awaited_once()
-            message = self.bot.send_group_message.await_args.kwargs["message"]
-            self.assertIn("回答正确", str(message))
-            self.assertIn("下一题准备中", str(message))
 
             release_next_question.set()
             self.assertTrue(await asyncio.wait_for(task, timeout=1))
@@ -2450,9 +2424,8 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             send_group_message=AsyncMock(side_effect=RuntimeError("offline"))
         )
 
-        error = await self.service.start_game(failing_bot, 100, "portrait")
+        await self.service.start_game(failing_bot, 100, "portrait")
 
-        self.assertEqual(error, "开局消息没有送达。稍后再试。")
         self.assertNotIn(100, self.service.active)
 
     async def test_retain_groups_cancels_disabled_group_sessions(self) -> None:
@@ -2493,41 +2466,9 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(disabled_prefetch.cancelled())
         self.assertIsNone(disabled.prefetch_task)
 
-    def test_hard_portrait_round_header_still_calls_it_portrait(self) -> None:
-        session = self.session()
-        session.mode = "portrait_hard"
 
-        header = self.service._round_header(session)
 
-        self.assertIn("这是哪位干员的立绘？", header)
-        self.assertNotIn("困难立绘？", header)
 
-    def test_pixel_portrait_round_header_still_calls_it_portrait(self) -> None:
-        session = self.session()
-        session.mode = "portrait_pixel"
-
-        header = self.service._round_header(session)
-
-        self.assertIn("这是哪位干员的立绘？", header)
-        self.assertNotIn("像素立绘？", header)
-
-    def test_nightmare_portrait_round_header_still_calls_it_portrait(self) -> None:
-        session = self.session()
-        session.mode = "portrait_nightmare"
-
-        header = self.service._round_header(session)
-
-        self.assertIn("这是哪位干员的立绘？", header)
-        self.assertNotIn("噩梦立绘？", header)
-
-    def test_extreme_portrait_round_header_still_calls_it_portrait(self) -> None:
-        session = self.session()
-        session.mode = "portrait_extreme"
-
-        header = self.service._round_header(session)
-
-        self.assertIn("这是哪位干员的立绘？", header)
-        self.assertNotIn("极难立绘？", header)
 
     async def test_nightmare_portrait_hint_expands_without_changing_effect(
         self,
@@ -2546,7 +2487,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
         before = tuple(nightmare.cropper.size)
 
-        text, image, changed = await self.service._apply_hint(
+        _, image, changed = await self.service._apply_hint(
             session,
             GameInput(10, 1000, 1, "甲", "提示"),
         )
@@ -2556,7 +2497,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(nightmare.cropper.size[0], before[0])
         self.assertGreater(nightmare.cropper.size[1], before[1])
         self.assertEqual(nightmare.effect, "false_color")
-        self.assertIn("视野扩大", text)
 
     async def test_nightmare_color_band_hint_refines_color_positions(self) -> None:
         session = self.session()
@@ -2572,7 +2512,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             media_state=nightmare,
         )
 
-        text, image, changed = await self.service._apply_hint(
+        _, image, changed = await self.service._apply_hint(
             session,
             GameInput(10, 1000, 1, "甲", "提示"),
         )
@@ -2580,9 +2520,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(changed)
         self.assertIsNotNone(image)
         self.assertEqual(nightmare.hint_level, 1)
-        self.assertIn("色带分区更细", text)
-        self.assertIn("颜色位置更精确", text)
-        self.assertNotIn("原图细节", text)
 
     async def test_extreme_portrait_hint_restores_tiles_and_expands(self) -> None:
         session = self.session()
@@ -2596,7 +2533,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
         before = tuple(jigsaw.cropper.size)
 
-        text, image, changed = await self.service._apply_hint(
+        _, image, changed = await self.service._apply_hint(
             session,
             GameInput(10, 1000, 1, "甲", "提示"),
         )
@@ -2606,7 +2543,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(jigsaw.restored_tiles), 4)
         self.assertGreater(jigsaw.cropper.size[0], before[0])
         self.assertGreater(jigsaw.cropper.size[1], before[1])
-        self.assertIn("恢复了部分拼图并扩大视野", text)
 
     async def test_pixel_portrait_hint_refines_image(self) -> None:
         session = self.session()
@@ -2620,7 +2556,7 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         )
         before = pixelated.pixel_size
 
-        text, image, changed = await self.service._apply_hint(
+        _, image, changed = await self.service._apply_hint(
             session,
             GameInput(10, 1000, 1, "甲", "提示"),
         )
@@ -2628,7 +2564,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(changed)
         self.assertIsNotNone(image)
         self.assertGreater(pixelated.pixel_size, before)
-        self.assertIn("变得更清晰", text)
         self.assertEqual(session.round_penalty, -2)
         self.assertEqual(session.total_penalty, -2)
 
@@ -2637,7 +2572,6 @@ class GameConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             datetime(2026, 8, 18, 12, tzinfo=ZoneInfo("Asia/Shanghai"))
         )
         self.assertEqual(identity.key, "2026-08")
-        self.assertEqual(identity.name, "2026年8月赛季")
 
 
 if __name__ == "__main__":

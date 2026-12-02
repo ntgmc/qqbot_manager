@@ -132,6 +132,32 @@ class DifficultyDatabase:
 
         await self._write(run)
 
+    async def clear_cache(self) -> int:
+        if not self.path.is_file():
+            return 0
+
+        def disk_size() -> int:
+            return sum(
+                path.stat().st_size
+                for path in (self.path, Path(f"{self.path}-wal"))
+                if path.is_file()
+            )
+
+        def run(connection: sqlite3.Connection) -> int:
+            before = disk_size()
+            for table in (
+                "detail_cache", "homeworks", "homework_operators",
+                "stage_scores", "meta", "sync_runs",
+            ):
+                connection.execute(f"DELETE FROM {table}")
+            connection.commit()
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            connection.execute("VACUUM")
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            return max(0, before - disk_size())
+
+        return await self._write(run)
+
     async def start_sync(self) -> int:
         now = int(time.time())
 
@@ -441,6 +467,7 @@ class DifficultyDatabase:
             for row in rows:
                 payload = json.loads(str(row["payload_json"]))
                 payload["missing_fields"] = tuple(payload.get("missing_fields", ()))
+                payload["unused_operators"] = tuple(payload.get("unused_operators", ()))
                 result.append(StageScore(**payload))
             return result
 
@@ -463,7 +490,7 @@ class DifficultyDatabase:
                     if not isinstance(payload, dict):
                         continue
                     raw_observations = payload.pop("operator_observations", [])
-                    for field in ("requirement_sources", "missing_fields", "selected_operators", "solutions"):
+                    for field in ("requirement_sources", "missing_fields", "selected_operators", "solutions", "unused_operators"):
                         payload[field] = tuple(payload.get(field, ()))
                     for solution in payload["solutions"]:
                         solution["operators"] = tuple(solution.get("operators", ()))

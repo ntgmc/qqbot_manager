@@ -7,9 +7,9 @@ import httpx
 from nonebot import get_bots, get_driver, get_plugin_config, logger
 from nonebot.adapters.milky import Bot
 
-from plugins.manager_suite.database import store as manager_store
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.runtime_config import runtime_settings
+from plugins.bot_core.database import store as manager_store
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.runtime_config import runtime_settings
 
 from .client import OfficialClient, PrtsClient
 from .config import Config
@@ -31,21 +31,22 @@ service_lock = asyncio.Lock()
 async def restart_loops() -> None:
     global refresh_loop_task, dispatch_loop_task
 
-    if reminder_service is None:
-        return
-    for task in (refresh_loop_task, dispatch_loop_task):
-        if task is not None:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
-    refresh_loop_task = asyncio.create_task(
-        refresh_loop(reminder_service),
-        name="qqbot-arknights-reminder-refresh-loop",
-    )
-    dispatch_loop_task = asyncio.create_task(
-        dispatch_loop(reminder_service),
-        name="qqbot-arknights-reminder-dispatch-loop",
-    )
+    async with service_lock:
+        if reminder_service is None:
+            return
+        for task in (refresh_loop_task, dispatch_loop_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+        refresh_loop_task = asyncio.create_task(
+            refresh_loop(reminder_service),
+            name="qqbot-arknights-reminder-refresh-loop",
+        )
+        dispatch_loop_task = asyncio.create_task(
+            dispatch_loop(reminder_service),
+            name="qqbot-arknights-reminder-dispatch-loop",
+        )
 
 
 runtime_settings.register("arknights", plugin_config, reload_callback=restart_loops)
@@ -63,13 +64,13 @@ def get_active_bot() -> Bot | None:
 
 
 async def refresh_loop(service: ReminderService) -> None:
-    service.schedule_refresh("全部")
+    service.schedule_automatic_refresh()
     while True:
         await asyncio.sleep(
             plugin_config.arknights_reminder_refresh_interval_minutes * 60
         )
         try:
-            if not service.schedule_refresh("全部"):
+            if not service.schedule_automatic_refresh():
                 logger.info("明日方舟截止事项刷新仍在运行，跳过本轮")
         except Exception:
             logger.exception("安排明日方舟截止事项刷新失败")

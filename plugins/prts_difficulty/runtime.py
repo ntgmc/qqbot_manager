@@ -9,9 +9,9 @@ from zoneinfo import ZoneInfo
 import httpx
 from nonebot import get_driver, get_plugin_config, logger
 
-from plugins.manager_suite.database import store as manager_store
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.runtime_config import runtime_settings
+from plugins.bot_core.database import store as manager_store
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.runtime_config import runtime_settings
 
 from .client import PrtsClient
 from .config import Config
@@ -130,7 +130,37 @@ async def sync_prts_difficulty() -> None:
         )
 
 
+async def clear_prts_cache() -> int:
+    async with service_lock:
+        if plugin_settings.group_ids("prts_difficulty"):
+            raise ValueError("请先在全部群停用 PRTS 难度。")
+        await _stop_prts_difficulty_service()
+        freed = await database.clear_cache()
+
+        def remove() -> int:
+            directory = plugin_config.prts_difficulty_database_path.parent
+            paths = [
+                directory / name
+                for name in (
+                    "prts_operators.json", "prts_operator_statistics.json",
+                    "prts_operator_releases.json",
+                )
+            ]
+            for pattern in ("prts_costs_*.json", "prts_map_*.json"):
+                paths.extend(directory.glob(pattern))
+            removed = 0
+            for path in paths:
+                if path.is_file():
+                    size = path.lstat().st_size
+                    path.unlink()
+                    removed += size
+            return removed
+
+        return freed + await asyncio.to_thread(remove)
+
+
 plugin_settings.register_reload("prts_difficulty", sync_prts_difficulty)
+plugin_settings.register_cache_cleanup("prts_difficulty", clear_prts_cache)
 
 
 @driver.on_startup

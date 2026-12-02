@@ -1,0 +1,408 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>QQ Bot Manager | 使用文档</title>
+  <meta name="description" content="查阅 QQ Bot Manager 的命令用法、权限要求、插件手册和配置部署说明。">
+  <script>
+    let savedTheme;
+    try { savedTheme = localStorage.getItem("qqbot-admin-theme"); } catch {}
+    document.documentElement.dataset.theme = ["light", "dark"].includes(savedTheme)
+      ? savedTheme : (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  </script>
+  <link rel="stylesheet" href="/tokens.css">
+  <style>
+    /* Hallmark · macrostructure: Long Document · tone: technical · anchor hue: coral
+     * genre: modern-minimal · theme: Coral · nav: N3 · footer: Ft3 · enrichment: none
+     * N3: grouped left rail, text indicator · Ft3: actual documentation destinations
+     * audience: members, administrators, maintainers · use: read guides and find commands
+     * pre-emit critique: P4 H5 E4 S5 R5 V5
+     * contrast: verified light/dark · mobile: verified 320/375/414/768px
+     * applicable visual gates reviewed; preserve existing brand and technical code typography
+     */
+    *{box-sizing:border-box}
+    html,body{overflow-x:clip}
+    html{scroll-padding-top:calc(var(--header-height) + var(--space-lg))}
+    body{margin:0;background:var(--color-paper);color:var(--color-ink);font:var(--text-base)/1.8 var(--font-body);-webkit-font-smoothing:antialiased}
+    a{color:var(--color-accent);text-underline-offset:4px}
+    a:hover{color:var(--color-accent-hover)}
+    :focus-visible{outline:2px solid var(--color-focus);outline-offset:3px}
+    ::selection{background:var(--color-accent-soft);color:var(--color-accent)}
+    button,input,select{font:inherit}
+    button,summary{cursor:pointer}
+    button{display:inline-flex;align-items:center;justify-content:center;gap:var(--space-xs);min-height:44px;padding:var(--space-xs) var(--space-sm);border:var(--rule-control);border-radius:var(--radius-md);background:var(--color-raised);color:var(--color-ink);white-space:nowrap}
+    button:disabled{opacity:.55;cursor:wait}
+    button:active:not(:disabled){transform:translateY(1px)}
+    svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex-shrink:0}
+    .skip-link{position:fixed;top:var(--space-xs);left:var(--space-md);z-index:var(--z-toast);padding:var(--space-sm);background:var(--color-raised);transform:translateY(-200%)}
+    .skip-link:focus{transform:none}
+    .site-header{position:sticky;top:0;z-index:var(--z-sticky);border-bottom:var(--rule-thin);background:var(--color-raised)}
+    .header-inner{max-width:var(--page-width);height:var(--header-height);margin:auto;padding-inline:var(--page-gutter);display:flex;align-items:center;justify-content:space-between;gap:var(--space-md)}
+    .brand{display:inline-flex;align-items:center;gap:var(--space-sm);min-height:44px;font:700 var(--text-lg)/1.2 var(--font-display);color:var(--color-ink);text-decoration:none;white-space:nowrap}
+    .brand-mark{display:none;place-items:center;width:36px;height:36px;border:var(--rule-thin);border-radius:var(--radius-md);background:var(--color-paper-2)}
+    .brand-full,.raw-link{display:none}
+    .header-actions{display:flex;align-items:center;gap:var(--space-xs);font-size:var(--text-sm)}
+    .header-actions a{display:inline-flex;align-items:center;gap:var(--space-xs);min-height:44px;padding-inline:var(--space-xs);text-decoration:none;color:var(--color-muted);white-space:nowrap}
+    .header-actions .raw-link{display:none}
+    .header-actions .admin-link{color:var(--color-ink)}
+    .icon-button{width:44px;padding:0;border-color:var(--color-rule);background:var(--color-raised)}
+    [data-theme="dark"] .moon-icon,[data-theme="light"] .sun-icon{display:none}
+    .layout{max-width:var(--page-width);margin:auto;padding:var(--space-lg) var(--page-gutter) var(--space-3xl)}
+    .sidebar{margin-bottom:var(--space-xl);border-bottom:var(--rule-thin)}
+    #contents > summary{display:flex;align-items:center;justify-content:space-between;min-height:44px;padding-bottom:var(--space-sm);font-size:var(--text-sm);font-weight:700;list-style:none}
+    #contents > summary::-webkit-details-marker{display:none}
+    #contents[open] > summary svg{transform:rotate(180deg)}
+    .sidebar nav{display:grid;padding-block:var(--space-xs) var(--space-lg);font-size:var(--text-sm)}
+    .nav-group{margin:var(--space-lg) var(--space-sm) var(--space-xs);font-weight:700;color:var(--color-ink)}
+    .nav-group:first-child{margin-top:0}
+    .sidebar nav a{display:flex;align-items:center;min-height:44px;padding:var(--space-xs) var(--space-sm);border-radius:var(--radius-sm);color:var(--color-muted);text-decoration:none;white-space:nowrap}
+    .sidebar nav a[aria-current="location"]{background:var(--color-accent-soft);color:var(--color-accent);font-weight:700}
+    .sidebar-note{margin:0 var(--space-sm) var(--space-lg);font-size:var(--text-sm);color:var(--color-muted)}
+    main,article,section{min-width:0;overflow-wrap:anywhere}
+    main{width:100%;max-width:var(--reading-width);margin:auto}
+    .reading-context{display:flex;align-items:center;gap:var(--space-xs);margin-bottom:var(--space-lg);font-size:var(--text-sm);color:var(--color-muted)}
+    .reading-context a{color:var(--color-muted);text-decoration:none;white-space:nowrap}
+    h1,h2,h3,h4{min-width:0;overflow-wrap:anywhere;font-family:var(--font-display);font-style:normal;font-weight:700;line-height:1.4}
+    h1{font-size:var(--text-display);letter-spacing:-.025em;text-wrap:balance;margin:0 0 var(--space-lg)}
+    h2{font-size:var(--text-xl);margin:var(--space-2xl) 0 var(--space-md)}
+    h3,h4{font-size:var(--text-lg);margin:var(--space-xl) 0 var(--space-sm)}
+    p{margin:var(--space-md) 0}
+    li + li{margin-top:var(--space-xs)}
+    ul,ol{padding-inline-start:var(--space-lg)}
+    code{font:.9em/1.65 var(--font-code);background:var(--color-paper-2);color:var(--color-ink);padding:var(--space-2xs);border-radius:var(--radius-sm)}
+    pre{max-width:100%;overflow:auto;margin:var(--space-lg) 0;padding:var(--space-lg);background:var(--color-paper-2);color:var(--color-ink);border:var(--rule-thin);border-radius:var(--radius-md);font-size:var(--text-sm);tab-size:4}
+    pre code{padding:0;border-radius:0;background:none;white-space:pre}
+    .code-block{position:relative;margin:var(--space-lg) 0}
+    .code-block pre{margin:0;padding-top:calc(44px + var(--space-md))}
+    .copy-code{position:absolute;top:var(--space-xs);right:var(--space-xs);min-width:60px;font-size:var(--text-sm)}
+    .copy-code[data-state="success"]{color:var(--color-success)}
+    .copy-code[data-state="error"]{color:var(--color-error)}
+    .table-scroll{overflow:auto;margin:var(--space-lg) 0;border:var(--rule-thin);border-radius:var(--radius-md)}
+    .table-scroll:focus-visible{outline-offset:3px}
+    table{display:block;max-width:100%;overflow:auto;border-collapse:collapse;font-size:var(--text-sm);line-height:1.7;font-variant-numeric:tabular-nums}
+    .table-scroll table{display:table;width:100%;min-width:32rem;overflow:visible}
+    th,td{padding:var(--space-sm) var(--space-md);text-align:left;vertical-align:top;min-width:100px;border-bottom:var(--rule-thin)}
+    tr:last-child td{border-bottom:0}
+    th{background:var(--color-paper-2);color:var(--color-ink);font-weight:700}
+    blockquote{margin:var(--space-lg) 0;padding:var(--space-xs) var(--space-lg);border:var(--rule-thin);border-radius:var(--radius-md);background:var(--color-raised);color:var(--color-muted)}
+    #command-reference,.manual{padding-top:var(--space-2xl);margin-top:var(--space-3xl);border-top:var(--rule-thin)}
+    #command-reference > h2,.manual > :first-child{margin-top:0}
+    .section-description,.status{color:var(--color-muted);font-size:var(--text-sm)}
+    .filters{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-md);margin-top:var(--space-lg)}
+    .filters label:first-child{grid-column:1/-1}
+    label{display:grid;gap:var(--space-xs);font-size:var(--text-sm);font-weight:700}
+    input,select{width:100%;min-width:0;min-height:44px;padding:var(--space-xs) var(--space-sm);border:var(--rule-control);border-radius:var(--radius-md);background:var(--color-raised);color:var(--color-ink);font-weight:400}
+    input::placeholder{color:var(--color-muted)}
+    .filter-actions{display:flex;align-items:center;justify-content:space-between;gap:var(--space-md);min-height:68px;font-variant-numeric:tabular-nums}
+    .filter-actions .status{margin:0}
+    #clear-filters{font-size:var(--text-sm)}
+    #empty{padding:var(--space-xl);background:var(--color-paper-2);border-radius:var(--radius-md)}
+    #empty p{margin-bottom:0;color:var(--color-muted);font-size:var(--text-sm)}
+    .command{border-top:var(--rule-thin)}
+    .command:last-child{border-bottom:var(--rule-thin)}
+    .command summary{position:relative;display:grid;gap:var(--space-xs);padding:var(--space-lg) var(--space-xl) var(--space-lg) var(--space-sm);list-style:none}
+    .command summary::-webkit-details-marker{display:none}
+    .command summary::after{content:"";position:absolute;right:var(--space-sm);top:var(--space-xl);width:7px;height:7px;border-right:2px solid var(--color-muted);border-bottom:2px solid var(--color-muted);transform:rotate(45deg)}
+    .command[open] summary::after{transform:rotate(225deg)}
+    .command[open] summary{background:var(--color-paper-2)}
+    .command-heading{display:flex;align-items:baseline;flex-wrap:wrap;gap:var(--space-xs) var(--space-md)}
+    .command-title{font:700 var(--text-base)/1.6 var(--font-display);white-space:nowrap}
+    .command-meta,.command-description{font-size:var(--text-sm);color:var(--color-muted)}
+    .command summary code{width:fit-content;max-width:100%;min-width:0;overflow-wrap:anywhere;white-space:normal;background:none;padding:0}
+    .command-body{padding:var(--space-xs) var(--space-sm) var(--space-lg)}
+    .command-body > p:first-child{color:var(--color-muted)}
+    .page-toc{display:none}
+    .site-footer{max-width:var(--page-width);margin:auto;padding:var(--space-xl) var(--page-gutter);border-top:var(--rule-thin);font-size:var(--text-sm);color:var(--color-muted)}
+    .footer-index{display:grid;gap:var(--space-lg)}
+    .footer-index strong{display:block;margin-bottom:var(--space-xs);color:var(--color-ink)}
+    .footer-index nav{display:flex;flex-wrap:wrap;gap:0 var(--space-lg)}
+    .footer-index a{display:inline-flex;align-items:center;min-height:44px;color:var(--color-muted);text-decoration:none;white-space:nowrap}
+    .filing{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-md);padding-top:var(--space-lg)}
+    .filing:empty{display:none}
+    .filing a{color:var(--color-muted)}
+    .filing img{vertical-align:middle;margin-right:var(--space-xs)}
+    .visually-hidden{position:absolute;width:1px;height:1px;padding:0;overflow:clip;clip-path:inset(50%);white-space:nowrap}
+    [hidden]{display:none!important}
+    @media(hover:hover){
+      button:not(:disabled):hover,input:hover,select:hover,.sidebar nav a:hover,.command summary:hover{background:var(--color-paper-2)}
+      .sidebar nav a:hover,.footer-index a:hover{color:var(--color-accent)}
+    }
+    a:active,summary:active{color:var(--color-accent)}
+    @media(min-width:40rem){
+      .brand-mark{display:grid}
+      .brand-full{display:inline}
+      .header-actions .raw-link{display:inline-flex}
+      .header-actions{gap:var(--space-md)}
+      .layout{display:grid;grid-template-columns:12rem minmax(0,1fr);gap:var(--space-xl);padding-top:var(--space-xl)}
+      .sidebar{position:sticky;top:calc(var(--header-height) + var(--space-lg));align-self:start;max-height:calc(100dvh - var(--header-height) - var(--space-2xl));overflow:auto;margin:0;border:0;scrollbar-width:thin}
+      #contents > summary{color:var(--color-muted)}
+      #contents > summary svg{display:none}
+      .sidebar nav a{min-height:36px}
+      .filters{grid-template-columns:repeat(3,minmax(0,1fr))}
+      .command-body{padding-inline:var(--space-lg)}
+      .footer-index{grid-template-columns:repeat(3,minmax(0,1fr))}
+      .footer-index nav{display:grid;gap:0}
+    }
+    @media(min-width:75rem){
+      .layout{grid-template-columns:13rem minmax(0,1fr) 11rem;gap:var(--space-2xl)}
+      .page-toc{display:block;position:sticky;top:calc(var(--header-height) + var(--space-xl));align-self:start;max-height:calc(100dvh - var(--header-height) - var(--space-2xl));overflow:auto;font-size:var(--text-sm);scrollbar-width:thin}
+      .page-toc > p{margin:0 0 var(--space-sm);font-weight:700;color:var(--color-muted)}
+      .page-toc nav{display:grid;border-left:var(--rule-thin)}
+      .page-toc a{padding:var(--space-xs) var(--space-md);color:var(--color-muted);text-decoration:none;line-height:1.5}
+      .page-toc a[aria-current="location"]{color:var(--color-accent);font-weight:700;border-left:2px solid var(--color-accent);margin-left:-1px}
+      .page-toc .toc-subheading{padding-left:var(--space-lg)}
+      .page-toc .back-top{display:inline-flex;min-height:44px;align-items:center;gap:var(--space-xs);margin-top:var(--space-lg);padding:0}
+    }
+    @media(prefers-reduced-motion:reduce){
+      *{scroll-behavior:auto}
+      button:active:not(:disabled){transform:none}
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳转到正文</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/docs" aria-label="QQ Bot Manager 使用文档">
+        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 3v3M9 3h6"/><rect x="4" y="6" width="16" height="14" rx="3"/><path d="M8 11v2m8-2v2m-8 4h8M2 11v4m20-4v4"/></svg></span>
+        <span>QQ Bot<span class="brand-full"> Manager</span></span>
+      </a>
+      <nav class="header-actions" aria-label="站点导航">
+        <a class="raw-link" href="/docs/raw">Markdown 原文</a>
+        <a class="admin-link" href="/">管理后台 <span aria-hidden="true">↗</span></a>
+        <button type="button" id="theme-toggle" class="icon-button" aria-label="切换到深色主题" hidden>
+          <svg class="moon-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 13A9 9 0 0 1 11 3.1 9 9 0 1 0 20.9 13Z"/></svg>
+          <svg class="sun-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+        </button>
+      </nav>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar">
+      <details id="contents" open>
+        <summary>文档目录 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></summary>
+        <nav aria-label="文档目录">
+          <span class="nav-group">入门与使用</span>{{navigation}}
+          <span class="nav-group">命令参考</span><a href="#command-reference">命令完整参考</a>
+          <span class="nav-group">功能与维护手册</span>{{manual_navigation}}<a href="#versions">插件版本</a>
+        </nav>
+        <p class="sidebar-note">无需登录即可阅读。<br>在聊天中发送「帮助」，查看当前可用命令。</p>
+      </details>
+    </aside>
+    <main id="main" tabindex="-1">
+      <nav class="reading-context" aria-label="当前位置"><a href="/docs">使用文档</a><span aria-hidden="true">/</span><span id="reading-label">入门与使用</span></nav>
+      <article id="guide" data-document-title="入门与使用">{{guide}}</article>
+      <section id="command-reference" data-document-title="命令完整参考">
+        <h2>命令完整参考</h2>
+        <p class="section-description" id="filter-help">按名称、用法或示例查找命令，展开后查看参数和权限限制。部分子命令需要更高权限。</p>
+        <div class="filters" id="command-filters" hidden>
+          <label>搜索命令<input type="search" id="search" autocomplete="off" placeholder="例如：禁言、猜干员、linux-x64" aria-describedby="filter-help" aria-controls="commands"></label>
+          <label>功能分类<select id="category"><option value="">全部分类</option>{{categories}}</select></label>
+          <label>最低权限<select id="role"><option value="">全部权限</option>{{roles}}</select></label>
+          <label>作用域<select id="scope"><option value="">全部作用域</option><option value="group">群命令</option><option value="global">全局命令</option></select></label>
+        </div>
+        <div class="filter-actions"><p id="result-count" class="status" role="status" aria-live="polite"></p><button type="button" id="clear-filters" hidden>清除筛选</button></div>
+        <div id="empty" hidden><strong>没有匹配的命令</strong><p>试试其他名称或示例，或清除筛选查看全部命令。</p></div>
+        <noscript><p class="status">所有命令已列在下方。启用 JavaScript 后可搜索和筛选。</p></noscript>
+        <div id="commands">{{commands}}</div>
+      </section>
+      {{manuals}}
+    </main>
+    <aside class="page-toc" aria-label="阅读导航">
+      <p>当前文档章节</p>
+      <nav id="on-this-page" aria-label="当前文档章节">{{navigation}}</nav>
+      <a class="back-top" href="#main">返回顶部 <span aria-hidden="true">↑</span></a>
+    </aside>
+  </div>
+  <footer class="site-footer">
+    <div class="footer-index">
+      <div><strong>开始使用</strong><nav aria-label="入门文档"><a href="#guide-快速开始">快速开始</a><a href="#guide-命令语法约定">命令语法约定</a><a href="#guide-权限体系">权限体系</a></nav></div>
+      <div><strong>查阅与维护</strong><nav aria-label="参考文档"><a href="#command-reference">命令完整参考</a><a href="#deployment">部署维护</a><a href="#guide-故障排查">故障排查</a></nav></div>
+      <div><strong>QQ Bot Manager</strong><nav aria-label="相关入口"><a href="/docs/raw">Markdown 原文</a><a href="/">管理后台 ↗</a><a href="#versions">插件版本</a></nav></div>
+    </div>
+    <div class="filing" aria-label="网站备案信息"><!-- PUBLIC_FILING_LINKS --></div>
+  </footer>
+  <p id="copy-status" class="visually-hidden" role="status" aria-live="polite"></p>
+  <script>
+    const fields = ["search", "category", "role", "scope"].map(id => document.getElementById(id));
+    const commands = [...document.querySelectorAll(".command")];
+    const commandText = new Map(commands.map(command => [command, command.textContent.toLowerCase()]));
+    function filterCommands() {
+      const [query, category, role, scope] = fields.map(field => field.value.trim());
+      let count = 0;
+      for (const command of commands) {
+        const matches = (!query || commandText.get(command).includes(query.toLowerCase()))
+          && (!category || command.dataset.category === category)
+          && (!role || command.dataset.minimum_role === role)
+          && (!scope || command.dataset.scope === scope);
+        command.hidden = !matches;
+        if (query && matches) command.open = true;
+        count += Number(matches);
+      }
+      document.getElementById("result-count").textContent = `显示 ${count} / ${commands.length} 条命令用法`;
+      document.getElementById("empty").hidden = count !== 0;
+      document.getElementById("clear-filters").hidden = !fields.some(field => field.value.trim());
+    }
+    fields.forEach(field => field.addEventListener("input", filterCommands));
+    document.getElementById("clear-filters").addEventListener("click", () => {
+      fields.forEach(field => { field.value = ""; });
+      filterCommands();
+      fields[0].focus();
+    });
+    const contents = document.getElementById("contents");
+    const mobile = matchMedia("(width < 40rem)");
+    function updateContents() { contents.open = !mobile.matches; }
+    mobile.addEventListener("change", updateContents);
+    updateContents();
+    document.querySelector(".sidebar nav").addEventListener("click", event => {
+      if (event.target.closest("a") && mobile.matches) contents.open = false;
+    });
+    const themeButton = document.getElementById("theme-toggle");
+    const systemTheme = matchMedia("(prefers-color-scheme: dark)");
+    function updateThemeButton() {
+      themeButton.setAttribute("aria-label", document.documentElement.dataset.theme === "dark"
+        ? "切换到浅色主题" : "切换到深色主题");
+    }
+    function setTheme(theme) {
+      document.documentElement.dataset.theme = theme;
+      updateThemeButton();
+    }
+    themeButton.addEventListener("click", () => {
+      const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+      savedTheme = theme;
+      setTheme(theme);
+      try { localStorage.setItem("qqbot-admin-theme", theme); } catch {}
+    });
+    systemTheme.addEventListener("change", event => {
+      if (!["light", "dark"].includes(savedTheme)) setTheme(event.matches ? "dark" : "light");
+    });
+    window.addEventListener("storage", event => {
+      if (event.key !== "qqbot-admin-theme" && event.key !== null) return;
+      savedTheme = event.newValue;
+      setTheme(["light", "dark"].includes(savedTheme) ? savedTheme : (systemTheme.matches ? "dark" : "light"));
+    });
+    updateThemeButton();
+    themeButton.hidden = false;
+    document.getElementById("command-filters").hidden = false;
+
+    for (const table of document.querySelectorAll("main table")) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "table-scroll";
+      wrapper.tabIndex = 0;
+      wrapper.setAttribute("role", "region");
+      wrapper.setAttribute("aria-label", "表格，可横向滚动");
+      table.before(wrapper);
+      wrapper.append(table);
+    }
+    if (navigator.clipboard?.writeText) {
+      for (const pre of document.querySelectorAll("main pre")) {
+        const wrapper = document.createElement("div");
+        wrapper.className = "code-block";
+        pre.before(wrapper);
+        wrapper.append(pre);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "copy-code";
+        button.textContent = "复制";
+        button.setAttribute("aria-label", "复制代码");
+        wrapper.append(button);
+        let reset;
+        button.addEventListener("click", async () => {
+          clearTimeout(reset);
+          button.disabled = true;
+          try {
+            await navigator.clipboard.writeText(pre.textContent);
+            button.dataset.state = "success";
+            button.textContent = "已复制";
+            document.getElementById("copy-status").textContent = "代码已复制。";
+          } catch {
+            button.dataset.state = "error";
+            button.textContent = "重试";
+            document.getElementById("copy-status").textContent = "无法访问剪贴板，请重试或手动选中代码复制。";
+          } finally {
+            button.disabled = false;
+            reset = setTimeout(() => {
+              delete button.dataset.state;
+              button.textContent = "复制";
+            }, 2500);
+          }
+        });
+      }
+    }
+
+    const documents = [...document.querySelectorAll("main > [data-document-title]")];
+    const headings = documents.flatMap(section => [...section.querySelectorAll("h1[id], h2[id], h3[id]")]
+      .filter(heading => !heading.closest(".command")));
+    const sidebarLinks = [...document.querySelectorAll(".sidebar nav a")];
+    const toc = document.getElementById("on-this-page");
+    let currentDocument;
+    function updateReading(heading) {
+      const section = heading.closest("[data-document-title]");
+      if (!section) return;
+      if (currentDocument !== section) {
+        currentDocument = section;
+        document.getElementById("reading-label").textContent = section.dataset.documentTitle;
+        const links = headings.filter(item => item.closest("[data-document-title]") === section && item.tagName !== "H1")
+          .map(item => {
+            const link = document.createElement("a");
+            link.href = `#${item.id}`;
+            link.textContent = item.textContent;
+            if (item.tagName === "H3") link.className = "toc-subheading";
+            return link;
+          });
+        if (!links.length) {
+          const link = document.createElement("a");
+          link.href = `#${section.id}`;
+          link.textContent = section.dataset.documentTitle;
+          links.push(link);
+        }
+        toc.replaceChildren(...links);
+      }
+      const parentHeading = heading.tagName === "H3"
+        ? headings.slice(0, headings.indexOf(heading)).findLast(item => item.tagName === "H2") : heading;
+      for (const link of sidebarLinks) {
+        const anchor = decodeURIComponent(link.hash);
+        if (anchor === `#${parentHeading?.id}` || anchor === `#${section.id}`) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      }
+      for (const link of toc.querySelectorAll("a")) {
+        const anchor = decodeURIComponent(link.hash);
+        if (anchor === `#${heading.id}` || anchor === `#${section.id}`) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      }
+    }
+    const commandHeading = document.querySelector("#command-reference > h2");
+    // Use the section's existing public anchor for its heading and reading tracker.
+    const trackedHeadings = [...headings, commandHeading];
+    trackedHeadings.sort((a, b) => a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1);
+    if ("IntersectionObserver" in window) {
+      const observer = new IntersectionObserver(() => {
+        const current = trackedHeadings.findLast(heading => heading.getBoundingClientRect().top <= 140) || trackedHeadings[0];
+        updateReading(current);
+      }, { rootMargin: "-88px 0px -60% 0px" });
+      trackedHeadings.forEach(heading => observer.observe(heading));
+    }
+    function revealHash() {
+      let id;
+      try { id = decodeURIComponent(location.hash.slice(1)); } catch { return; }
+      const target = document.getElementById(id);
+      if (!target) return;
+      if (target.closest(".command")) {
+        fields.forEach(field => { field.value = ""; });
+        filterCommands();
+        target.closest(".command").open = true;
+      }
+      const section = target.closest("[data-document-title]");
+      const heading = target.matches("h1,h2,h3") ? target
+        : section?.querySelector("h1,h2,h3");
+      if (heading) updateReading(heading);
+      target.scrollIntoView();
+    }
+    window.addEventListener("hashchange", revealHash);
+    updateReading(headings[0]);
+    filterCommands();
+    revealHash();
+  </script>
+</body>
+</html>

@@ -16,7 +16,7 @@ from nonebot.adapters.milky.event import (
 )
 from nonebot.adapters.milky.message import Message, MessageSegment
 
-from .database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
+from plugins.bot_core.database import DEFAULT_MANAGEMENT_GROUP_ID, plugin_config, store
 from .detection import (
     AdRiskMatch,
     BehaviorRiskTracker,
@@ -26,9 +26,10 @@ from .detection import (
     extract_domains,
     normalize_forbidden_text,
 )
-from .interaction import new_operation_id
-from .permissions import permissions, target_group_ids
-from .utils import mark_ai_response_suppressed
+from plugins.bot_core.interaction import new_operation_id
+from plugins.bot_core.notifications import send_admin_alert
+from plugins.bot_core.permissions import permissions, target_group_ids
+from plugins.bot_core.utils import mark_ai_response_suppressed
 
 MAX_FORWARD_DEPTH = 2
 MAX_FORWARD_NODES = 100
@@ -525,9 +526,12 @@ async def handle_join_request(bot: Bot, event: GroupJoinRequestEvent) -> None:
     if group_id not in target_group_ids():
         return
     await policy_cache.ensure_initialized()
-    if user_id not in policy_cache.snapshot.blacklist_for(group_id):
+    if user_id in policy_cache.snapshot.blacklist_for(group_id):
+        await _reject_blacklisted_request(bot, event, group_id, user_id, "join_request")
         return
-    await _reject_blacklisted_request(bot, event, group_id, user_id, "join_request")
+    from .join_requests import review_join_request
+
+    await review_join_request(bot, event)
 
 
 @invited_request_guard.handle()
@@ -547,6 +551,20 @@ async def handle_invited_request(
     )
 
 
+async def _alert_blacklist_failure(
+    bot: Bot, group_id: int, user_id: int, action: str
+) -> None:
+    try:
+        await send_admin_alert(
+            bot,
+            f"黑名单告警\n群号：{group_id}\n黑名单账号：{user_id}\n"
+            f"自动{action}失败，请群管理员手动处理，并检查 Bot 的群管理权限。",
+            mention_admins=False,
+        )
+    except Exception:
+        logger.exception("发送黑名单告警失败：group_id={}, user_id={}", group_id, user_id)
+
+
 async def _reject_blacklisted_request(
     bot: Bot,
     event: GroupJoinRequestEvent | GroupInvitedJoinRequestEvent,
@@ -562,6 +580,7 @@ async def _reject_blacklisted_request(
         outcome = "platform_failure"
         detail = f"type={request_type};error={type(error).__name__}"
         logger.exception("自动拒绝黑名单入群请求失败：group_id={}, user_id={}", group_id, user_id)
+        await _alert_blacklist_failure(bot, group_id, user_id, "拒绝入群申请")
     else:
         detail = f"type={request_type}"
     await _safe_auto_audit(
@@ -577,17 +596,28 @@ async def _reject_blacklisted_request(
     )
 
 
+async def cleanup_rejoin_notice(bot: Bot, group_id: int, user_id: int) -> str:
+    try:
+        reason = await store.get_member_cleanup_reason(group_id, user_id)
+    except Exception:
+        logger.exception("读取成员清理原因失败：group_id={}, user_id={}", group_id, user_id)
+        await _alert_storage_failure(bot)
+        return ""
+    return f"\n上次被清理原因：{reason}。" if reason else ""
+
+
 async def send_welcome(bot: Bot, group_id: int, user_id: int) -> None:
     await policy_cache.ensure_initialized()
     settings = policy_cache.snapshot.settings_for(group_id)
     if not settings.welcome_enabled or not settings.welcome_text:
         return
+    notice = await cleanup_rejoin_notice(bot, group_id, user_id)
     try:
         await bot.send_group_message(
             group_id=group_id,
             message=[
                 MessageSegment.mention(user_id),
-                MessageSegment.text(f" {settings.welcome_text}"),
+                MessageSegment.text(f" {settings.welcome_text}{notice}"),
             ],
         )
     except Exception as error:
@@ -626,6 +656,7 @@ async def handle_member_increase(bot: Bot, event: GroupMemberIncreaseEvent) -> N
             outcome = "platform_failure"
             detail = f"error={type(error).__name__}"
             logger.exception("踢出黑名单新成员失败：group_id={}, user_id={}", group_id, user_id)
+            await _alert_blacklist_failure(bot, group_id, user_id, "踢出成员")
         await _safe_auto_audit(
             bot,
             operation_id=new_operation_id(),

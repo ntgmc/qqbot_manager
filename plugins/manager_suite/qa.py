@@ -4,11 +4,11 @@ import asyncio
 import json
 import os
 import re
+import sys
 import tempfile
 import unicodedata
 import uuid
 import warnings
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, AsyncIterable, Iterable
 from urllib.parse import urlparse
@@ -20,12 +20,12 @@ from nonebot.adapters.milky import Bot
 from nonebot.adapters.milky.event import GroupMessageEvent, MessageEvent
 from nonebot.adapters.milky.message import Message, MessageSegment
 
-from .database import plugin_config, store
-from .interaction import InputError, PlatformFailure, role_allows
-from .permissions import map_group_role, permissions
-from .plugin_settings import plugin_settings
-from .response_blocks import response_blocks
-from .utils import (
+from plugins.bot_core.database import plugin_config, store
+from plugins.bot_core.interaction import InputError, PlatformFailure, role_allows
+from plugins.bot_core.permissions import map_group_role, permissions
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.response_blocks import response_blocks
+from plugins.bot_core.utils import (
     bot_command_handled,
     build_group_user_reply,
     mark_ai_response_suppressed,
@@ -58,7 +58,10 @@ _IMAGE_URL_SUFFIXES = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".heic", ".heif"
 }
 REGEX_MATCH_TIMEOUT_SECONDS = 0.25
-_regex_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qa-regex")
+REGEX_MAX_INPUT_LENGTH = 16_384
+REGEX_MAX_PENDING = 8
+_regex_slots = asyncio.Semaphore(2)
+_regex_pending = 0
 
 
 def normalize_qa_text(value: str) -> str:
@@ -532,22 +535,111 @@ async def match_entry_async(
     entries: Iterable[dict[str, Any]],
     text: str,
 ) -> dict[str, Any] | None:
+    global _regex_pending
+
     candidates = tuple(entries)
-    if not any(entry.get("match_mode") == "regex" for entry in candidates):
+    plain_entries = tuple(entry for entry in candidates if entry.get("match_mode") != "regex")
+    if len(plain_entries) == len(candidates):
         return match_entry(candidates, text)
+    if len(text) > REGEX_MAX_INPUT_LENGTH:
+        return None
+    normalized = normalize_qa_text(text)
+    if not normalized:
+        return None
+    exact = match_entry(
+        (entry for entry in plain_entries if entry.get("match_mode") == "exact"), text
+    )
+    if exact is not None:
+        return exact
+    if _regex_pending >= REGEX_MAX_PENDING:
+        return None
+    _regex_pending += 1
     try:
         return await asyncio.wait_for(
-            asyncio.get_running_loop().run_in_executor(
-                _regex_executor,
-                match_entry,
-                candidates,
-                text,
-            ),
+            _match_in_process(candidates, text),
             timeout=REGEX_MATCH_TIMEOUT_SECONDS,
         )
     except asyncio.TimeoutError:
-        logger.warning("问答正则匹配超时，已跳过本条消息")
+        logger.warning("问答正则匹配超时，已终止匹配进程")
         return None
+    finally:
+        _regex_pending -= 1
+
+
+async def match_answer_regex(pattern: str, text: str) -> bool:
+    global _regex_pending
+
+    if len(text) > REGEX_MAX_INPUT_LENGTH or _regex_pending >= REGEX_MAX_PENDING:
+        raise PlatformFailure("加群答案匹配暂不可用，申请留待人工审核。")
+    _regex_pending += 1
+    try:
+        result = await asyncio.wait_for(
+            _match_in_process(
+                ({"id": 0, "match_mode": "regex", "question": pattern},),
+                text.strip(),
+                fullmatch=True,
+            ),
+            timeout=REGEX_MATCH_TIMEOUT_SECONDS,
+        )
+        return result is not None
+    except asyncio.TimeoutError as error:
+        raise PlatformFailure("加群答案匹配超时，申请留待人工审核。") from error
+    finally:
+        _regex_pending -= 1
+
+
+async def _match_in_process(
+    candidates: tuple[dict[str, Any], ...], text: str, *, fullmatch: bool = False,
+) -> dict[str, Any] | None:
+    async with _regex_slots:
+        patterns = []
+        for index, entry in enumerate(candidates):
+            if entry.get("match_mode") != "regex":
+                continue
+            try:
+                pattern = entry.get("_compiled_pattern") or compile_qa_regex(str(entry["question"]))
+            except (InputError, re.error):
+                if fullmatch:
+                    raise PlatformFailure("加群答案正则无效，申请留待人工审核。")
+                continue
+            patterns.append((index, pattern.pattern, pattern.flags))
+        # The worker imports only the standard library, without bootstrapping the bot.
+        spawn = asyncio.create_task(asyncio.create_subprocess_exec(
+            sys.executable, "-I", str(Path(__file__).with_name("qa_regex_worker.py")),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        ))
+        process = None
+        try:
+            process = await asyncio.shield(spawn)
+            output, _ = await process.communicate(
+                json.dumps(
+                    [patterns, text if fullmatch else normalize_qa_text(text), fullmatch],
+                    ensure_ascii=True,
+                ).encode("ascii")
+            )
+            if process.returncode != 0:
+                logger.warning("问答正则匹配进程异常退出：{}", process.returncode)
+                if fullmatch:
+                    raise PlatformFailure("加群答案匹配失败，申请留待人工审核。")
+                return None
+            indexes = json.loads(output)
+            if indexes:
+                return min((candidates[index] for index in indexes), key=lambda entry: int(entry["id"]))
+            return match_entry(
+                (entry for entry in candidates if entry.get("match_mode") != "regex"), text
+            )
+        finally:
+            # Cancellation can also arrive while the child is being created.
+            if process is None:
+                process = await spawn
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            await process.wait()
 
 
 def build_qa_message(entry: dict[str, Any]) -> Message:

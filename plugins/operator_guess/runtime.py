@@ -6,9 +6,9 @@ import contextlib
 import httpx
 from nonebot import get_driver, get_plugin_config, logger
 
-from plugins.manager_suite.database import store as manager_store
-from plugins.manager_suite.plugin_settings import plugin_settings
-from plugins.manager_suite.runtime_config import runtime_settings
+from plugins.bot_core.database import store as manager_store
+from plugins.bot_core.plugin_settings import plugin_settings
+from plugins.bot_core.runtime_config import runtime_settings
 
 from .catalog import OperatorCatalog
 from .config import Config
@@ -111,7 +111,36 @@ async def sync_operator_guess() -> None:
         )
 
 
+async def clear_operator_guess_cache() -> int:
+    async with service_lock:
+        if plugin_settings.group_ids("operator_guess"):
+            raise ValueError("请先在全部群停用猜干员。")
+        await _stop_operator_guess_service()
+
+        def remove() -> int:
+            directory = plugin_config.operator_guess_cache_directory
+            paths = [
+                directory / name
+                for name in (
+                    "catalog_snapshot.json", "catalog_snapshot.tmp",
+                    "asset_inventory.json", "asset_inventory.tmp",
+                )
+            ]
+            for pattern in ("*.bin", "*.tmp"):
+                paths.extend((directory / "images").glob(pattern))
+            freed = 0
+            for path in paths:
+                if path.is_file():
+                    size = path.lstat().st_size
+                    path.unlink()
+                    freed += size
+            return freed
+
+        return await asyncio.to_thread(remove)
+
+
 plugin_settings.register_reload("operator_guess", sync_operator_guess)
+plugin_settings.register_cache_cleanup("operator_guess", clear_operator_guess_cache)
 
 
 @driver.on_startup

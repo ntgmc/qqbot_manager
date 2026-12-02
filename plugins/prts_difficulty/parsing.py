@@ -273,6 +273,17 @@ def mode_mask_for_content(content: dict[str, Any]) -> int:
     return MODE_CHALLENGE if challenge_suffix else MODE_NORMAL
 
 
+def variable_difficulty_stage(stage: StageInfo) -> bool:
+    labels = f"{stage.cat_one} {stage.cat_two} {stage.name}"
+    return any(
+        word in labels
+        for word in ("危机合约", "引航者试炼", "集成战略", "保全派驻", "生息演算")
+    ) or any(
+        word in stage.stage_id.lower()
+        for word in ("crisis", "bossrush", "rogue", "sandbox", "recalrune")
+    ) or stage.stage_id.lower().startswith("lt_")
+
+
 class StageCatalog:
     def __init__(self, stages: Iterable[StageInfo]):
         self.by_id: dict[str, StageInfo] = {}
@@ -537,7 +548,7 @@ def _structured_requirement(raw: Any) -> dict[str, int] | None:
     if all(key in raw and raw[key] == 0 for key in ("elite", "level", "skill_level", "potentiality")) and raw.get("module") in (0, -1):
         return None
     values: dict[str, int] = {}
-    for key in ("elite", "level", "skill_level", "module", "potentiality"):
+    for key in ("elite", "level", "skill_level", "module", "module_level", "potentiality"):
         if key not in raw or raw[key] is None or isinstance(raw[key], bool):
             continue
         try:
